@@ -1018,14 +1018,22 @@ def _job_condition(body: list[str]) -> str | None:
     which is the reading the reachability spec treats as reporting on a pull
     request.
 
+    A repeated job-level ``if:`` has no single condition: YAML keeps one value per
+    key and a parser keeps the last duplicate, so reading only the first match can
+    hide the event filter that actually takes effect. Every occurrence is therefore
+    folded into one conjunction instead of one value being picked, and a one-key
+    body still reads as that key's plain value.
+
     Args:
         body: Job body lines, original indentation intact.
 
     Returns:
-        The condition with its continuation lines joined and comments removed, or
-        ``None`` when the job sets no ``if:`` at job level.
+        The condition with its continuation lines joined and comments removed; a
+        repeated key joins every occurrence with ``&&``. ``None`` when the job sets
+        no ``if:`` at job level.
 
     """
+    conditions: list[str] = []
     for index, line in enumerate(body):
         if len(line) - len(line.lstrip()) != _JOB_KEY_INDENT:
             continue
@@ -1034,7 +1042,8 @@ def _job_condition(body: list[str]) -> str | None:
             continue
         value = _strip_inline_comment(match.group("value")).strip()
         if value not in _BLOCK_SCALAR_MARKERS:
-            return value
+            conditions.append(value)
+            continue
         continuation: list[str] = []
         for following in body[index + 1 :]:
             inner = following.strip()
@@ -1043,8 +1052,10 @@ def _job_condition(body: list[str]) -> str | None:
             if len(following) - len(following.lstrip()) <= _JOB_KEY_INDENT:
                 break
             continuation.append(_strip_inline_comment(inner))
-        return " ".join(continuation)
-    return None
+        conditions.append(" ".join(continuation))
+    if not conditions:
+        return None
+    return " && ".join(conditions)
 
 
 def _job_environment(body: list[str]) -> dict[str, str]:
@@ -4168,6 +4179,15 @@ class TestRequiredCheckFence:
     ways, an inline value and the ``|`` block scalar of the bot carve-out, so the
     block scalar's joined reading is pinned too: widening the reader must not
     change what the shipped workflows already read as.
+
+    A job-level ``if:`` is judged on its *value*, but YAML keeps one value per key
+    and a parser keeps the last duplicate, so a gating job written with two ``if:``
+    lines has no single condition. A first-match read reports the carve-out-then-
+    ``push`` order reachable while the ``push`` filter it hides is the value that
+    takes effect, and a last-match read repairs that order while breaking the
+    mirror one. The duplicate is therefore judged in both orders, through a real
+    gating job, and the shipped one-line carve-out is the calibration that stops
+    the repair from refusing every job that declares an ``if:`` at all.
     """
 
     def test_the_recommended_required_check_list_equals_the_g3_set(self, repo_root: Path) -> None:
@@ -4601,6 +4621,114 @@ class TestRequiredCheckFence:
             "!startsWith(github.head_ref, 'dependabot/') && "
             "!startsWith(github.head_ref, 'renovate/')"
         ), f"the block scalar must keep its joined reading; got {condition!r}"
+
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [
+            ("github.actor != 'dependabot[bot]'", "github.event_name == 'push'"),
+            ("github.event_name == 'push'", "github.actor != 'dependabot[bot]'"),
+        ],
+        ids=["carve-out-first", "push-first"],
+    )
+    def test_a_repeated_job_condition_on_a_gating_job_reads_as_unreachable(
+        self, repo_root: Path, tmp_path: Path, first: str, second: str
+    ) -> None:
+        """A job that declares its job-level ``if:`` twice has no single condition.
+
+        YAML makes a mapping key unique and a parser keeps the last duplicate — a
+        real loader given two ``if:`` lines returns the second value — so a gating
+        job written with two ``if:`` lines runs the condition GitHub resolves to,
+        not the one a first-match read returns. A first-match read of the carve-out-then-``push``
+        order therefore reports the job as reachable while the ``push`` filter is
+        the value that takes effect, and the required check never appears on a pull
+        request. A last-match read repairs that order and breaks the mirror one, so
+        the duplicate itself must leave the job's reachability unreadable instead
+        of picking a value: the reading has to refuse this job and name the event
+        that filters it, in either order.
+
+        The control drives ``_workflow_declarations`` over a copy of the shipped
+        workflow with a real gating job's ``if:`` rewritten to two lines, so it
+        measures the reading the live reachability spec judges and not only the
+        helper behind it. The push-first row is the control that the repair must
+        not flip: a last-match read would refuse it only by refusing the carve-out
+        order's mirror.
+        """
+        text = _read(repo_root, PR_CHECKS_WORKFLOW)
+        duplicated = _mutate_workflow(
+            text,
+            f"    name: {PR_TITLE_JOB_NAME}\n    if: github.actor != 'dependabot[bot]'",
+            f"    name: {PR_TITLE_JOB_NAME}\n    if: {first}\n    if: {second}",
+        )
+        workflows = tmp_path / WORKFLOWS_DIRECTORY
+        workflows.mkdir(parents=True)
+        (workflows / "pr-checks.yml").write_text(duplicated, encoding="utf-8")
+        workflow_name = _workflow_display_name(duplicated)
+        gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+
+        declarations = _workflow_declarations(tmp_path)
+
+        assert workflow_name is not None, (
+            f"{PR_CHECKS_WORKFLOW} must keep its document-root `name:`"
+        )
+        assert f"{workflow_name} / {PR_TITLE_JOB_NAME}" in gating, (
+            f"{PR_TITLE_JOB_NAME} must stay a G3 gating name, or this control says nothing "
+            f"about a required check; G3 lists {gating}"
+        )
+        conditions = declarations[workflow_name].conditions[PR_TITLE_JOB_NAME]
+        assert len(conditions) == 1, (
+            "a duplicate `if:` belongs to the one job that carries it, so it must fold into "
+            f"that job's single condition entry; measured {len(conditions)}: {conditions}"
+        )
+        refusal = _pull_request_refusal(conditions[0])
+        assert refusal is not None, (
+            "a job that declares `if:` twice has no single condition — YAML keeps the last "
+            f"duplicate — so this job ({first!r} then {second!r}) cannot be judged "
+            f"reachable: the reading measured {conditions[0]!r}, which refuses nothing, and "
+            "when that value is the carve-out the required check is filtered off every pull "
+            "request while the reading reports it reachable"
+        )
+        assert "push" in refusal, (
+            "the refusal must name the event the duplicate hides, so the author knows which "
+            f"`if:` filters the check; got {refusal!r}"
+        )
+
+    def test_a_single_job_condition_on_a_gating_job_keeps_its_reachability(
+        self, repo_root: Path
+    ) -> None:
+        """The tree's one-line carve-out must keep reading as reachable.
+
+        Refusing a job that declares ``if:`` twice must not be bought by refusing
+        every job that declares one at all. The shipped ``PR title`` job's
+        ``if: github.actor != 'dependabot[bot]'`` names no event and filters out no
+        pull request, so it must keep the reading the reachability spec judges and
+        report no refusal.
+        """
+        gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+        workflow_name = _workflow_display_name(_read(repo_root, PR_CHECKS_WORKFLOW))
+
+        declarations = _workflow_declarations(repo_root)
+
+        assert workflow_name is not None, (
+            f"{PR_CHECKS_WORKFLOW} must keep its document-root `name:`"
+        )
+        assert f"{workflow_name} / {PR_TITLE_JOB_NAME}" in gating, (
+            f"{PR_TITLE_JOB_NAME} must stay a G3 gating name, or this calibration says nothing "
+            f"about a required check; G3 lists {gating}"
+        )
+        conditions = declarations[workflow_name].conditions[PR_TITLE_JOB_NAME]
+        assert len(conditions) == 1, (
+            "the shipped `PR title` job declares its job-level `if:` once, so its job owns "
+            f"exactly one condition entry; measured {len(conditions)}: {conditions}"
+        )
+        assert conditions[0] == "github.actor != 'dependabot[bot]'", (
+            "the shipped carve-out is the single value the reader must return for this job; "
+            f"got {conditions[0]!r}"
+        )
+        refusal = _pull_request_refusal(conditions[0])
+        assert refusal is None, (
+            "the bot carve-out is not an event filter, so it must not refuse the job; "
+            f"got {refusal!r}"
+        )
 
     def test_the_check_list_is_found_when_an_example_fence_precedes_it(self) -> None:
         """A fenced example between the heading and the list is not the list."""
