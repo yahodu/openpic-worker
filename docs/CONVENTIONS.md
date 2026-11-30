@@ -491,7 +491,7 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
 N=<pr>; SHA=$(gh pr view "$N" --json headRefOid -q .headRefOid)
 gh pr view "$N" --json mergeable,mergeStateStatus
 gh pr view "$N" --json statusCheckRollup \
-  -q '.statusCheckRollup[] | "\(.name)\t\(.status)\t\(.conclusion)\t\(.completedAt)"'
+  -q '.statusCheckRollup[] | "\(.workflowName // "-")\t\(.name)\t\(.status)\t\(.conclusion)\t\(.completedAt)"'
 # G2 reads the latest run of each workflow-qualified name, not every rollup
 # entry (superseded duplicates stay in the raw dump above). This is the
 # collapse G2 judges: group by workflow *and* job, never by .name alone.
