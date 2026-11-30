@@ -117,6 +117,11 @@ cannot arbitrate (ADR-0830 §7, ADR-0834 §3, ADR-0837).
   in CI — with the exclusion named in the module docstring.
 - **Playwright is not used here.** The worker has no browser surface. Do not add
   `pytest-playwright` "for completeness".
+- **Spec labels are class-owned.** Each spec class in
+  `tests/unit/test_repo_standards.py` owns one unique `U<n>` label in its own
+  docstring; the module docstring carries no numbered list; labels are never
+  renumbered or reused, and a new class takes `max + 1`. The pin
+  `TestSpecLabelDiscipline` enforces it (`ADR-0008`).
 
 ---
 
@@ -547,6 +552,12 @@ live row other than the merging card's own keeps its branch.
 **Exception.** Every unmerged PR is out of scope — a RED-by-design pin PR, a PR
 held for a dependency, a PR closed as superseded — and keeps its branch and
 worktree. The rule is authorised by a **merge**, never by a card completing.
+
+**One live writer per shared guard module.** At most one non-`done` card writes
+`tests/unit/test_repo_standards.py` at a time. A new card on that file is created
+with `parents=[<the live writer>]`, and each card uses its own worktree — never a
+shared path. The board graph is the serialisation, not prose in a card body
+(`ADR-0008`).
 
 ### 10.3 Protected agent-instruction files
 
