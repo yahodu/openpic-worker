@@ -42,7 +42,7 @@ probe finds a Python project.
   re-locks; a stale lockfile is a failed build, which is the point.
 - **ruff** for lint *and* format. One tool, one config block, no Black/isort
   stack.
-- **mypy** for types.
+- **ty** for types, in strict mode (conventions §8).
 - **pytest** with coverage; the threshold lives in `[tool.coverage.report].
   fail_under`, so the policy is next to the code rather than in YAML.
 - **pip-audit** for advisories, split into a blocking runtime audit and a
@@ -52,8 +52,9 @@ probe finds a Python project.
   itself, so pinning only the action SHA would leave the scanner floating; the
   CLI arm fetches the same release and verifies its sha256 first):
   - the licensed **`gitleaks-action`** runs whenever `GITLEAKS_LICENSE` is
-    present and annotates the offending line in the PR, writes a job summary
-    and emits a SARIF artifact;
+    present — the free licence for an organisation-owned repository is
+    provisioned as the repository secret `GITLEAKS_LICENSE` — and annotates the
+    offending line in the PR, writes a job summary and emits a SARIF artifact;
   - the licence-free **CLI arm** (`gitleaks git . --redact`) runs when the
     licence is absent — every `dependabot[bot]`-triggered run, because
     repository secrets are not delivered to them — and scans every commit
