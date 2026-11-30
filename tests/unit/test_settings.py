@@ -110,16 +110,61 @@ FIELD_CASES: tuple[tuple[str, str, object], ...] = (
 )
 
 #: The defaults the documentation states, so a deployment that omits a knob is
-#: predictable. The minimal environment holds only the required names.
+#: predictable. The minimal environment holds only the required names, and every
+#: value here is the default ``.env.example`` documents for that key, so a drift
+#: between the template comment and the model default reddens a case.
+#:
+#: Four optional keys document a behaviour rather than a literal — ``WORKER_ID``
+#: is generated when unset, ``LOG_SINK_URL``/``LOG_SINK_TOKEN`` are used only by
+#: the ``betterstack`` sink, and ``WATERMARK_ASSET_PATH`` is "unset means none" —
+#: so their pinned default is the model's empty value, which is what "unset"
+#: resolves to.
 DEFAULT_CASES: tuple[tuple[str, object], ...] = (
+    # worker lifecycle
     ("app_env", "production"),
-    ("log_level", "info"),
-    ("log_sink", "stdout"),
-    ("heartbeat_seconds", 30),
-    ("incremental_lookback_seconds", 300),
-    ("compute_gpu", True),
+    ("worker_id", ""),
+    ("max_concurrency", 8),
+    ("claim_batch_max", 100),
+    ("idle_max_backoff_ms", 60_000),
+    ("shutdown_grace_seconds", 25),
     ("spool_dir", Path("/var/lib/openpic/spool")),
+    ("spool_max_bytes", 10_737_418_240),
+    ("spool_max_age_seconds", 3600),
+    # queue
+    ("queue_provider", "upstash"),
+    ("queue_timeout_ms", 10_000),
+    # object storage
+    ("storage_provider", "s3"),
+    ("storage_region", "us-east-1"),
+    ("storage_bucket_originals", "originals"),
+    ("storage_bucket_thumbnails", "thumbnails"),
+    ("storage_timeout_ms", 30_000),
+    # internal API
+    ("internal_api_timeout_ms", 10_000),
+    ("heartbeat_seconds", 30),
+    # logging
+    ("log_sink", "stdout"),
+    ("log_level", "info"),
+    ("log_sink_url", ""),
+    ("log_sink_token", SecretStr("")),
+    ("log_sink_batch_size", 100),
+    ("log_sink_queue_max", 1000),
+    ("log_sink_timeout_ms", 5000),
+    ("log_sink_retry_budget", 3),
+    # compute and inference
+    ("compute_provider", "cuda"),
+    ("compute_gpu", True),
     ("model_cache_dir", Path("/var/lib/openpic/model-cache")),
+    ("inference_backend", "onnxruntime"),
+    # pipeline
+    ("incremental_lookback_seconds", 300),
+    ("thumbnail_long_edge", 600),
+    ("thumbnail_start_quality", 50),
+    ("thumbnail_min_quality", 40),
+    ("thumbnail_quality_step", 5),
+    ("thumbnail_target_max_bytes", 71_680),
+    ("watermark_mode", "event"),
+    ("watermark_asset_path", None),
 )
 
 #: U3 — the card's four bounded knobs, with the inclusive range the error must
@@ -203,6 +248,19 @@ API_URL_REFUSED_CASES = (
     "http://localhost.evil.test",
     "ftp://api.openpic.test",
     "api.openpic.test/v1",
+)
+
+#: F3 — an https URL is not enough: the worker must be able to address the host
+#: and the port must be a real one. Each of these boots today and then fails at
+#: the first heartbeat, the mid-batch failure OP-154 exists to prevent.
+API_URL_UNUSABLE_CASES = (
+    # an empty host
+    "https://",
+    "https:///v1",
+    # a host that carries whitespace and cannot resolve
+    "https:// api.example.test",
+    # a port outside 1-65535
+    "http://127.0.0.1:0",
 )
 
 #: U7 — a storage allow-list entry is a bare host: no scheme, no path, no port,
@@ -370,6 +428,23 @@ class TestEnvironmentParsing:
         settings = load_settings(environment)
 
         assert getattr(settings, field_name) == expected
+
+    def test_the_default_cases_cover_every_optional_settings_field(self) -> None:
+        """Every optional field must pin the default ``.env.example`` documents.
+
+        A field with a default is one a deployment may omit, so the template's
+        stated default and the model's actual default are the same promise; a
+        missing case makes a drift between them invisible.
+        """
+        pinned = {case[0] for case in DEFAULT_CASES}
+        declared = {
+            name for name, field in Settings.model_fields.items() if field.is_required() is False
+        }
+
+        assert pinned == declared, (
+            "every optional Settings field needs a documented-default case; "
+            f"uncovered={sorted(declared - pinned)}, stale={sorted(pinned - declared)}"
+        )
 
 
 class TestRequiredVariables:
@@ -606,6 +681,23 @@ class TestApiBaseUrl:
             load_settings(worker_environment)
 
         assert "INTERNAL_API_BASE_URL" in error.value.keys
+
+    @pytest.mark.parametrize("base_url", API_URL_UNUSABLE_CASES)
+    def test_an_unusable_api_base_url_host_or_port_is_refused(
+        self, worker_environment: dict[str, str], base_url: str
+    ) -> None:
+        """An https URL with no usable host, or a port outside 1-65535, is refused.
+
+        The scheme test alone passes these, and the worker then boots and dies at
+        its first heartbeat; the boot error must name the key instead.
+        """
+        worker_environment["INTERNAL_API_BASE_URL"] = base_url
+
+        with pytest.raises(ConfigError) as error:
+            load_settings(worker_environment)
+
+        assert "INTERNAL_API_BASE_URL" in error.value.keys
+        assert "INTERNAL_API_BASE_URL" in str(error.value)
 
 
 class TestStorageAllowedHosts:
