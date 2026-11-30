@@ -366,7 +366,8 @@ cross the boundary:
   bytes, strip EXIF before any derivative is written, never `pickle`, never
   `eval`, never `subprocess` with `shell=True`.
 - **Least privilege.** The container runs as a non-root uid, with a read-only root
-  filesystem and one writable spool/model-cache mount. The Mongo user is
+  filesystem and **exactly two** writable mounts: the bounded spool and the model
+  cache. The Mongo user is
   scoped to the pipeline database; the storage key can read originals and write
   thumbnails only.
 - **Secrets** are `SecretStr`, never in `repr`, never in a Docker layer, never in
