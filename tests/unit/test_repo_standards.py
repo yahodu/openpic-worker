@@ -4125,12 +4125,14 @@ updates:
     directory: "/"
 """
 
-#: One Python entry written three ways a maintainer may legally spell it in
-#: YAML: the block style the shipped file uses; a block sequence whose ``-``
-#: markers sit at the ``updates:`` key's own column instead of indented under
-#: it; and an ``ignore:`` list in flow style. All three describe the same entry,
-#: so ``test_the_parser_reads_one_entry_from_each_legal_shape`` holds the parser
-#: to one record rather than to one spelling.
+#: One Python entry written the ways a maintainer may legally spell it in YAML:
+#: the block style the shipped file uses; a block sequence whose ``-`` markers
+#: sit at the ``updates:`` key's own column instead of indented under it, with
+#: and without a top-level key after the block; an ``ignore:`` list in flow
+#: style, wrapped over two lines or not; a block sequence of flow mappings; and
+#: an ``ignore:`` sequence at its key's own column. All of them describe the
+#: same entry, so ``test_the_parser_reads_one_entry_from_each_legal_shape``
+#: holds the parser to one record rather than to one spelling.
 DEPENDABOT_BLOCK_STYLE_ENTRY = """\
 version: 2
 updates:
@@ -4157,6 +4159,49 @@ updates:
   - package-ecosystem: "uv"
     directory: "/"
     ignore: [{dependency-name: "torch"}, {dependency-name: "nvidia-*"}]
+"""
+
+DEPENDABOT_FLOW_MAPPING_ITEM_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      - {dependency-name: "torch"}
+      - {dependency-name: "nvidia-*"}
+"""
+
+DEPENDABOT_KEY_COLUMN_IGNORE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+    - dependency-name: "torch"
+    - dependency-name: "nvidia-*"
+"""
+
+DEPENDABOT_ZERO_INDENT_TRAILING_KEY_ENTRY = """\
+version: 2
+updates:
+- package-ecosystem: "uv"
+  directory: "/"
+  ignore:
+    - dependency-name: "torch"
+    - dependency-name: "nvidia-*"
+registries:
+  python-index:
+    type: python-index
+    url: "https://example.invalid/simple/"
+"""
+
+DEPENDABOT_MULTILINE_FLOW_IGNORE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore: [{dependency-name: "torch", update-types: ["version-update:semver-major"]},
+             {dependency-name: "nvidia-*"}]
 """
 
 
@@ -4196,17 +4241,27 @@ def _dependabot_updates(config: str) -> list[_DependabotUpdate]:
     reader accepts the shapes a maintainer can legitimately write for the keys
     these pins read: ``version: 2`` at column 0; ``updates:`` as a block
     sequence of mappings whose ``-`` markers are either indented under the key
-    or placed at the key's own column; plain ``key: value`` scalars; and
-    ``ignore:`` as either a nested block sequence of ``- dependency-name: …``
-    items or a flow sequence of ``{dependency-name: …}`` mappings. Commented
-    lines are dropped, which is what makes a re-commented entry an absent entry
-    rather than an active one.
+    or placed at the key's own column, ending at the next top-level key; plain
+    ``key: value`` scalars; and ``ignore:`` as a nested block sequence — items
+    written ``- dependency-name: …`` or as a flow mapping
+    ``- {dependency-name: …}``, at any column from the entry's keys outward,
+    its own key's column included — or a ``[…]`` flow sequence, wrapped over as
+    many lines as its brackets need. Commented lines are dropped, which is what
+    makes a re-commented entry an absent entry rather than an active one.
 
-    A shape outside that set fails here instead of being silently skipped, so no
-    entry and no ecosystem can be lost to the parse. This is not a full
-    Dependabot schema check: an entry that states no ``directory`` still parses,
-    and ``_dependabot_violations`` reports that absence instead of reading it as
-    the repository root.
+    A shape this reader does not read must never become a silent pass, and both
+    outcomes are loud. A structurally broken block raises here: a mapping key
+    directly under an *indented* ``updates:`` is refused, because that column
+    belongs to its entries. A legal shape the reader cannot read leaves the
+    value it did not recognise out of the record, which reddens the pin that
+    owns it; an ``ignore:`` list it misses reads as an empty list and reddens
+    the GPU-ignore pin. That is a false RED to fix here, not a silent pass on a
+    clean file. Boundaries measured today: a flow collection that continues at
+    column 0 under a zero-indented ``updates:`` (that column is where the next
+    top-level key starts), an anchored or tagged collection, and a block
+    scalar. This is not a full Dependabot schema check: an entry that states no
+    ``directory`` still parses, and ``_dependabot_violations`` reports that
+    absence instead of reading it as the repository root.
 
     Args:
         config: ``.github/dependabot.yml`` as written.
@@ -4244,7 +4299,8 @@ def _dependabot_entry_bodies(lines: list[str], start: int) -> list[list[tuple[in
     Each line is stored with its indentation relative to the entry's first key,
     so the record reader does not depend on one indentation width: ``updates:``
     may indent its ``-`` markers or write them at the key's own column, and a
-    nested sequence may sit at any width right of its key.
+    nested sequence may sit at any width right of its key, its key's own column
+    included.
 
     Args:
         lines: The configuration, one line per element.
@@ -4265,6 +4321,10 @@ def _dependabot_entry_bodies(lines: list[str], start: int) -> list[list[tuple[in
         indent = _indent(line)
         item = _DEPENDABOT_ITEM.match(stripped)
         if item_indent is None or indent == item_indent:
+            if item is None and item_indent == 0:
+                # Zero-indented items leave that column no entry content, so a
+                # line there is the next top-level key, which ends ``updates:``.
+                break
             assert item is not None, (
                 "'updates:' must be a block sequence of mappings, but this line is "
                 f"not a '- ' item: {line!r}"
@@ -4292,6 +4352,11 @@ def _dependabot_entry_bodies(lines: list[str], start: int) -> list[list[tuple[in
 def _dependabot_update_record(body: list[tuple[int, str]]) -> _DependabotUpdate:
     """Read one ``updates:`` entry body into the record the pins compare.
 
+    An ``ignore:`` item may be written ``- dependency-name: …`` or as a flow
+    mapping ``- {dependency-name: …}``, and either form may sit at the entry's
+    key column or deeper. A flow sequence may continue on the lines that follow
+    it, so the value is accumulated until its brackets balance.
+
     Args:
         body: The entry's (indent-relative, stripped line) pairs.
 
@@ -4302,8 +4367,15 @@ def _dependabot_update_record(body: list[tuple[int, str]]) -> _DependabotUpdate:
     scalars: dict[str, str] = {}
     ignored: list[str] = []
     in_ignore = False
+    continued: str | None = None
     for relative, stripped in body:
-        if relative == 0:
+        if continued is not None:
+            continued = f"{continued} {stripped}"
+            if continued.count("[") <= continued.count("]"):
+                ignored.extend(_flow_ignore_items(continued))
+                continued = None
+            continue
+        if relative == 0 and not stripped.startswith("- "):
             in_ignore = stripped == "ignore:"
             match = _DEPENDABOT_SCALAR.match(stripped)
             if match is None:
@@ -4311,15 +4383,16 @@ def _dependabot_update_record(body: list[tuple[int, str]]) -> _DependabotUpdate:
             key = match.group("key")
             value = _strip_inline_comment(match.group("value").strip())
             if key == "ignore" and value.startswith("["):
-                ignored.extend(_flow_ignore_items(value))
+                if value.count("[") > value.count("]"):
+                    continued = value
+                else:
+                    ignored.extend(_flow_ignore_items(value))
                 continue
             scalars[key] = _unquote_scalar(value)
             continue
-        if not in_ignore or relative < 2:
+        if not in_ignore:
             continue
-        item = _DEPENDABOT_ITEM.match(stripped)
-        if item is not None and item.group("key") == "dependency-name":
-            ignored.append(_unquote_scalar(_strip_inline_comment(item.group("value").strip())))
+        ignored.extend(_ignore_item_names(stripped))
     assert "package-ecosystem" in scalars, (
         f"every 'updates:' entry must name a package-ecosystem, got keys {sorted(scalars)}"
     )
@@ -4330,19 +4403,47 @@ def _dependabot_update_record(body: list[tuple[int, str]]) -> _DependabotUpdate:
     )
 
 
+def _ignore_item_names(text: str) -> list[str]:
+    """Return the ``dependency-name`` values one ``ignore:`` item states.
+
+    Args:
+        text: One nested item, written either ``- dependency-name: "torch"`` or
+            as a flow mapping ``- {dependency-name: "torch"}``.
+
+    Returns:
+        The names the item carries, empty when it names no dependency: an
+        ``update-types:`` line under an item is not a second name.
+
+    """
+    plain = _DEPENDABOT_ITEM.match(text)
+    if plain is not None:
+        if plain.group("key") != "dependency-name":
+            return []
+        value = _strip_inline_comment(plain.group("value").strip())
+        return [_unquote_scalar(value)]
+    mapping = text.removeprefix("- ").strip()
+    if mapping.startswith("{"):
+        return _flow_ignore_items(mapping)
+    return []
+
+
 def _flow_ignore_items(value: str) -> list[str]:
     """Return the ``dependency-name`` values of a flow-style ``ignore:`` list.
 
     Args:
-        value: The flow sequence as written, e.g.
-            ``[{dependency-name: "torch"}, {dependency-name: "nvidia-*"}]``.
+        value: The flow collection as written, e.g.
+            ``[{dependency-name: "torch"}, {dependency-name: "nvidia-*"}]`` or
+            the single mapping ``{dependency-name: "torch"}``.
 
     Returns:
         The ``dependency-name`` values, in file order.
 
     """
-    assert value.startswith("[") and value.endswith("]"), (
-        f"'ignore:' must be a block sequence or a '[...]' flow sequence, got: {value!r}"
+    assert (value.startswith("[") and value.endswith("]")) or (
+        value.startswith("{") and value.endswith("}")
+    ), (
+        "'ignore:' must be a block sequence, a '[...]' flow sequence or a "
+        f"'{{...}}' flow mapping item, got: {value!r}"
     )
     return [
         _unquote_scalar(match.group("value").strip())
@@ -4358,11 +4459,14 @@ def _resolves_root(directory: str | None) -> bool:
             states no such key.
 
     Returns:
-        True for the root, written either ``/`` or ``.``; false for ``None``, so
-        an entry that says nothing cannot pass as if it named the root.
+        True for a truthy path that normalises to the root: ``/``, ``.``,
+        ``./``, ``/.`` and ``//``. False for ``None`` and for the empty scalar,
+        so an entry that says nothing cannot pass as if it named the root.
 
     """
-    return directory in {"/", "."}
+    if directory is None or directory == "":
+        return False
+    return directory.strip("/") in {"", "."}
 
 
 def _dependabot_violations(config: str) -> list[str]:
@@ -4629,13 +4733,63 @@ class TestDependabotUpdateEcosystems:
         )
 
     @pytest.mark.parametrize(
+        "spelling",
+        ("./", "/.", "//"),
+        ids=("dot-slash", "slash-dot", "double-slash"),
+    )
+    def test_a_root_directory_written_with_an_extra_separator_passes(self, spelling: str) -> None:
+        """Every spelling of the root the pin used to accept must still pass.
+
+        ``directory`` is a path, so ``./``, ``/.`` and ``//`` name the root just
+        as ``/`` and ``.`` do. Narrowing the accepted set turns a valid file into
+        a red run, which is the false RED these shape pins exist to rule out.
+        """
+        config = CONFORMING_DEPENDABOT_CONFIG.replace('directory: "/"', f'directory: "{spelling}"')
+
+        parsed = _dependabot_updates(config)
+        violations = _dependabot_violations(config)
+
+        assert [entry.directory for entry in parsed] == [spelling, spelling], (
+            f"the parser must keep {spelling!r} as the entry's directory, not rewrite it"
+        )
+        assert violations == [], (
+            f"{spelling!r} names the repository root, so both entries must pass; got: {violations}"
+        )
+
+    @pytest.mark.parametrize("directory", (None, ""), ids=("absent", "empty"))
+    def test_the_root_predicate_rejects_a_directory_that_states_nothing(
+        self, directory: str | None
+    ) -> None:
+        """A missing or empty ``directory`` must not pass as the root.
+
+        Reading the absence as ``""`` and then as the root made the pin pass on
+        an entry Dependabot rejects, so ``None`` and the empty scalar stay
+        outside the accepted set while every real spelling stays inside it.
+        """
+        assert _resolves_root(directory) is False, (
+            f"{directory!r} states no location, so it must not pass as the root"
+        )
+
+    @pytest.mark.parametrize(
         ("shape", "config"),
         (
             ("block", DEPENDABOT_BLOCK_STYLE_ENTRY),
             ("zero-indent", DEPENDABOT_ZERO_INDENT_ENTRY),
             ("flow-ignore", DEPENDABOT_FLOW_STYLE_IGNORE_ENTRY),
+            ("flow-mapping-item", DEPENDABOT_FLOW_MAPPING_ITEM_ENTRY),
+            ("key-column-ignore", DEPENDABOT_KEY_COLUMN_IGNORE_ENTRY),
+            ("zero-indent-trailing-key", DEPENDABOT_ZERO_INDENT_TRAILING_KEY_ENTRY),
+            ("multiline-flow-ignore", DEPENDABOT_MULTILINE_FLOW_IGNORE_ENTRY),
         ),
-        ids=("block", "zero-indent", "flow-ignore"),
+        ids=(
+            "block",
+            "zero-indent",
+            "flow-ignore",
+            "flow-mapping-item",
+            "key-column-ignore",
+            "zero-indent-trailing-key",
+            "multiline-flow-ignore",
+        ),
     )
     def test_the_parser_reads_one_entry_from_each_legal_shape(
         self, shape: str, config: str
@@ -4643,8 +4797,10 @@ class TestDependabotUpdateEcosystems:
         """Every legal spelling of one entry must parse to the same record.
 
         A maintainer who reformats a valid ``dependabot.yml`` must not get a red
-        suite for no defect: the ``-`` markers of ``updates:`` may sit at the
-        key's own column, and ``ignore:`` may be a flow sequence.
+        suite for no defect. The ``-`` markers of ``updates:`` may sit at the
+        key's own column, and the block still ends at the next top-level key; an
+        ``ignore:`` item may be a flow mapping, the sequence may sit at its
+        key's own column, and a flow sequence may wrap over several lines.
         """
         expected = _DependabotUpdate(
             package_ecosystem="uv",
@@ -4658,6 +4814,22 @@ class TestDependabotUpdateEcosystems:
             f"the {shape} spelling is valid YAML for the same entry, so it must parse "
             f"to {[expected]}, got: {parsed}"
         )
+
+    def test_the_parser_refuses_a_mapping_key_under_an_indented_updates(self) -> None:
+        """A key where an indented ``updates:`` needs a ``- `` item is refused.
+
+        Only a zero-indented ``updates:`` frees that column for the next
+        top-level key. Under an indented one the column belongs to the entries,
+        so a mapping key there means the file was mangled and the reader must
+        say so instead of reading a partial entry.
+        """
+        mangled = DEPENDABOT_BLOCK_STYLE_ENTRY.replace(
+            "    ignore:",
+            '  registries:\n    python-index: "https://example.invalid/simple/"\n    ignore:',
+        )
+
+        with pytest.raises(AssertionError, match="not a '- ' item"):
+            _dependabot_updates(mangled)
 
     def test_the_pin_rejects_a_recommented_python_entry(self) -> None:
         """Commenting the Python block out must report the Python pin."""
