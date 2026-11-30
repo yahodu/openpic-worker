@@ -4121,6 +4121,164 @@ def _with_trigger_option(text: str, event: str, option: str, value: str) -> str:
     return "\n".join([*lines[: event_index + 1], replacement, *lines[event_index + 1 :]]) + "\n"
 
 
+def _on_block_body(lines: Sequence[str], event: str) -> tuple[list[str], int, int, int]:
+    """Return the ``on:`` block's lines and where one event key sits in them.
+
+    The block is read the way YAML reads it: every line between the document-root
+    ``on:`` key and the next column-0 line, with the event keys all at one
+    indentation and an event's own options deeper still.
+
+    Args:
+        lines: Workflow lines, original indentation intact.
+        event: The event key the probe edits, for example ``pull_request``.
+
+    Returns:
+        The block's own lines, the index of the document-root ``on:`` line, the
+        offset of the event key inside the returned block and the indentation the
+        event keys share.
+
+    """
+    on_index = next(
+        index
+        for index, line in enumerate(lines)
+        if not line.startswith((" ", "\t", "#")) and line.strip() == "on:"
+    )
+    end = next(
+        (
+            index
+            for index in range(on_index + 1, len(lines))
+            if lines[index].strip() and len(lines[index]) - len(lines[index].lstrip()) == 0
+        ),
+        len(lines),
+    )
+    body = list(lines[on_index + 1 : end])
+    indents = [len(line) - len(line.lstrip()) for line in body if line.strip()]
+    empty_block = (
+        "the probe cannot edit a trigger option in a workflow whose document-root `on:` "
+        "block declares no event key"
+    )
+    assert indents, empty_block
+    event_indent = min(indents)
+    event_offset: int | None = None
+    for offset, line in enumerate(body):
+        if len(line) - len(line.lstrip()) != event_indent:
+            continue
+        match = _WORKFLOW_KEY.match(line.strip())
+        if match is not None and match.group("key") == event:
+            event_offset = offset
+            break
+    missing_event = (
+        f"the probe cannot edit `{event}:` in this workflow: its document-root `on:` block "
+        "does not list that event as a key at the block's own indentation"
+    )
+    assert event_offset is not None, missing_event
+    return body, on_index, event_offset, event_indent
+
+
+def _with_four_space_trigger_option(text: str, event: str, option: str, value: str) -> str:
+    """Return the workflow with its ``on:`` block in 4-space steps and one option set.
+
+    YAML bounds an option's indentation only to "deeper than its event key", so a
+    workflow that indents every level of its ``on:`` block by four spaces is legal
+    and declares the same filters as the two-space spelling. The probe widens the
+    block to that shape, so a reader that accepts only ``event_indent + 2`` sees no
+    option at all.
+
+    Args:
+        text: Workflow YAML as written.
+        event: The event key to edit, for example ``pull_request``.
+        option: The event option key, for example ``paths`` or ``types``.
+        value: The option's flow value, for example ``['src/**']``.
+
+    Returns:
+        The edited workflow text.
+
+    """
+    lines = text.splitlines()
+    body, on_index, event_offset, event_indent = _on_block_body(lines, event)
+    widened = [
+        " " * ((len(line) - len(line.lstrip())) * 2) + line.lstrip() if line.strip() else line
+        for line in body
+    ]
+    tail = lines[on_index + 1 + len(body) :]
+    event_indent *= 2
+    option_indent = event_indent * 2
+    replacement = f"{' ' * option_indent}{option}: {value}"
+    block_end = next(
+        (
+            offset
+            for offset in range(event_offset + 1, len(widened))
+            if widened[offset].strip()
+            and len(widened[offset]) - len(widened[offset].lstrip()) <= event_indent
+        ),
+        len(widened),
+    )
+    for offset in range(event_offset + 1, block_end):
+        line = widened[offset]
+        if len(line) - len(line.lstrip()) != option_indent:
+            continue
+        match = _WORKFLOW_KEY.match(line.strip())
+        if match is not None and match.group("key") == option:
+            widened[offset] = replacement
+            break
+    else:
+        widened.insert(event_offset + 1, replacement)
+    return "\n".join([*lines[: on_index + 1], *widened, *tail]) + "\n"
+
+
+def _with_block_sequence_trigger_option(
+    text: str, event: str, option: str, items: Sequence[str]
+) -> str:
+    """Return the workflow with one trigger option written as a block sequence.
+
+    ``types:`` above ``- opened`` lines is the same list as the flow spelling
+    ``types: [opened]``, and both are legal YAML, so a reader that reads only the
+    inline value judges an empty list.
+
+    Args:
+        text: Workflow YAML as written.
+        event: The event key to edit, for example ``pull_request``.
+        option: The event option key, for example ``types``.
+        items: The sequence entries, one per ``- item`` line.
+
+    Returns:
+        The edited workflow text.
+
+    """
+    lines = text.splitlines()
+    body, on_index, event_offset, event_indent = _on_block_body(lines, event)
+    tail = lines[on_index + 1 + len(body) :]
+    option_indent = event_indent + 2
+    block_end = next(
+        (
+            offset
+            for offset in range(event_offset + 1, len(body))
+            if body[offset].strip()
+            and len(body[offset]) - len(body[offset].lstrip()) <= event_indent
+        ),
+        len(body),
+    )
+    declared: list[str] = []
+    for offset in range(event_offset + 1, block_end):
+        line = body[offset]
+        if len(line) - len(line.lstrip()) != option_indent:
+            continue
+        match = _WORKFLOW_KEY.match(line.strip())
+        if match is not None:
+            declared.append(match.group("key"))
+    already_declared = (
+        f"the probe writes `{option}:` as a block sequence, so the event's block must not "
+        f"already declare that key; `{event}:` declares {declared}"
+    )
+    assert option not in declared, already_declared
+    replacement = [
+        f"{' ' * option_indent}{option}:",
+        *(f"{' ' * (option_indent + 2)}- {item}" for item in items),
+    ]
+    body[event_offset + 1 : event_offset + 1] = replacement
+    return "\n".join([*lines[: on_index + 1], *body, *tail]) + "\n"
+
+
 class TestRequiredCheckFence:
     """U16 — the recommended check list is the G3 set, and every name is real.
 
@@ -4158,6 +4316,18 @@ class TestRequiredCheckFence:
     ``needs:`` gate, a bot carve-out, a ``branches:`` filter and a ``types:`` list
     with ``opened`` reachable, which is what stops the repair from becoming "any
     ``if:``, or any trigger option block, is a refusal".
+
+    Each of those three shapes has more than one legal spelling, and the guard has
+    to judge the shape rather than one spelling of it. An ``on:`` block may indent
+    every level by four spaces instead of two, which puts the options at
+    ``event_indent + 4``; a ``types:`` list may be written as a block sequence, so
+    the activities sit on ``- item`` lines under an empty value; and ``(false)``,
+    ``FALSE``, ``${{ (false) }}``, ``${{ false }} && true`` and ``!true`` all
+    evaluate to false without being the bare atom. Every one of those rows is
+    pinned against its own accepted control — ``branches: [main]``, a ``types:``
+    list that keeps ``opened``, ``TRUE``, ``!false``, ``false || true`` — so a
+    wider reader cannot become "any deeper line is a filter" or "any condition this
+    guard cannot parse is a refusal".
 
     Reachability is judged through the *spelling* of the job-level key as well as
     its value. YAML accepts whitespace before a colon and reads a quoted key as the
@@ -4404,6 +4574,198 @@ class TestRequiredCheckFence:
         assert findings == [], (
             f"`types: {value}` keeps `opened`, so the workflow runs for a newly opened PR "
             f"and {name} can report; the guard reported it: {findings}"
+        )
+
+    @pytest.mark.parametrize(
+        ("option", "value", "clause"),
+        [
+            ("paths", "['src/**']", "path"),
+            ("paths-ignore", "['docs/**']", "path"),
+            ("types", "[labeled]", "types"),
+        ],
+        ids=["paths", "paths-ignore", "types-without-opened"],
+    )
+    def test_a_four_space_indented_pull_request_option_is_reported(
+        self, repo_root: Path, option: str, value: str, clause: str
+    ) -> None:
+        """A trigger block indented in 4-space steps carries the same filter.
+
+        YAML bounds an option's indentation only to "deeper than its event key", so a
+        workflow whose whole ``on:`` block is indented by four spaces
+        (``pull_request:`` at 4, ``paths:`` at 8) declares the same filter as the
+        two-space spelling. A reader that accepts an option only at
+        ``event_indent + 2`` reads no option at all, so every disarm in such a
+        workflow is silent.
+        """
+        name, reported = _report_after_editing_workflow(
+            repo_root,
+            lambda text, _job: _with_four_space_trigger_option(text, "pull_request", option, value),
+        )
+        findings = [entry for entry in reported if name in entry]
+
+        assert findings != [], (
+            f"`{option}: {value}` on the `pull_request:` trigger makes the workflow skip "
+            f"the PRs it does not match, whatever the block's indentation, so {name} "
+            f"cannot be a required check; the guard reported {reported} and not {name}"
+        )
+        assert clause in findings[0].lower(), (
+            "the failure must name the clause that disarms the check so the author knows "
+            f"to drop the filter; got: {findings[0]}"
+        )
+
+    @pytest.mark.parametrize(
+        ("option", "value"),
+        [("branches", "[main]"), ("types", "[opened, synchronize]")],
+        ids=["branches", "types-with-opened"],
+    )
+    def test_a_four_space_indented_pull_request_option_that_does_not_narrow_is_not_reported(
+        self, repo_root: Path, option: str, value: str
+    ) -> None:
+        """Widening the option reader must not turn every legal option into a refusal.
+
+        ``branches: [main]`` still runs for every PR that targets ``main``, and a
+        ``types:`` list that keeps ``opened`` still runs for a newly opened PR, so
+        both stay reachable in the 4-space spelling just as in the two-space one.
+        """
+        name, reported = _report_after_editing_workflow(
+            repo_root,
+            lambda text, _job: _with_four_space_trigger_option(text, "pull_request", option, value),
+        )
+        findings = [entry for entry in reported if name in entry]
+
+        assert findings == [], (
+            f"`{option}: {value}` on the `pull_request:` trigger does not keep the check "
+            f"off a pull request head, so {name} stays reachable; the guard reported it: "
+            f"{findings}"
+        )
+
+    def test_a_block_sequence_types_that_keeps_opened_is_not_reported(
+        self, repo_root: Path
+    ) -> None:
+        """``types:`` above ``- opened`` lines is the flow list, not an empty list.
+
+        ``types:`` above ``- opened`` and ``- synchronize`` is legal YAML and the
+        same set of activities as ``types: [opened, synchronize]``. Reading only
+        the inline value judges an empty list, which drops ``opened`` and refuses a
+        workflow that can report on every new PR.
+        """
+        name, reported = _report_after_editing_workflow(
+            repo_root,
+            lambda text, _job: _with_block_sequence_trigger_option(
+                text, "pull_request", "types", ["opened", "synchronize"]
+            ),
+        )
+        findings = [entry for entry in reported if name in entry]
+
+        assert findings == [], (
+            "a block-sequence `types:` that keeps `opened` still runs for a newly opened "
+            f"PR, so {name} can report; the guard reported it: {findings}"
+        )
+
+    @pytest.mark.parametrize(
+        ("items", "dropped"), [(["labeled"], "labeled"), (["reopened"], "reopened")]
+    )
+    def test_a_block_sequence_types_that_drops_opened_is_reported(
+        self, repo_root: Path, items: list[str], dropped: str
+    ) -> None:
+        """A block-sequence ``types:`` without ``opened`` must still be refused.
+
+        The refusal has to quote the activities it read, so an author can see which
+        list drops ``opened``; a refusal of an empty value names nothing and hides
+        whether the sequence was read at all.
+        """
+        name, reported = _report_after_editing_workflow(
+            repo_root,
+            lambda text, _job: _with_block_sequence_trigger_option(
+                text, "pull_request", "types", items
+            ),
+        )
+        findings = [entry for entry in reported if name in entry]
+
+        assert findings != [], (
+            f"a block-sequence `types:` of {items} drops `opened`, so the workflow never "
+            f"runs for a newly opened PR and {name} cannot be a required check; the guard "
+            f"reported {reported} and not {name}"
+        )
+        assert "types" in findings[0].lower(), (
+            "the failure must name the clause that disarms the check so the author knows "
+            f"to widen `types:` with `opened`; got: {findings[0]}"
+        )
+        assert dropped in findings[0], (
+            "the refusal must quote the activity list it read, so a block-sequence "
+            f"`types:` is judged on its items and not on an empty value; got: {findings[0]}"
+        )
+
+    @pytest.mark.parametrize(
+        "condition",
+        ["(false)", "FALSE", "${{ (false) }}", "${{ false }} && true", "!true"],
+        ids=[
+            "parenthesised",
+            "uppercase",
+            "wrapped-parenthesised",
+            "wrapped-conjunct",
+            "negated-true",
+        ],
+    )
+    def test_a_gating_job_disarmed_with_any_constant_false_spelling_is_reported(
+        self, repo_root: Path, condition: str
+    ) -> None:
+        """Every spelling that evaluates to false is the same constant-false disarm.
+
+        GitHub's expression language reads ``(false)``, ``FALSE``, ``${{ (false) }}``,
+        ``${{ false }} && true`` and ``!true`` as false, and none of them names
+        ``github.event_name``, so an event-comparison reader reports nothing. A
+        reader that strips the ``${{ }}`` wrapper only when it wraps the whole value
+        also misses a wrapped conjunct.
+        """
+        name, reported = _report_after_editing_workflow(
+            repo_root, lambda text, job: _with_job_condition(text, job, condition)
+        )
+        findings = [entry for entry in reported if name in entry]
+
+        assert findings != [], (
+            f"a gating job whose job-level `if:` is `{condition}` can never run, so its "
+            f"check never appears on a pull request head; the guard reported {reported} "
+            f"and not {name} — every spelling of a constant false is a refusal, not an "
+            "`if:` the guard cannot judge"
+        )
+        assert "false" in findings[0].lower(), (
+            "the failure must name the clause that disarms the check so the author knows "
+            f"to drop the constant-false `if:`; got: {findings[0]}"
+        )
+
+    @pytest.mark.parametrize(
+        "condition",
+        [
+            "${{ true }}",
+            "always()",
+            "false || github.actor != 'dependabot[bot]'",
+            "needs.project.outputs.python == 'true'",
+            "TRUE",
+            "!false",
+            "false || true",
+            "${{ github.actor != 'dependabot[bot]' }} && true",
+        ],
+    )
+    def test_a_gating_job_whose_condition_is_not_a_constant_false_is_not_reported(
+        self, repo_root: Path, condition: str
+    ) -> None:
+        """Widening the constant-false reader must not refuse a condition that can run.
+
+        ``TRUE``, ``!false`` and ``false || true`` are constant true; the bot
+        carve-outs and the ``needs:`` gate still run for a non-bot head, including
+        when a wrapped conjunct sits in front of them. A repair that read "any
+        wrapper, parenthesis or ``!``" as false would redden the gates this class
+        already protects.
+        """
+        name, reported = _report_after_editing_workflow(
+            repo_root, lambda text, job: _with_job_condition(text, job, condition)
+        )
+        findings = [entry for entry in reported if name in entry]
+
+        assert findings == [], (
+            f"a job-level `if:` of `{condition}` can still run on a pull request, so its "
+            f"check does report; the guard reported {name} as unreachable: {findings}"
         )
 
     def test_the_documented_bot_carve_outs_do_not_read_as_unreachable(
