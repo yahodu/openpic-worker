@@ -5647,6 +5647,82 @@ updates:
              {dependency-name: "nvidia-*"}]  # names
 """
 
+#: A ``labels:`` value that is the plain scalar ``a[b``. In block context a flow
+#: bracket inside a plain scalar is ordinary text, so this line opens no
+#: collection and PyYAML reads one label plus the two ``ignore`` names below it.
+#: A scanner that counts the bracket reports a depth of one, folds the
+#: ``ignore:`` block into that value and reads an empty ignore list on a legal
+#: file.
+DEPENDABOT_PLAIN_SCALAR_BRACKET_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels: a[b
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+#: YAML writes a ``'`` inside a single-quoted scalar as ``''``, so this line is
+#: one label, ``it's # 1``, and the `` #`` is scalar text. A span that closes on
+#: the first quote of the pair takes the second as plain text, starts a comment
+#: there, and folds the ``ignore:`` block away: the list reads empty.
+DEPENDABOT_SINGLE_QUOTE_DOUBLED_HASH_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels: ['it''s # 1']
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+#: The same doubling on the ``ignore:`` side: YAML reads the first name as
+#: ``it's # x``. A span that closes on the first quote of the pair cuts the value
+#: at the `` #`` and keeps the stray quote, so the record carries a name the
+#: file does not state.
+DEPENDABOT_BLOCK_ITEM_DOUBLED_SINGLE_QUOTE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      - dependency-name: 'it''s # x'
+      - dependency-name: 'nvidia-*'
+"""
+
+#: A ``labels:`` block sequence whose only item is a quoted scalar, so the quote
+#: follows a ``- `` item marker. A scalar can start there, the span is scalar
+#: text, and the ``ignore:`` block below it stays its own value.
+DEPENDABOT_QUOTED_ITEM_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels:
+      - "deps"
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+#: A value that carries ``note:"draft"`` inside one plain scalar. YAML needs a
+#: space after the ``:`` that separates a mapping key from its value, so the
+#: quotes open nothing here and the line is plain text. PyYAML reads it as the
+#: ``labels`` value and keeps the two ``ignore`` names.
+DEPENDABOT_COLON_NO_SPACE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels: note:"draft"
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
 
 @dataclass(frozen=True)
 class _DependabotUpdate:
@@ -6351,6 +6427,22 @@ class TestDependabotUpdateEcosystems:
             f"{directory!r} states no location, so it must not pass as the root"
         )
 
+    def test_the_flow_depth_ignores_a_bracket_in_plain_scalar_text(self) -> None:
+        """A ``[`` inside a block-context plain scalar must not open a collection.
+
+        ``labels: a[b`` is one plain scalar: in block context a flow bracket is
+        text unless a collection can start at it. A depth of one makes the reader
+        fold the ``ignore:`` block below the line into that value, which empties
+        the ignore list on a file YAML reads correctly.
+        """
+        depth = _flow_depth("    labels: a[b")
+
+        assert depth == 0, (
+            "'labels: a[b' carries no flow collection, so the line is complete and the "
+            f"depth must be 0; got: {depth}. A positive depth folds the following "
+            "ignore: block into the labels value"
+        )
+
     @pytest.mark.parametrize(
         ("shape", "config", "ignored"),
         (
@@ -6457,6 +6549,31 @@ class TestDependabotUpdateEcosystems:
                 DEPENDABOT_QUOTED_SCALAR_ON_WRAPPED_FLOW_ENTRY,
                 GPU_SENSITIVE_DEPENDENCIES,
             ),
+            (
+                "plain-scalar-bracket",
+                DEPENDABOT_PLAIN_SCALAR_BRACKET_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "single-quote-doubled-hash",
+                DEPENDABOT_SINGLE_QUOTE_DOUBLED_HASH_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "block-item-doubled-single-quote",
+                DEPENDABOT_BLOCK_ITEM_DOUBLED_SINGLE_QUOTE_ENTRY,
+                ("it's # x", "nvidia-*"),
+            ),
+            (
+                "dash-item-quoted",
+                DEPENDABOT_QUOTED_ITEM_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "colon-no-space",
+                DEPENDABOT_COLON_NO_SPACE_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
         ),
         ids=(
             "block",
@@ -6482,6 +6599,11 @@ class TestDependabotUpdateEcosystems:
             "escaped-quote-in-quote",
             "quoted-hash-in-block-ignore-item",
             "quoted-scalar-on-wrapped-flow",
+            "plain-scalar-bracket",
+            "single-quote-doubled-hash",
+            "block-item-doubled-single-quote",
+            "dash-item-quoted",
+            "colon-no-space",
         ),
     )
     def test_the_parser_reads_one_entry_from_each_legal_shape(
@@ -6512,11 +6634,28 @@ class TestDependabotUpdateEcosystems:
 
         A quoted value is scalar text on the ``ignore:`` side as well: a `` #``
         inside one belongs to the dependency name, and a quoted name on either
-        line of a wrapped flow collection belongs to that collection.
+        line of a wrapped flow collection belongs to that collection. YAML also
+        writes a ``'`` inside a single-quoted scalar as ``''``: a scalar closes
+        on the second quote of the pair, not the first, so ``'it''s # x'`` is
+        one name carrying a hash, and ``['it''s # 1']`` is one complete flow
+        sequence.
+
+        A flow bracket in block-context plain-scalar text opens nothing.
+        ``labels: a[b`` is one plain scalar, so the line is complete and the
+        ``ignore:`` block below it keeps its two names; a depth that counts that
+        bracket folds the block into the ``labels`` value. The ``[`` in
+        ``labels: [dependabot's]`` is a real opener because it follows ``: ``,
+        which is the difference the plain-scalar rows pin.
+
+        The other two rows pin where a quote does and does not open a scalar. A
+        quoted item after a ``- `` marker is a scalar (``- "deps"``), while
+        ``note:"draft"`` after a value's own text is not: YAML needs a space
+        after a mapping key's ``:``, so those quotes are plain text.
 
         Every fixture in this matrix is legal YAML. ``uv run --frozen --with
-        pyyaml`` reads two ``ignore`` names from each, and reads the expected
-        tuple of every row: ``torch # not a comment`` included.
+        pyyaml`` reads the expected ``ignore`` tuple from every row:
+        ``torch # not a comment`` and ``it's # x`` included, and the two names
+        from each of the rest.
         """
         expected = _DependabotUpdate(
             package_ecosystem="uv",
