@@ -9205,8 +9205,23 @@ class TestWorkflowMutationHelper:
 #: The label that must open a spec class docstring: the number, then an em dash.
 _SPEC_LABEL_PREFIX = re.compile(r"^U([0-9]+) — ")
 
-#: A numbered label anywhere in a docstring, which the module preamble must not carry.
-_SPEC_LABEL_ANYWHERE = re.compile(r"U[0-9]+ — ")
+#: A label token anywhere in a docstring, which the module preamble must not carry.
+#: Only the ``U`` and its digits are part of the rule: the separator, the bold marker
+#: and the line position around them are free, because the numbered list itself is
+#: what ADR-0008 D1 removes.
+_SPEC_LABEL_TOKEN = re.compile(r"U[0-9]+")
+
+#: The sentence a synthetic row inserts its probe line before, as the matrix measured.
+_PREAMBLE_ANCHOR = "Every guard is hermetic:"
+
+#: A preamble with the shipped shape, so a synthetic row never mutates the text the
+#: real-tree spec reads: it inserts one line before the anchor sentence, exactly as the
+#: measured matrix did, and the module under pin stays untouched.
+_PREAMBLE_SAMPLE = """\
+Guard specs for a module whose spec classes own their numbered labels.
+
+Every guard is hermetic: it reads a file or runs a fixed command, never the network.
+"""
 
 #: The first label this module may use; the two lower numbers belong to ``test_settings.py``.
 _FIRST_SPEC_LABEL = 3
@@ -9224,6 +9239,46 @@ def _own_module_tree(repo_root: Path) -> ast.Module:
 
     """
     return ast.parse((repo_root / __file__).read_text(encoding="utf-8"))
+
+
+def _numbered_labels_in(text: str) -> list[str]:
+    """Return every numbered spec label that appears anywhere in ``text``.
+
+    Args:
+        text: A module preamble, or any text a numbered list could hide in.
+
+    Returns:
+        The ``U<digits>`` tokens in the order they appear, so the caller can name each
+        offender. The shape around a token is not part of the rule: ``* U15 - …``, a
+        bolded ``**U15**``, an en dash, or a bare number that ends the line
+        reintroduces the shared append anchor just as much as ``U15 — `` does.
+
+    """
+    return cast("list[str]", _SPEC_LABEL_TOKEN.findall(text))
+
+
+def _preamble_with_line(preamble: str, line: str) -> str:
+    """Return ``preamble`` with ``line`` inserted on its own line before the anchor.
+
+    Args:
+        preamble: The module preamble, read from this module's own docstring.
+        line: The single line a synthetic row inserts.
+
+    Returns:
+        The rewritten preamble, with the anchor sentence still in place so the text
+        stays a realistic preamble.
+
+    Raises:
+        AssertionError: If the anchor sentence is missing, because then the row would
+            silently stop inserting where the measured matrix inserts.
+
+    """
+    assert _PREAMBLE_ANCHOR in preamble, (
+        f"the module preamble must keep the anchor sentence {_PREAMBLE_ANCHOR!r}, "
+        "otherwise a synthetic row inserts somewhere the matrix never measured"
+    )
+    head, _, tail = preamble.partition(_PREAMBLE_ANCHOR)
+    return f"{head}{line}\n{_PREAMBLE_ANCHOR}{tail}"
 
 
 def _spec_class_nodes(repo_root: Path) -> list[ast.ClassDef]:
@@ -9319,11 +9374,51 @@ class TestSpecLabelDiscipline:
     def test_the_module_docstring_carries_no_numbered_label(self, repo_root: Path) -> None:
         """The shared numbered list stays deleted, because it is the merge hotspot."""
         module_docstring = ast.get_docstring(_own_module_tree(repo_root)) or ""
-        numbered = _SPEC_LABEL_ANYWHERE.findall(module_docstring)
+        numbered = _numbered_labels_in(module_docstring)
 
         assert numbered == [], (
             "the module docstring must carry no numbered label — ownership lives in each "
             f"class docstring, because the shared list is the merge hotspot; found: {numbered}"
+        )
+
+    @pytest.mark.parametrize(
+        ("probe_line", "expected"),
+        [
+            pytest.param("* U15 — probe bullet", ["U15"], id="bullet-em-dash"),
+            pytest.param("U15 — probe sentence", ["U15"], id="no-bullet-sentence"),
+            pytest.param("1. U15 — probe bullet", ["U15"], id="ordered-list-item"),
+            pytest.param("## U15 — probe heading", ["U15"], id="markdown-heading"),
+            pytest.param("* U15 —\tprobe", ["U15"], id="tab-after-the-dash"),
+            pytest.param("* U15 —  probe", ["U15"], id="two-spaces-after-the-dash"),
+            pytest.param("* U15 - probe bullet", ["U15"], id="hyphen-separator"),
+            pytest.param("* **U15** — probe bullet", ["U15"], id="bold-label"),
+            pytest.param("* U15 —", ["U15"], id="label-ends-the-line"),
+            pytest.param("* U15 \N{EN DASH} probe bullet", ["U15"], id="en-dash-separator"),
+            pytest.param(None, [], id="control-shipped-preamble"),
+            pytest.param("* a sentence that names no label number", [], id="control-no-label"),
+        ],
+    )
+    def test_a_preamble_reports_a_label_in_every_shape(
+        self, repo_root: Path, probe_line: str | None, expected: list[str]
+    ) -> None:
+        """A ``U`` number is reported whatever the separator, the bolding or the position.
+
+        ``None`` is the calibration row: it probes this module's own preamble, read from
+        disk, which must report nothing. Every other row inserts its line into a fixed
+        sample preamble with the shipped shape, so a probe of the module under pin
+        reddens the real-tree spec and not this matrix.
+        """
+        if probe_line is None:
+            preamble = ast.get_docstring(_own_module_tree(repo_root)) or ""
+        else:
+            preamble = _preamble_with_line(_PREAMBLE_SAMPLE, probe_line)
+
+        reported = _numbered_labels_in(preamble)
+
+        assert reported == expected, (
+            "ADR-0008 D1 deletes the numbered list from the module preamble, so a label "
+            "reintroduces the shared append anchor however it is spelled; inserting "
+            f"{probe_line!r} must report {expected}, got {reported}"
         )
 
     def test_the_labels_are_contiguous(self, repo_root: Path) -> None:
