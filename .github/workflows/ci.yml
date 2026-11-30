@@ -6,11 +6,11 @@
 #    CPU-capable and exercise the device layer through a mock/fake backend.
 #    Anything that genuinely needs CUDA belongs in the manual GPU workflow
 #    described in .github/CI-CD.md, not in this gate.
-# 2. The repo is mid-rewrite: `pyproject.toml` does not exist yet. The
-#    `project` job detects that and every Python job skips, so `main` is not
-#    permanently red while the worker is being rewritten. The gates switch
-#    themselves on the moment a `pyproject.toml` lands; at that point the
-#    `needs: project` conditions can be deleted (they become dead weight).
+# 2. `pyproject.toml` is present, so the `project` job reports `python=true`
+#    and every Python job runs. The `needs: project` guards stay anyway:
+#    docs/CONVENTIONS.md §10.1 G3's bootstrap carve-out keys off this job's
+#    `python` output, and `cd.yml` / `codeql.yml` gate their work on the same
+#    detector — deleting a guard would delete the switch the carve-out reads.
 # 3. Jobs are independent (no `needs:` chains beyond the detector) so a
 #    dependency advisory cannot mask a genuine test regression, matching the
 #    separation-of-concerns rule the web app repo settled on.
