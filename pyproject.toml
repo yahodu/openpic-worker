@@ -7,7 +7,7 @@ name = "openpic-worker"
 description = "The OpenPic background worker (OP-153 skeleton; docs/CONVENTIONS.md)."
 requires-python = ">=3.12,<3.13"
 dynamic = ["version"]
-dependencies = []
+dependencies = ["requests==2.32.3"]
 
 [dependency-groups]
 # The toolchain the gates of conventions §8 and §10 pin. `ty` is Astral's
