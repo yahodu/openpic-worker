@@ -22,6 +22,7 @@ never the network, a container daemon or the wall clock beyond a duration budget
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import re
 import shlex
@@ -29,7 +30,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -266,6 +267,26 @@ _DOCKERFILE_SECRET_MARKERS = (
 )
 _ENV_NAME_PATTERN = re.compile(r"[A-Z][A-Z0-9_]*")
 _PLACEHOLDER_SEGMENT = re.compile(r"<[^<>]+>")
+#: An inline comment after a value; whitespace-separated so a `#` in a value stays.
+_INLINE_COMMENT = re.compile(r"\s+#.*$")
+#: The characters YAML and dotenv use to quote a scalar; one matching pair may wrap it.
+_QUOTE_CHARACTERS = frozenset({'"', "'"})
+#: The values the two placeholder definitions must agree on: the shapes compose's
+#: env parser normalises, the placeholders, and the working values it must reject.
+PLACEHOLDER_VALUE_MATRIX = (
+    "",
+    "<minio-root-password>",
+    '"<minio-root-password>"',
+    "'<minio-root-password>'",
+    '""',
+    "<minio-root-password>  # choose a strong one",
+    "example-password-2026",
+    '"example-password-2026"',
+    "minioadmin",
+    "***",
+    "<not-closed",
+    "x",
+)
 _ANY_PROBE = '''\
 """Probe module: an explicit ``Any`` must be rejected by the standard."""
 
@@ -1085,6 +1106,27 @@ def _secret_scan_violations(text: str) -> dict[str, str]:
     return violations
 
 
+def _template_value(value: str) -> str:
+    """Normalise an environment value the way compose's env parser reads it.
+
+    Compose strips an unquoted `` #…`` inline comment and one matching pair of
+    surrounding quotes before the value reaches the container, so a quoted or
+    commented placeholder is still a placeholder and a quoted literal is still a
+    literal.
+
+    Args:
+        value: The value as written after ``=``.
+
+    Returns:
+        The value without its inline comment and its outer quotes.
+
+    """
+    stripped = _INLINE_COMMENT.sub("", value.strip())
+    if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in _QUOTE_CHARACTERS:
+        return stripped[1:-1]
+    return stripped
+
+
 def _synthetic_scan_workflow(arm: str | None = None) -> str:
     """Return workflow text whose ``secret-scan`` job is the accepted two-arm shape.
 
@@ -1114,9 +1156,11 @@ def _synthetic_scan_workflow(arm: str | None = None) -> str:
 def _is_placeholder(value: str) -> bool:
     """Report whether an environment value is a documented placeholder.
 
-    An empty value or exactly one ``<angle-bracketed>`` token. A named sentinel
-    is not enough: ``example-password-2026`` contains ``example`` and is still a
-    working credential the stack would start with.
+    An empty value or exactly one ``<angle-bracketed>`` token, judged on the
+    value compose's env parser would read, so quoting and an inline comment are
+    not mistaken for a working value. A named sentinel is not enough:
+    ``example-password-2026`` contains ``example`` and is still a working
+    credential the stack would start with.
 
     Args:
         value: The value as written after ``=``.
@@ -1125,8 +1169,33 @@ def _is_placeholder(value: str) -> bool:
         True when the value is empty or one ``<angle-bracketed>`` token.
 
     """
-    stripped = value.strip()
-    return not stripped or _PLACEHOLDER_SEGMENT.fullmatch(stripped) is not None
+    normalised = _template_value(value)
+    return not normalised or _PLACEHOLDER_SEGMENT.fullmatch(normalised) is not None
+
+
+def _load_compose_hardening_guard(repo_root: Path) -> Callable[[str], bool]:
+    """Load the placeholder predicate the compose hardening guard applies.
+
+    The definition lives in two modules: U7 polices ``.env.example`` without
+    docker, and the integration guard needs the same predicate for its template
+    pin. Loading the second one here lets a spec compare the two verdicts.
+
+    Args:
+        repo_root: Repository root.
+
+    Returns:
+        The ``is_placeholder`` predicate of the integration guard.
+
+    """
+    path = repo_root / "tests" / "integration" / "test_compose_hardening.py"
+
+    assert path.is_file(), f"{path} must exist so the two guards can be compared"
+    spec = importlib.util.spec_from_file_location("compose_hardening_guard", path)
+
+    assert spec is not None and spec.loader is not None, f"{path} must be importable"
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return cast("Callable[[str], bool]", module.__dict__["_is_placeholder"])
 
 
 def _count(assignments: list[tuple[str, str]], name: str) -> int:
@@ -1620,6 +1689,10 @@ class TestEnvironmentTemplate:
             ("<minio-root-password>", True),
             ("<development|staging|production>", True),
             ("", True),
+            ('"<minio-root-user>"', True),
+            ("'<minio-root-password>'", True),
+            ('""', True),
+            ("<minio-root-password>  # choose a strong one", True),
             ("example", False),
             ("example-password-2026", False),
             ("todo-secret-2026", False),
@@ -1627,6 +1700,8 @@ class TestEnvironmentTemplate:
             ("<not-closed", False),
             ("x", False),
             ("***", False),
+            ('"example-password-2026"', False),
+            ("minioadmin", False),
         ],
     )
     def test_only_an_angle_bracketed_token_is_a_placeholder(
@@ -1636,9 +1711,30 @@ class TestEnvironmentTemplate:
 
         MinIO accepts ``example-password-2026`` as a root password, so the
         definition accepts only an empty value or exactly one ``<angle-bracketed>``
-        token.
+        token. Quoting and an unquoted inline comment are stripped first: compose's
+        env parser does the same, so they cannot turn a placeholder into a working
+        value.
         """
         assert _is_placeholder(value) is is_placeholder
+
+    def test_the_compose_guard_shares_this_placeholder_definition(self, repo_root: Path) -> None:
+        """The compose hardening guard must judge placeholders exactly as U7 does.
+
+        The predicate is defined in both guard modules; a silent divergence would
+        let one lane accept a value the other rejects, which is how the template
+        pin and the compose pin drift apart.
+        """
+        compose_guard = _load_compose_hardening_guard(repo_root)
+        disagreements = [
+            value
+            for value in PLACEHOLDER_VALUE_MATRIX
+            if compose_guard(value) is not _is_placeholder(value)
+        ]
+
+        assert disagreements == [], (
+            "tests/integration/test_compose_hardening.py and this module must share one "
+            f"placeholder definition; these values disagree: {disagreements}"
+        )
 
     def test_lines_are_well_formed_assignments(self, repo_root: Path) -> None:
         """Every line must be a comment or an uppercase ``NAME=value`` assignment."""
