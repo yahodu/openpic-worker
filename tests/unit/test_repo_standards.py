@@ -443,12 +443,17 @@ _WORKFLOW_KEY = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_-]*):(?P<value>.*)$")
 _JOB_KEY_INDENT = 4
 
 #: A job-level key. YAML accepts whitespace before the colon, so ``if : false`` is
-#: the same key as ``if: false``, and a job-level reader that matches only the
-#: tight spelling steps over the line — one space then disarms a job silently.
-#: ``_WORKFLOW_KEY`` stays strict for the step parser, whose assertion turns an
-#: unparseable step line into a failure rather than a silence, so only the
-#: job-level read is widened here.
-_JOB_KEY = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_-]*)\s*:(?P<value>.*)$")
+#: the same key as ``if: false``, and a quoted key is the same key again:
+#: ``"if":`` and ``'if':`` both parse as ``if``. A job-level reader that matches
+#: only the tight, bare spelling steps over the line — one space or one quote
+#: pair then disarms a job silently. The quote group is optional but must close:
+#: an unbalanced ``"if:`` is not a YAML key and stays unread rather than being
+#: guessed at. ``_WORKFLOW_KEY`` stays strict for the step parser, whose
+#: assertion turns an unparseable step line into a failure rather than a silence,
+#: so only the job-level read is widened here.
+_JOB_KEY = re.compile(
+    r"^(?P<quote>[\"']?)(?P<key>[A-Za-z_][A-Za-z0-9_-]*)(?P=quote)\s*:(?P<value>.*)$"
+)
 
 #: The YAML markers that introduce a block scalar rather than an inline value.
 _BLOCK_SCALAR_MARKERS = frozenset({"|", "|-", "|+", ">", ">-", ">+"})
@@ -845,21 +850,27 @@ def _workflow_job_body(text: str, job_id: str) -> list[str] | None:
     return None
 
 
-def _job_scalar(body: list[str], key: str) -> str | None:
-    """Return a scalar the job sets at job level, comments removed.
+def _job_scalars(body: list[str], key: str) -> list[str]:
+    """Return every value the job sets for a job-level key, comments removed.
 
-    The key is read with ``_JOB_KEY``, which accepts whitespace before the colon:
-    ``if : ${{ false }}`` is the same YAML key as ``if: ${{ false }}`` and must not
-    be read as an absent key.
+    The key is read with ``_JOB_KEY``, which accepts whitespace before the colon
+    and a matching quote pair: ``if : ${{ false }}`` and ``"if": ${{ false }}``
+    are the same YAML key as ``if: ${{ false }}`` and must not be read as an
+    absent key.
+
+    Every occurrence is returned, in body order: a mapping key is unique in YAML,
+    so a repeated key is malformed and the caller must see both values instead of
+    a first match that hides the one a parser keeps.
 
     Args:
         body: Job body lines, original indentation intact.
         key: The job-level key to read.
 
     Returns:
-        The value, or ``None`` when the job does not set the key.
+        The values, in the order the job declares them; empty when it sets none.
 
     """
+    values: list[str] = []
     for line in body:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -868,8 +879,26 @@ def _job_scalar(body: list[str], key: str) -> str | None:
             continue
         match = _JOB_KEY.match(stripped)
         if match is not None and match.group("key") == key:
-            return _strip_inline_comment(match.group("value").strip())
-    return None
+            values.append(_strip_inline_comment(match.group("value").strip()))
+    return values
+
+
+def _job_scalar(body: list[str], key: str) -> str | None:
+    """Return a scalar the job sets at job level, comments removed.
+
+    The key is read with ``_JOB_KEY``, so the spelling the reader accepts is the
+    one ``_job_scalars`` documents.
+
+    Args:
+        body: Job body lines, original indentation intact.
+        key: The job-level key to read.
+
+    Returns:
+        The first value, or ``None`` when the job does not set the key.
+
+    """
+    values = _job_scalars(body, key)
+    return values[0] if values else None
 
 
 def _job_condition(body: list[str]) -> str | None:
@@ -880,6 +909,13 @@ def _job_condition(body: list[str]) -> str | None:
     as a ``|`` block and ``security.yml`` writes the event filters inline, so both
     shapes are folded into one expression instead of being read by shape.
 
+    The key is read with ``_JOB_KEY`` at ``_JOB_KEY_INDENT``, the same reader and
+    indentation ``_job_scalars`` uses, so every spelling that is the YAML key
+    ``if`` (spaced colon, quoted key) is read here too. Reading only the tight,
+    bare spelling turns a job filtered to ``push`` into an unconditional one,
+    which is the reading the reachability spec treats as reporting on a pull
+    request.
+
     Args:
         body: Job body lines, original indentation intact.
 
@@ -889,9 +925,9 @@ def _job_condition(body: list[str]) -> str | None:
 
     """
     for index, line in enumerate(body):
-        if len(line) - len(line.lstrip()) != 4:
+        if len(line) - len(line.lstrip()) != _JOB_KEY_INDENT:
             continue
-        match = _WORKFLOW_KEY.match(line.strip())
+        match = _JOB_KEY.match(line.strip())
         if match is None or match.group("key") != "if":
             continue
         value = _strip_inline_comment(match.group("value")).strip()
@@ -902,7 +938,7 @@ def _job_condition(body: list[str]) -> str | None:
             inner = following.strip()
             if not inner:
                 continue
-            if len(following) - len(following.lstrip()) <= 4:
+            if len(following) - len(following.lstrip()) <= _JOB_KEY_INDENT:
                 break
             continuation.append(_strip_inline_comment(inner))
         return " ".join(continuation)
@@ -1472,6 +1508,12 @@ def _cd_image_scan_disarm_violations(
     the level the offending key sits at, because that level is where a maintainer
     has to look.
 
+    A job-level ``if:`` declared more than once is reported as well: the key may
+    appear once in a YAML mapping, and the condition that takes effect is chosen
+    by the parser's duplicate rule, so neither a first-match nor a last-match read
+    of the body can say whether the job runs. The check is scoped to ``if:``, the
+    key this channel reads; a repeated key elsewhere in the job is out of scope.
+
     Args:
         scan: The parsed scanner step.
         steps: The job's parsed steps, so a key on another step can be attributed.
@@ -1499,8 +1541,18 @@ def _cd_image_scan_disarm_violations(
             "reports the check-run as skipped, which is never a pass; it declares "
             f"{scan.condition!r}"
         )
-    job_condition = _job_scalar(body, "if")
-    if job_condition is not None and _condition_expression(job_condition) not in {
+    job_conditions = _job_scalars(body, "if")
+    if len(job_conditions) > 1:
+        violations[_PIN_CD_SCAN_CONDITIONAL] = (
+            f"the {CD_IMAGE_SCAN_JOB_ID} job must not declare a job-level `if:` more "
+            "than once: YAML makes a mapping key unique, so a repeated key is "
+            "malformed and the condition that takes effect is decided by the "
+            "parser's duplicate rule, not by this reader — a first match reports the "
+            "Dockerfile probe while the build and its scan never run. The rule is "
+            "scoped to a repeated `if:`; it declares "
+            f"{job_conditions!r}"
+        )
+    elif job_conditions and _condition_expression(job_conditions[0]) not in {
         "true",
         CD_IMAGE_SCAN_JOB_GUARD,
     }:
@@ -1508,7 +1560,7 @@ def _cd_image_scan_disarm_violations(
             f"the {CD_IMAGE_SCAN_JOB_ID} job may keep only the Dockerfile probe "
             f"(`if: {CD_IMAGE_SCAN_JOB_GUARD}`) or no condition at all: any other "
             "job-level `if:` can hold the build — and with it the scan — off a push to "
-            f"main while CD still reports green; it declares {job_condition!r}"
+            f"main while CD still reports green; it declares {job_conditions[0]!r}"
         )
     return violations
 
@@ -3623,19 +3675,28 @@ class TestRequiredCheckFence:
             "    if : github.event_name == 'push'",
             "    \"if\": github.event_name == 'push'",
             "    'if': github.event_name == 'push'",
+            "    \"if\" : github.event_name == 'push'",
+            "    'if' : github.event_name == 'push'",
         ],
-        ids=["spaced-colon", "double-quoted-key", "single-quoted-key"],
+        ids=[
+            "spaced-colon",
+            "double-quoted-key",
+            "single-quoted-key",
+            "double-quoted-key-and-spaced-colon",
+            "single-quoted-key-and-spaced-colon",
+        ],
     )
     def test_a_job_condition_is_read_through_every_job_key_spelling(
         self, condition_line: str
     ) -> None:
         """``_job_condition`` must read the job keys its sibling reader reads.
 
-        ``_job_scalar`` reads a job-level key with ``_JOB_KEY``, which accepts
-        whitespace before the colon; ``_job_condition`` is the other job-level
-        reader and matched only the tight, bare spelling. A gating job whose
-        ``if:`` is written ``if :`` then reads as no condition at all, which is
-        exactly what the reachability spec treats as unconditional.
+        ``job_scalars`` reads a job-level key with ``_JOB_KEY``, which accepts
+        whitespace before the colon and a matching quote pair; ``_job_condition`` is
+        the other job-level reader and matched only the tight, bare spelling. A
+        gating job whose ``if:`` is written ``if :`` then reads as no condition at
+        all, which is exactly what the reachability spec treats as unconditional.
+        The two widenings are independent, so the combined spellings are pinned.
         """
         body = [condition_line, "    runs-on: ubuntu-latest"]
 
@@ -3846,6 +3907,8 @@ class TestCdImageScan:
     either order (this class pins "false last", the earlier job-level control pins
     "false first"), because a first-match read hides the one GitHub honours and a
     last-match read would hide the shape the earlier control already demanded.
+    The duplicate rule is scoped to a repeated ``if:``, the key this guard reads;
+    it is not a general "no repeated job-level key" rule.
     """
 
     def test_the_cd_workflow_declares_the_image_build_job(self, repo_root: Path) -> None:
@@ -4063,8 +4126,18 @@ class TestCdImageScan:
 
     @pytest.mark.parametrize(
         "quoted_condition",
-        ['"if": ${{ false }}', "'if': ${{ false }}"],
-        ids=["double-quoted-key", "single-quoted-key"],
+        [
+            '"if": ${{ false }}',
+            "'if': ${{ false }}",
+            '"if" : ${{ false }}',
+            "'if' : ${{ false }}",
+        ],
+        ids=[
+            "double-quoted-key",
+            "single-quoted-key",
+            "double-quoted-key-and-spaced-colon",
+            "single-quoted-key-and-spaced-colon",
+        ],
     )
     def test_the_gate_rejects_a_quoted_job_condition(
         self, repo_root: Path, quoted_condition: str
@@ -4076,7 +4149,9 @@ class TestCdImageScan:
         push to ``main`` exactly as the tight spelling does. A reader that matches
         only a bare key steps over the line and returns ``None``, which the pin
         then reads as "no condition": the scan is disabled while every input pin
-        stays green.
+        stays green. Quoting the key and spacing the colon are independent edits, so
+        the combined spellings are pinned too: a fix that tolerates each on its own
+        but not both is the same silence with one more character in it.
         """
         disarmed = _mutate_workflow(
             _read(repo_root, CD_WORKFLOW),
@@ -4120,8 +4195,13 @@ class TestCdImageScan:
 
     @pytest.mark.parametrize(
         "second_condition",
-        ["if: ${{ false }}", "if : ${{ false }}"],
-        ids=["tight-second-key", "spaced-second-key"],
+        ["if: ${{ false }}", "if : ${{ false }}", '"if": ${{ false }}', "'if' : ${{ false }}"],
+        ids=[
+            "tight-second-key",
+            "spaced-second-key",
+            "double-quoted-second-key",
+            "single-quoted-and-spaced-second-key",
+        ],
     )
     def test_the_gate_rejects_a_repeated_job_condition(
         self, repo_root: Path, second_condition: str
@@ -4137,7 +4217,9 @@ class TestCdImageScan:
         correct either — #75's control inserts ``if: ${{ false }}`` *before* the
         shipped probe and must keep reporting it — so the duplicate itself is the
         violation and this pin owns the "false last" order while that control owns
-        the other.
+        the other. A duplicate is reported whatever the second key's spelling, so
+        the quoted rows prove the rule does not depend on the widened reader
+        recognizing only the bare form.
         """
         repeated = _mutate_workflow(
             _read(repo_root, CD_WORKFLOW),
@@ -4148,8 +4230,9 @@ class TestCdImageScan:
         violations = _cd_image_scan_violations(repeated)
 
         assert _PIN_CD_SCAN_CONDITIONAL in violations, (
-            "a repeated job-level `if:` is malformed YAML, and the one GitHub honours is "
-            "the last: the build never runs, so it must report "
+            "a repeated job-level `if:` is malformed YAML: the key may appear once, so "
+            "the condition that takes effect is chosen by the parser's duplicate rule "
+            "and this guard reads only the first; the duplicate itself must report "
             f"{_PIN_CD_SCAN_CONDITIONAL}, got: {violations}"
         )
         assert _PIN_CD_SCAN_CONTINUE_ON_ERROR not in violations, (
