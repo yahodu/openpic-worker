@@ -5327,11 +5327,15 @@ class TestRequiredCheckFence:
             "${{ false }} && ${{ true }}",
             "(false && true)",
             "${{ (false && true) }}",
+            "${{ false && true }} || false",
+            "false || ${{ false && true }}",
         ],
         ids=[
             "one-wrapper-per-conjunct",
             "parenthesised-conjunction",
             "wrapped-parenthesised-conjunction",
+            "group-left-of-disjunction",
+            "group-right-of-disjunction",
         ],
     )
     def test_a_gating_job_disarmed_by_a_compound_constant_false_is_reported(
@@ -5347,6 +5351,13 @@ class TestRequiredCheckFence:
         reader that peels ``${{ }}`` and ``( )`` from the outside only never
         reaches the literal inside a parenthesised conjunction. Both are the same
         disarm as ``false`` and must be refused, not reported as unjudgeable.
+
+        A disjunction is read the same way from the outside in. A ``${{ }}``
+        group is one operand, so the ``&&`` inside it belongs to that group and
+        not to the disjunction around it: ``${{ false && true }} || false`` and
+        its mirror are false on every head, and a reader that split the group's
+        ``&&`` into two disjunct atoms would read neither disjunct as a constant
+        and stay silent.
         """
         name, reported = _report_after_editing_workflow(
             repo_root, lambda text, job: _with_job_condition(text, job, condition)
@@ -5378,6 +5389,7 @@ class TestRequiredCheckFence:
             "${{ github.actor != 'dependabot[bot]' }} && ${{ true }}",
             "${{ false }} || ${{ true }}",
             "(github.actor != 'dependabot[bot]' && true)",
+            "(false && true) || ${{ github.actor != 'dependabot[bot]' }}",
         ],
     )
     def test_a_gating_job_whose_condition_is_not_a_constant_false_is_not_reported(
@@ -5390,6 +5402,12 @@ class TestRequiredCheckFence:
         when a wrapped conjunct sits in front of them. A repair that read "any
         wrapper, parenthesis or ``!``" as false would redden the gates this class
         already protects.
+
+        The disjunction rows need the same control from the other side. Reading a
+        ``${{ }}`` group inside a disjunction must not become "any disjunction is
+        constant false": ``(false && true) || ${{ github.actor != 'dependabot[bot]'
+        }}`` is false on a bot head and true on every other one, so the job still
+        runs and still reports.
         """
         name, reported = _report_after_editing_workflow(
             repo_root, lambda text, job: _with_job_condition(text, job, condition)
