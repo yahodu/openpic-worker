@@ -4609,15 +4609,17 @@ def _dependabot_updates(config: str) -> list[_DependabotUpdate]:
     value it did not recognise out of the record, which reddens the pin that
     owns it; an ``ignore:`` list it misses reads as an empty list and reddens
     the GPU-ignore pin. That is a false RED to fix here, not a silent pass on a
-    clean file. Boundaries measured today: a flow collection that continues at
-    column 0 under a zero-indented ``updates:`` (that column is where the next
-    top-level key starts), an anchored or tagged collection, a block scalar, and
-    a quoted scalar carrying an unbalanced bracket — the depth count that drives
-    the wrap is textual, so that line swallows the lines after it and the item
-    reads wrong, which reddens the pin that owns it. This is not a full
-    Dependabot schema check: an entry that states no ``directory`` still parses,
-    and ``_dependabot_violations`` reports that absence instead of reading it as
-    the repository root.
+    clean file. A quoted scalar is scalar text: a `` #`` or a flow bracket inside
+    its quotes neither starts a comment nor opens a collection, so a sibling key
+    spelled that way leaves the ``ignore:`` block below it intact. Read without
+    that quote awareness both shapes swallowed the block and left the ignore
+    list empty, which reddened the GPU-ignore pin with no diagnosis. Boundaries
+    measured today: a flow collection that continues at column 0 under a
+    zero-indented ``updates:`` (that column is where the next top-level key
+    starts), an anchored or tagged collection, and a block scalar. This is not
+    a full Dependabot schema check: an entry that states no ``directory`` still
+    parses, and ``_dependabot_violations`` reports that absence instead of
+    reading it as the repository root.
 
     Args:
         config: ``.github/dependabot.yml`` as written.
@@ -4705,6 +4707,56 @@ def _dependabot_entry_bodies(lines: list[str], start: int) -> list[list[tuple[in
     return bodies
 
 
+def _outside_quotes(text: str) -> list[tuple[int, str]]:
+    """Return the ``(index, character)`` pairs of ``text`` outside every quoted scalar.
+
+    A ``"…"`` or ``'…'`` span is scalar text: a ``#`` or a flow bracket written
+    inside it neither opens a comment nor a collection. A backslash escape
+    inside a double-quoted scalar is skipped, as YAML reads it.
+
+    Args:
+        text: One configuration line, comment and all.
+
+    Returns:
+        Every character that is not inside a quoted scalar, with its index.
+
+    """
+    outside: list[tuple[int, str]] = []
+    quote = ""
+    index = 0
+    while index < len(text):
+        character = text[index]
+        if quote:
+            if character == "\\" and quote == '"':
+                index += 2
+                continue
+            if character == quote:
+                quote = ""
+        elif character in _QUOTE_CHARACTERS:
+            quote = character
+        else:
+            outside.append((index, character))
+        index += 1
+    return outside
+
+
+def _strip_comment_outside_quotes(text: str) -> str:
+    """Drop a trailing ``# comment`` that starts outside every quoted scalar.
+
+    Args:
+        text: One configuration line, as written.
+
+    Returns:
+        The line without its trailing comment. A ``#`` inside a quoted scalar
+        is scalar text, so the line keeps its tail.
+
+    """
+    for index, character in _outside_quotes(text):
+        if character == "#" and index > 0 and text[index - 1] == " ":
+            return text[:index].rstrip()
+    return text
+
+
 def _flow_depth(text: str) -> int:
     """Return how many flow brackets ``text`` opens without closing.
 
@@ -4712,13 +4764,17 @@ def _flow_depth(text: str) -> int:
         text: One configuration line, with any inline comment already removed.
 
     Returns:
-        The number of ``[``/``{`` characters minus the number of ``]``/``}``
-        characters. Zero means every flow collection the line carries is
-        complete, so a wrapped collection is the only case with a positive
-        value.
+        The number of ``[``/``{`` characters outside a quoted scalar minus the
+        number of ``]``/``}`` characters outside one. Zero means every flow
+        collection the line carries is complete, so a wrapped collection is the
+        only legal case with a positive value.
 
     """
-    return sum(text.count(opener) for opener in "[{") - sum(text.count(closer) for closer in "]}")
+    return sum(
+        1 if character in "[{" else -1
+        for _, character in _outside_quotes(text)
+        if character in "[]{}"
+    )
 
 
 def _fold_flow_collections(body: list[tuple[int, str]]) -> list[tuple[int, str]]:
@@ -4743,15 +4799,15 @@ def _fold_flow_collections(body: list[tuple[int, str]]) -> list[tuple[int, str]]
     index = 0
     while index < len(body):
         relative, stripped = body[index]
-        text = _strip_inline_comment(stripped).strip()
+        text = _strip_comment_outside_quotes(stripped).strip()
         index += 1
         if text.endswith(":") and index < len(body):
-            following = _strip_inline_comment(body[index][1]).strip()
+            following = _strip_comment_outside_quotes(body[index][1]).strip()
             if following.startswith(("[", "{")):
                 text = f"{text} {following}"
                 index += 1
         while index < len(body) and _flow_depth(text) > 0:
-            text = f"{text} {_strip_inline_comment(body[index][1]).strip()}".strip()
+            text = f"{text} {_strip_comment_outside_quotes(body[index][1]).strip()}".strip()
             index += 1
         folded.append((relative, text))
     return folded
@@ -4819,7 +4875,7 @@ def _ignore_item_names(text: str) -> list[str]:
     if plain is not None:
         if plain.group("key") != "dependency-name":
             return []
-        value = _strip_inline_comment(plain.group("value").strip())
+        value = _strip_comment_outside_quotes(plain.group("value").strip())
         return [_unquote_scalar(value)]
     mapping = text.removeprefix("- ").strip()
     if mapping.startswith("{"):
