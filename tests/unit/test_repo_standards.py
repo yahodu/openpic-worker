@@ -25,6 +25,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tomllib
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, cast
@@ -639,6 +640,8 @@ def _run_uv_lock_check(
 
     ``--offline`` keeps the probe hermetic; every package the probe needs is in
     the lock and therefore in the cache the gate's ``uv sync --frozen`` warmed.
+    ``--python`` names the interpreter the gate already runs on, because the copy
+    carries no ``.venv`` and a CI runner has no uv-managed Python to discover.
 
     Args:
         project: Probe project root holding ``pyproject.toml`` and ``uv.lock``.
@@ -652,7 +655,7 @@ def _run_uv_lock_check(
 
     assert uv is not None, "uv must be installed to probe the lockfile guard"
     return subprocess.run(
-        [uv, "lock", "--check", "--offline"],
+        [uv, "lock", "--check", "--offline", "--python", sys.executable],
         cwd=project,
         env=environment,
         capture_output=True,
