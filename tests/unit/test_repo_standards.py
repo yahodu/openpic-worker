@@ -625,8 +625,8 @@ def _toml_array_lines(text: str, header: str, key: str) -> list[str]:
     return members
 
 
-def _trailing_comment(line: str) -> str | None:
-    """Return the comment text after the first ``#`` outside a quoted span.
+def _split_comment(line: str) -> tuple[str, str | None]:
+    """Split a line at the first ``#`` outside a quoted span.
 
     A key and its string values are quoted, and a glob may hold a ``#`` of its
     own (``"src/#gen/**"``). Splitting on the first ``#`` cuts inside the glob
@@ -639,8 +639,9 @@ def _trailing_comment(line: str) -> str | None:
         line: One stripped table-body line.
 
     Returns:
-        The comment text without its ``#``, stripped, or ``None`` when the line
-        carries no trailing comment.
+        The declaration part before the comment — the whole line when the line
+        carries no comment — and the comment text without its ``#``, stripped,
+        or ``None``.
 
     """
     quote = ""
@@ -656,9 +657,88 @@ def _trailing_comment(line: str) -> str | None:
         elif character in _QUOTE_CHARACTERS:
             quote = character
         elif character == "#":
-            return line[index + 1 :].strip()
+            return line[:index], line[index + 1 :].strip()
         index += 1
-    return None
+    return line, None
+
+
+def _trailing_comment(line: str) -> str | None:
+    """Return the comment text after the first ``#`` outside a quoted span.
+
+    The comment starts at the first ``#`` outside the quoted key and the quoted
+    values; see :func:`_split_comment`, which owns that scan.
+
+    Args:
+        line: One stripped table-body line.
+
+    Returns:
+        The comment text without its ``#``, stripped, or ``None`` when the line
+        carries no trailing comment.
+
+    """
+    return _split_comment(line)[1]
+
+
+def _declared_code_tokens(line: str) -> list[str]:
+    """Return the quoted rule codes a line declares as members of its list.
+
+    The reason is a comment, and a comment may name a code it does not declare
+    (``# ... also note "S101" here``). Only the member list before the first
+    ``#`` outside a quoted span declares codes, so a mention in a reason can
+    neither satisfy the "every code was seen" check nor inflate the own-line
+    count.
+
+    Args:
+        line: One stripped table-body line.
+
+    Returns:
+        The quoted rule-code tokens in written order, e.g. ``['"S101"']``.
+
+    """
+    declaration, _ = _split_comment(line)
+    return [match.group(0) for match in _RUFF_RULE_CODE.finditer(declaration)]
+
+
+def _shared_code_lines(lines: list[str]) -> list[str]:
+    """Return the lines whose member list declares more than one rule code.
+
+    Conventions §8 gives every ignore a one-line reason, and a reason belongs to
+    the declaration line, so a code must own its line: a code appended to a
+    reasoned line would borrow that line's reason. The global ``ignore`` array
+    and the per-file table read the same rule here, so the two guards cannot
+    drift apart.
+
+    Args:
+        lines: Array or table body lines, as returned by
+            :func:`_toml_array_lines` or :func:`_toml_table_lines`.
+
+    Returns:
+        The offending lines in file order.
+
+    """
+    return [line for line in lines if len(_declared_code_tokens(line)) > 1]
+
+
+def _undeclared_codes(lines: list[str], codes: list[str]) -> list[str]:
+    """Return the codes that no line declares as a member of its own list.
+
+    "Seen" is a declaration, not a mention. A substring scan over the line
+    proves nothing: the array opener (``ignore = ["S101",``) is not returned by
+    :func:`_toml_array_lines`, so a comment elsewhere that happens to quote the
+    code satisfied the scan while the code itself was never judged. Only the
+    member list before the first ``#`` outside a quoted span declares a code.
+
+    Args:
+        lines: Array or table body lines, as returned by
+            :func:`_toml_array_lines` or :func:`_toml_table_lines`.
+        codes: The codes the document declares, as TOML parsed them.
+
+    Returns:
+        The codes with no declaring line, in ``codes`` order.
+
+    """
+    declared = {token for line in lines for token in _declared_code_tokens(line)}
+    return [code for code in codes if f'"{code}"' not in declared]
 
 
 def _unreasoned_code_lines(lines: list[str]) -> list[str]:
@@ -2911,7 +2991,7 @@ class TestRuffConfiguration:
         )
 
     def test_every_ignored_rule_carries_a_reason(self, repo_root: Path) -> None:
-        """Each ignored rule must carry a reason on the line that declares it.
+        """Each ignored rule must own its line and carry a reason on it.
 
         Conventions §8: "every ``ignore`` has a one-line reason in
         ``pyproject.toml``". The reason belongs to the declaration: it must be a
@@ -2920,8 +3000,12 @@ class TestRuffConfiguration:
         ``[tool.ruff.lint.per-file-ignores]`` is not the global entry's reason —
         ``S101`` is ignored for ``tests/**`` with a reason, so a scan over the
         whole file let a reasonless global ``"S101",`` borrow that line and stay
-        green. :func:`_unreasoned_code_lines` owns the per-line decision so the
-        synthetic cases below drive the real rule instead of a copy of it.
+        green. A code must also own its line, or a code appended to a reasoned
+        line borrows that line's reason.
+
+        :func:`_undeclared_codes`, :func:`_unreasoned_code_lines` and
+        :func:`_shared_code_lines` own the three decisions, so the synthetic
+        cases below drive the real rule instead of a copy of it.
         """
         text = _read(repo_root, "pyproject.toml")
         lint = _table(_load_toml(repo_root / "pyproject.toml"), "tool", "ruff", "lint")
@@ -2930,11 +3014,12 @@ class TestRuffConfiguration:
         codes = [item for item in ignored if isinstance(item, str)]
         lines = _toml_array_lines(text, RUFF_LINT_HEADER, RUFF_IGNORE_KEY)
 
-        unseen = [code for code in codes if not any(f'"{code}"' in line for line in lines)]
+        unseen = _undeclared_codes(lines, codes)
         assert unseen == [], (
             "every [tool.ruff.lint].ignore code must be declared on a line of the "
-            "ignore array this guard reads, or its reason cannot be judged; "
-            f"these were not seen: {unseen}"
+            "ignore array this guard reads, or its reason cannot be judged; a "
+            "mention of the code in another line's comment is not a declaration; "
+            f"these were not declared: {unseen}"
         )
 
         unreasoned = _unreasoned_code_lines(lines)
@@ -2945,6 +3030,13 @@ class TestRuffConfiguration:
             "reason in [tool.ruff.lint].select or [tool.ruff.lint.per-file-ignores] "
             f"is not this entry's reason (conventions §8); these carry none or too "
             f"few: {unreasoned}"
+        )
+
+        shared = _shared_code_lines(lines)
+        assert shared == [], (
+            "each [tool.ruff.lint].ignore code must own its line, so a code added "
+            "to a reasoned line cannot borrow that line's reason; split these onto "
+            f"one code per line with its own reason: {shared}"
         )
 
     def test_a_global_ignore_reasonless_in_its_array_cannot_borrow_a_per_file_reason(self) -> None:
@@ -3020,6 +3112,118 @@ ignore = [
         assert lines == ['"D203",  # conflicting pair: D211 is the chosen shape']
         assert _unreasoned_code_lines(lines) == []
 
+    def test_a_global_ignore_line_carrying_two_codes_is_reported(self) -> None:
+        """A code appended to a reasoned line borrows that reason; report the line.
+
+        Conventions §8 gives every ignore its own one-line reason, so a code must
+        own its line. ``"S101", "D203",  # ...`` reasons ``D203`` only, yet
+        :func:`_unreasoned_code_lines` accepts it: the line carries a reason, and
+        the missing one belongs to ``S101``. The own-line rule owns that decision,
+        and the real-tree pin runs it over the shipped array.
+        """
+        text = f"""
+{RUFF_LINT_HEADER}
+ignore = [
+    "S101", "D203",  # pair conflict, D211 is the chosen shape
+]
+"""
+
+        lines = _toml_array_lines(text, RUFF_LINT_HEADER, RUFF_IGNORE_KEY)
+
+        assert _unreasoned_code_lines(lines) == []
+        assert _shared_code_lines(lines) == [
+            '"S101", "D203",  # pair conflict, D211 is the chosen shape'
+        ]
+
+    def test_one_code_per_line_in_the_global_ignore_is_not_reported(self) -> None:
+        """The own-line rule is not vacuous: one reasoned code per line is accepted."""
+        text = f"""
+{RUFF_LINT_HEADER}
+ignore = [
+    "D203",  # conflicting pair: D211 is the chosen shape
+    "D213",  # conflicting pair: D212 is the chosen shape
+]
+"""
+
+        lines = _toml_array_lines(text, RUFF_LINT_HEADER, RUFF_IGNORE_KEY)
+
+        assert _shared_code_lines(lines) == []
+
+    def test_a_reasoned_global_declaration_counts_as_declared(self) -> None:
+        """The declaration check is not vacuous: a written member is seen."""
+        text = f"""
+{RUFF_LINT_HEADER}
+ignore = [
+    "D203",  # conflicting pair: D211 is the chosen shape
+    "D213",  # conflicting pair: D212 is the chosen shape
+]
+"""
+
+        lines = _toml_array_lines(text, RUFF_LINT_HEADER, RUFF_IGNORE_KEY)
+
+        assert _undeclared_codes(lines, ["D203", "D213"]) == []
+
+    def test_a_one_line_global_ignore_array_declares_no_code(self) -> None:
+        """A single-line array is caught by the declaration check, not by a reason.
+
+        :func:`_toml_array_lines` returns no lines for it, so no code has a
+        declaration line to judge and the guard fails closed. This pins the shape
+        measured as already red on the merged trunk.
+        """
+        text = f"""
+{RUFF_LINT_HEADER}
+ignore = ["D203", "D213"]  # conflicting pair: D211 and D212 are the chosen shapes
+"""
+
+        lines = _toml_array_lines(text, RUFF_LINT_HEADER, RUFF_IGNORE_KEY)
+
+        assert lines == []
+        assert _undeclared_codes(lines, ["D203", "D213"]) == ["D203", "D213"]
+
+    def test_a_code_on_the_global_ignore_opening_line_is_not_a_declaration(self) -> None:
+        """The opener carries no body line, so its code is never judged.
+
+        ``ignore = ["S101",`` is dropped by :func:`_toml_array_lines`; the
+        declaration check therefore reports ``S101`` even though the opener writes
+        it. Reporting it is fail-closed: the guard cannot judge a reason it never
+        reads.
+        """
+        text = f"""
+{RUFF_LINT_HEADER}
+ignore = ["S101",
+    "D203",  # conflicting pair: D211 is the chosen shape
+    "D213",  # conflicting pair: D212 is the chosen shape
+]
+"""
+
+        lines = _toml_array_lines(text, RUFF_LINT_HEADER, RUFF_IGNORE_KEY)
+
+        assert lines == [
+            '"D203",  # conflicting pair: D211 is the chosen shape',
+            '"D213",  # conflicting pair: D212 is the chosen shape',
+        ]
+        assert _undeclared_codes(lines, ["S101", "D203", "D213"]) == ["S101"]
+
+    def test_a_reason_comment_naming_a_code_does_not_declare_it(self) -> None:
+        """A mention in a reason is not a declaration, so it cannot satisfy "seen".
+
+        The opener-line ``S101`` is never judged, and the ``D203`` reason quotes
+        ``"S101"``. A substring scan reads that mention and reports nothing; the
+        declaration check reads only the member list before the comment and still
+        reports ``S101``.
+        """
+        text = f"""
+{RUFF_LINT_HEADER}
+ignore = ["S101",
+    "D203",  # pair conflict, D211 chosen; also note "S101" here
+    "D213",  # conflicting pair: D212 is the chosen shape
+]
+"""
+
+        lines = _toml_array_lines(text, RUFF_LINT_HEADER, RUFF_IGNORE_KEY)
+
+        assert _undeclared_codes(lines, ["S101", "D203", "D213"]) == ["S101"]
+
     def test_every_per_file_ignored_rule_carries_a_reason(self, repo_root: Path) -> None:
         """Each per-file ignore must be written on a line that carries a reason.
 
@@ -3062,11 +3266,12 @@ ignore = [
         )
         lines = _toml_table_lines(_read(repo_root, "pyproject.toml"), PER_FILE_IGNORES_HEADER)
 
-        unseen = [code for code in codes if not any(f'"{code}"' in line for line in lines)]
+        unseen = _undeclared_codes(lines, codes)
         assert unseen == [], (
             "every [tool.ruff.lint.per-file-ignores] code must be declared on a line "
-            "of the table body this guard reads, or its reason cannot be judged; "
-            f"these were not seen: {unseen}"
+            "of the table body this guard reads, or its reason cannot be judged; a "
+            "mention of the code in another line's comment is not a declaration; "
+            f"these were not declared: {unseen}"
         )
 
         unreasoned = _unreasoned_per_file_lines(lines)
@@ -3077,7 +3282,7 @@ ignore = [
             f"(conventions §8); these carry none or too few: {unreasoned}"
         )
 
-        shared = [line for line in lines if len(_RUFF_RULE_CODE.findall(line)) > 1]
+        shared = _shared_code_lines(lines)
         assert shared == [], (
             "each [tool.ruff.lint.per-file-ignores] code must own its line, so a code "
             "added to an existing line cannot borrow a neighbour's reason; split these "
