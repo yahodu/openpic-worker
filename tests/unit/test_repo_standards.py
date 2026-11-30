@@ -5,7 +5,8 @@ so the standard can be specified before ``src/openpic_worker`` exists:
 
 * U3 — pytest markers and the default selection (conventions §3);
 * U4 — the coverage floor and its source root (conventions §3);
-* U5 — the ruff rule set, line length and ignore reasons (conventions §8);
+* U5 — the ruff rule set, line length, ignore reasons and the absence of a
+  silently ignored rule conflict (conventions §8);
 * U6 — the container contract (conventions §9);
 * U7 — the environment template (conventions §7, §9);
 * U8 — the type-checker strictness and the no-``Any`` rule (conventions §8);
@@ -108,6 +109,20 @@ _COVERAGE_FLOOR_PERCENT = 90
 _LINE_LENGTH_LIMIT = 100
 _MINIMUM_REASON_WORDS = 2
 _SUBPROCESS_TIMEOUT_SECONDS = 180
+
+#: The per-file table holds ignores too, so conventions §8 reaches its codes.
+PER_FILE_IGNORES_HEADER = "[tool.ruff.lint.per-file-ignores]"
+
+#: The two phrases ruff prints when it drops one member of a conflicting pair.
+#: A run that prints either has narrowed the pinned ``select`` set unreasoned.
+RUFF_CONFLICT_MARKERS = ("incompatible", "Ignoring")
+
+#: The ruff invocations that must resolve the whole pinned rule set silently.
+RUFF_CONFLICT_PROBES: dict[str, list[str]] = {
+    "ruff-check": ["uv", "run", "--frozen", "ruff", "check", "--no-cache", "."],
+    "ruff-format-check": ["uv", "run", "--frozen", "ruff", "format", "--check", "--no-cache", "."],
+}
+
 _DIGEST_PATTERN = re.compile(r"@sha256:[0-9a-f]{64}$")
 _DOCKERFILE_SECRET_MARKERS = (
     ".env",
@@ -216,6 +231,34 @@ def _string_list(mapping: Mapping[str, object], key: str, *, where: str) -> list
         assert isinstance(item, str), f"{where}.{key} must hold strings only, got {item!r}"
         items.append(item)
     return items
+
+
+def _toml_table_lines(text: str, header: str) -> list[str]:
+    """Return the written lines of one TOML table, without comments or blanks.
+
+    The caller needs the raw text, not the parsed value, because a reason lives in
+    a trailing comment and TOML parsing discards it.
+
+    Args:
+        text: TOML document as written.
+        header: Exact table header, e.g. ``[tool.ruff.lint.per-file-ignores]``.
+
+    Returns:
+        The table body lines in file order, stripped, with comment-only and blank
+        lines removed.
+
+    """
+    body: list[str] = []
+    in_table = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("["):
+            in_table = line.split("#", 1)[0].strip() == header
+            continue
+        if not in_table or not line or line.startswith("#"):
+            continue
+        body.append(line)
+    return body
 
 
 def _option_tokens(mapping: Mapping[str, object], key: str, *, where: str) -> list[str]:
@@ -554,6 +597,114 @@ class TestRuffConfiguration:
             assert len(reason.split()) >= _MINIMUM_REASON_WORDS, (
                 f"ignored rule {code} needs a one-line reason, got {reason!r}"
             )
+
+    def test_every_per_file_ignored_rule_carries_a_reason(self, repo_root: Path) -> None:
+        """Each per-file ignore must be written on a line that carries a reason.
+
+        Conventions §8: "every ``ignore`` has a one-line reason in
+        ``pyproject.toml``". ``[tool.ruff.lint.per-file-ignores]`` is an ignore
+        list as well, so the rule reaches every code it declares: a code must sit
+        on a line with a trailing ``# ...`` comment of at least two words, exactly
+        as the ``[tool.ruff.lint].ignore`` array must. Without this, a reasonless
+        per-file ignore is accepted while the global array stays empty and its own
+        guard passes vacuously.
+        """
+        per_file = _table(
+            _load_toml(repo_root / "pyproject.toml"),
+            "tool",
+            "ruff",
+            "lint",
+            "per-file-ignores",
+        )
+        codes: list[str] = []
+        for pattern, entry in per_file.items():
+            assert isinstance(entry, list), (
+                f"tool.ruff.lint.per-file-ignores.{pattern} must be a TOML array"
+            )
+            for code in entry:
+                assert isinstance(code, str), (
+                    f"tool.ruff.lint.per-file-ignores.{pattern} must hold strings only, "
+                    f"got {code!r}"
+                )
+                codes.append(code)
+
+        assert codes, (
+            "[tool.ruff.lint.per-file-ignores] must declare at least one rule; an "
+            "empty table would make this guard vacuous again"
+        )
+        lines = _toml_table_lines(_read(repo_root, "pyproject.toml"), PER_FILE_IGNORES_HEADER)
+
+        reasons: dict[str, str] = {}
+        for code in codes:
+            quoted = f'"{code}"'
+            commented = [
+                line.split("#", 1)[1].strip() for line in lines if quoted in line and "#" in line
+            ]
+            if commented:
+                reasons[code] = commented[0]
+
+        missing = [code for code in codes if code not in reasons]
+        assert missing == [], (
+            "every [tool.ruff.lint.per-file-ignores] code must sit on a line with a "
+            "trailing '# reason' comment (conventions §8); these carry none: "
+            f"{missing}"
+        )
+        for code in codes:
+            reason = reasons[code]
+            assert len(reason.split()) >= _MINIMUM_REASON_WORDS, (
+                f"per-file-ignored rule {code} needs a one-line reason, got {reason!r}"
+            )
+
+    @pytest.mark.parametrize(
+        ("gate", "command"),
+        RUFF_CONFLICT_PROBES.items(),
+        ids=list(RUFF_CONFLICT_PROBES),
+    )
+    def test_a_ruff_run_never_silently_ignores_a_conflicting_rule(
+        self,
+        gate: str,
+        command: list[str],
+        repo_root: Path,
+        tool_environment: dict[str, str],
+    ) -> None:
+        """A ruff run must resolve the pinned rule set with no hidden tie-break.
+
+        Conventions §8: "every ``ignore`` has a one-line reason in
+        ``pyproject.toml``". Two docstring pairs conflict, so ruff drops one member
+        of each on its own and prints ``... are incompatible. Ignoring ...`` on
+        every run: ``D203`` against ``D211``, and ``D213`` against ``D212``. The
+        project's chosen shape is ``D211`` (no blank line before a class) and
+        ``D212`` (summary on the first line), so ``D203`` and ``D213`` belong in
+        ``[tool.ruff.lint].ignore``, each on a line with its own reason.
+        """
+        result = subprocess.run(
+            command,
+            cwd=repo_root,
+            env=tool_environment,
+            capture_output=True,
+            text=True,
+            timeout=_SUBPROCESS_TIMEOUT_SECONDS,
+            check=False,
+        )
+
+        assert result.returncode == 0, (
+            f"{gate} must pass on the tree: {' '.join(command)} exited "
+            f"{result.returncode}\nSTDOUT:\n{_tail(result.stdout)}\n"
+            f"STDERR:\n{_tail(result.stderr)}"
+        )
+        offenders = [
+            line
+            for stream in (result.stdout, result.stderr)
+            for line in stream.splitlines()
+            if any(marker in line for marker in RUFF_CONFLICT_MARKERS)
+        ]
+
+        assert offenders == [], (
+            f"{gate} drops one rule of a conflicting pair on its own, so the pinned "
+            "select set means less than it says; declare that rule in "
+            "[tool.ruff.lint].ignore with a one-line reason (conventions §8): "
+            f"{offenders}"
+        )
 
 
 class TestDockerfile:
