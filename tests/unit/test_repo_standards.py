@@ -1272,7 +1272,9 @@ def _condition_expression(condition: str | None) -> str:
     if condition is None:
         return ""
     text = condition.strip()
-    if text.startswith("${{") and text.endswith("}}"):
+    # Strip only when one wrapper spans the whole value: a conjunction of
+    # wrapped atoms also starts with `${{` and ends with `}}`.
+    if text.startswith("${{") and text.find("}}") == len(text) - 2:
         text = text[3:-2]
     return " ".join(text.split())
 
@@ -2545,7 +2547,7 @@ def _split_top_level(expression: str, operator: str) -> list[str]:
     """Split a boolean expression on one operator, outside quotes and brackets.
 
     Args:
-        expression: A GitHub expression with its ``${{ }}`` wrapper removed.
+        expression: A GitHub expression, with or without its ``${{ }}`` wrapper.
         operator: The boolean operator to split on, ``||`` or ``&&``.
 
     Returns:
@@ -2564,6 +2566,14 @@ def _split_top_level(expression: str, operator: str) -> list[str]:
                 quote = ""
         elif char in "'\"":
             quote = char
+        elif expression.startswith("${{", index):
+            depth += 1
+            index += 3
+            continue
+        elif expression.startswith("}}", index) and depth:
+            depth -= 1
+            index += 2
+            continue
         elif char in "([":
             depth += 1
         elif char in ")]":
@@ -2579,33 +2589,54 @@ def _split_top_level(expression: str, operator: str) -> list[str]:
 
 
 def _atom_value(atom: str) -> bool | None:
-    """Return a condition atom's constant truth value, or ``None`` when it has none.
+    """Return a condition's constant truth value, or ``None`` when it has none.
 
     GitHub's expression language accepts a ``${{ }}`` wrapper around a value, a
-    parenthesis around an atom and either case for a boolean literal, so ``FALSE``,
-    ``(false)``, ``${{ false }}`` and ``!true`` all normalise to a constant before
-    the disarm rule judges them. An atom that is not a literal yields ``None``: the
-    rule refuses only what is provably false, never a shape it cannot read.
+    parenthesis around a compound and either case for a boolean literal, so
+    ``FALSE``, ``(false)``, ``${{ false }}``, ``(false && true)`` and ``!true``
+    all normalise to a constant before the disarm rule judges them. A boolean
+    compound is read with ``&&``/``||`` inside the atom, so a parenthesised or
+    wrapped compound reaches the literals it encloses. Anything that is not
+    provably constant yields ``None``: the rule refuses only what it can read.
 
     Args:
-        atom: One top-level ``&&`` conjunct of a job-level ``if:``.
+        atom: A boolean expression, with or without wrappers.
 
     Returns:
-        The atom's constant value, or ``None`` when it is not a literal.
+        The expression's constant value, or ``None`` when it has none.
 
     """
     text = atom.strip()
-    while text.startswith("${{") and text.endswith("}}"):
+    while text.startswith("${{") and text.find("}}") == len(text) - 2:
         text = text[3:-2].strip()
     while text.startswith("(") and text.endswith(")"):
         text = text[1:-1].strip()
     lowered = text.lower()
     if lowered in {"true", "false"}:
         return lowered == "true"
+    disjuncts = _split_top_level(text, "||")
+    if len(disjuncts) > 1:
+        values = [_atom_value(part) for part in disjuncts]
+        return (
+            True
+            if any(value is True for value in values)
+            else False
+            if all(value is False for value in values)
+            else None
+        )
+    conjuncts = _split_top_level(text, "&&")
+    if len(conjuncts) > 1:
+        values = [_atom_value(part) for part in conjuncts]
+        return (
+            False
+            if any(value is False for value in values)
+            else True
+            if all(value is True for value in values)
+            else None
+        )
     if text.startswith("!"):
         inner = _atom_value(text[1:])
-        if inner is not None:
-            return not inner
+        return None if inner is None else not inner
     return None
 
 
