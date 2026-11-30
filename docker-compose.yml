@@ -63,7 +63,7 @@ services:
     ports:
       - "127.0.0.1:8079:80"
     healthcheck:
-      test: ["CMD", "nc", "-z", "127.0.0.1", "80"]
+      test: ["CMD", "false"]
       interval: 5s
       timeout: 5s
       retries: 30
