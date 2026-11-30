@@ -564,6 +564,38 @@ def _toml_table_lines(text: str, header: str) -> list[str]:
     return body
 
 
+def _unreasoned_per_file_lines(lines: list[str]) -> list[str]:
+    """Return the per-file ignore lines that carry a rule code and no reason.
+
+    Conventions §8 reaches every ignore, and an ignore is a ``(glob, code)``
+    pair, so the reason is a property of the *line*: a code declared under a
+    second glob needs its own reason even when the same code is reasoned
+    elsewhere in the table. A line that carries no quoted rule code (a glob
+    opening its array) is not judged here, and a line that carries several
+    codes is left to the own-line rule, so each property has one owner.
+
+    Args:
+        lines: Table body lines, as returned by :func:`_toml_table_lines`.
+
+    Returns:
+        The offending lines in file order, each one either without a trailing
+        ``# ...`` comment or with a reason shorter than
+        :data:`_MINIMUM_REASON_WORDS` words.
+
+    """
+    unreasoned: list[str] = []
+    for line in lines:
+        if _RUFF_RULE_CODE.search(line) is None:
+            continue
+        if "#" not in line:
+            unreasoned.append(line)
+            continue
+        reason = line.split("#", 1)[1].strip()
+        if len(reason.split()) < _MINIMUM_REASON_WORDS:
+            unreasoned.append(line)
+    return unreasoned
+
+
 def _option_tokens(mapping: Mapping[str, object], key: str, *, where: str) -> list[str]:
     """Split a pytest option that may be a string or an array of strings.
 
@@ -2073,6 +2105,11 @@ class TestRuffConfiguration:
         just own reason, so a code appended to an existing line cannot borrow that
         line's reason; and the table must stay non-empty, or the guard would go
         vacuous exactly as the global one did while its array was empty.
+
+        The reason is a property of the line, not of the code: the same code may
+        be ignored under two globs, and both declarations need a reason of their
+        own. :func:`_unreasoned_per_file_lines` owns that decision so the
+        synthetic cases below drive the real rule instead of a copy of it.
         """
         per_file = _table(
             _load_toml(repo_root / "pyproject.toml"),
@@ -2099,20 +2136,19 @@ class TestRuffConfiguration:
         )
         lines = _toml_table_lines(_read(repo_root, "pyproject.toml"), PER_FILE_IGNORES_HEADER)
 
-        reasons: dict[str, str] = {}
-        for code in codes:
-            quoted = f'"{code}"'
-            commented = [
-                line.split("#", 1)[1].strip() for line in lines if quoted in line and "#" in line
-            ]
-            if commented:
-                reasons[code] = commented[0]
+        unseen = [code for code in codes if not any(f'"{code}"' in line for line in lines)]
+        assert unseen == [], (
+            "every [tool.ruff.lint.per-file-ignores] code must be declared on a line "
+            "of the table body this guard reads, or its reason cannot be judged; "
+            f"these were not seen: {unseen}"
+        )
 
-        missing = [code for code in codes if code not in reasons]
-        assert missing == [], (
-            "every [tool.ruff.lint.per-file-ignores] code must sit on a line with a "
-            "trailing '# reason' comment (conventions §8); these carry none: "
-            f"{missing}"
+        unreasoned = _unreasoned_per_file_lines(lines)
+        assert unreasoned == [], (
+            "every [tool.ruff.lint.per-file-ignores] line that carries a code must "
+            "carry its own trailing '# reason' comment of at least "
+            f"{_MINIMUM_REASON_WORDS} words, under every glob it is declared for "
+            f"(conventions §8); these carry none or too few: {unreasoned}"
         )
 
         shared = [line for line in lines if len(_RUFF_RULE_CODE.findall(line)) > 1]
@@ -2122,11 +2158,52 @@ class TestRuffConfiguration:
             f"onto one code per line with its own reason: {shared}"
         )
 
-        for code in codes:
-            reason = reasons[code]
-            assert len(reason.split()) >= _MINIMUM_REASON_WORDS, (
-                f"per-file-ignored rule {code} needs a one-line reason, got {reason!r}"
-            )
+    def test_a_second_glob_without_a_reason_reddens_the_per_file_guard(self) -> None:
+        """A reasoned code re-declared under another glob needs a second reason.
+
+        The decision must be keyed by the line, not by the code: ``S101`` is
+        ignored for ``tests/**`` with a reason and for ``src/**`` without one, so
+        the ``src/**`` entry is an unreasoned ignore of its own (conventions §8)
+        and must be reported. The codes are read out of the table body with the
+        same extraction the real-tree pin uses.
+        """
+        text = f"""
+[other.table]
+"src/**" = ["S101"]
+
+{PER_FILE_IGNORES_HEADER}
+"tests/**" = [
+    "S101",  # specs assert with a bare assert
+]
+"src/**" = ["S101"]
+"""
+
+        unreasoned = _unreasoned_per_file_lines(_toml_table_lines(text, PER_FILE_IGNORES_HEADER))
+
+        assert unreasoned == ['"src/**" = ["S101"]']
+
+    def test_a_reasoned_per_file_declaration_is_not_reported(self) -> None:
+        """A line with its own reason is accepted, so the rule is not vacuous."""
+        text = f"""
+{PER_FILE_IGNORES_HEADER}
+"tests/**" = [
+    "S101",  # specs assert with a bare assert
+]
+"""
+
+        assert _unreasoned_per_file_lines(_toml_table_lines(text, PER_FILE_IGNORES_HEADER)) == []
+
+    def test_a_per_file_reason_below_the_minimum_word_count_is_reported(self) -> None:
+        """A one-word reason is not a reason; the minimum word count still bites."""
+        text = f"""
+{PER_FILE_IGNORES_HEADER}
+"tests/**" = [
+    "S101",  # todo
+]
+"""
+        lines = _toml_table_lines(text, PER_FILE_IGNORES_HEADER)
+
+        assert _unreasoned_per_file_lines(lines) == ['"S101",  # todo']
 
     @pytest.mark.parametrize(
         ("gate", "command"),
