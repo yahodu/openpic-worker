@@ -72,9 +72,10 @@ docs/adr/ADR-NNNN-lowercase-slug.md
   adds appears at no other open PR head (conventions §10.1, G7). A hit is a
   failure; the lander renumbers its own unmerged record and re-runs.
 - **The guard** is `tests/unit/test_adr_numbering.py`. It fails on a duplicate
-  `ADR-NNNN` prefix, a malformed `ADR-*.md` name, a record with no ledger row or
-  with more than one, a ledger row naming no record, a row whose Status differs
-  from the record's `| Status |`, or a malformed or not-above-max
+  `ADR-NNNN` prefix, a malformed `ADR-*.md` name, a markdown file that is
+  neither the ledger, the template nor a numbered record, a record with no
+  ledger row or with more than one, a ledger row naming no record, a row whose
+  Status differs from the record's `| Status |`, or a malformed or not-above-max
   `**Next free: NNNN**` cell. It does not check lane ranges or `origin/main` —
   those stay review-time obligations.
 - **Citations across repositories are qualified**: `openpic-webapp ADR-0318`,
