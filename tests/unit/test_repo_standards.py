@@ -5465,6 +5465,79 @@ updates:
       - dependency-name: "nvidia-*"
 """
 
+#: A sibling key above ``ignore:`` whose one-item flow sequence holds a *plain*
+#: scalar carrying an apostrophe. YAML opens no quoted span at an apostrophe
+#: inside a plain scalar, so ``[dependabot's]`` is a complete sequence and the
+#: ``ignore:`` block below it keeps its two names. A scanner that opens a quoted
+#: span at any ``'`` never closes it, counts that line's ``]`` as quoted, and
+#: folds every following line into the ``labels:`` value: the ignore list then
+#: reads empty on a file that is valid.
+DEPENDABOT_PLAIN_APOSTROPHE_FLOW_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels: [dependabot's]
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+#: The same shape with the apostrophe in the sequence's first item and a second
+#: plain item after it. YAML reads two labels, ``don't`` and ``deps``.
+DEPENDABOT_PLAIN_APOSTROPHE_FLOW_MULTI_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels: [don't, deps]
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+#: The same sibling shape with an escaped ``\"`` inside a double-quoted scalar.
+#: YAML keeps that quote inside the scalar, so the `` #`` after it is text and
+#: the sequence closes on its own line. Measured: the reader before the
+#: quote-aware fix read an empty ignore list here; the current one reads both
+#: names.
+DEPENDABOT_ESCAPED_QUOTE_IN_QUOTE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels: ["note \\" # draft"]
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+#: A block-style ``ignore:`` item whose quoted value carries `` #``. YAML reads
+#: the hash as part of the quoted scalar, so the item names
+#: ``torch # not a comment``. Measured: the reader before the quote-aware fix
+#: cut the value at the hash and read ``'"torch'``; the current one reads the
+#: whole scalar.
+DEPENDABOT_QUOTED_HASH_IN_BLOCK_ITEM_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      - dependency-name: "torch # not a comment"
+      - dependency-name: "nvidia-*"
+"""
+
+#: A flow-collection ``ignore:`` wrapped over two lines whose quoted values sit
+#: on both of them, with an inline comment on the closing line.
+DEPENDABOT_QUOTED_SCALAR_ON_WRAPPED_FLOW_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore: [{dependency-name: "torch"},
+             {dependency-name: "nvidia-*"}]  # names
+"""
+
 
 @dataclass(frozen=True)
 class _DependabotUpdate:
@@ -5521,9 +5594,12 @@ def _dependabot_updates(config: str) -> list[_DependabotUpdate]:
     the GPU-ignore pin. That is a false RED to fix here, not a silent pass on a
     clean file. A quoted scalar is scalar text: a `` #`` or a flow bracket inside
     its quotes neither starts a comment nor opens a collection, so a sibling key
-    spelled that way leaves the ``ignore:`` block below it intact. Read without
-    that quote awareness both shapes swallowed the block and left the ignore
-    list empty, which reddened the GPU-ignore pin with no diagnosis. Boundaries
+    spelled that way leaves the ``ignore:`` block below it intact. A quote where
+    no scalar starts is plain-scalar text, so the apostrophe in
+    ``labels: [dependabot's]`` opens nothing and that sequence still closes on
+    its line. Read without that quote awareness both shapes swallowed the block
+    and left the ignore list empty, which reddened the GPU-ignore pin with no
+    diagnosis. Boundaries
     measured today: a flow collection that continues at column 0 under a
     zero-indented ``updates:`` (that column is where the next top-level key
     starts), an anchored or tagged collection, and a block scalar. This is not
@@ -5617,12 +5693,42 @@ def _dependabot_entry_bodies(lines: list[str], start: int) -> list[list[tuple[in
     return bodies
 
 
+def _starts_quoted_scalar(text: str, index: int) -> bool:
+    """Return whether the quote at ``index`` starts a quoted scalar.
+
+    YAML opens a quoted scalar only where a scalar can start: at the first
+    non-space character of a line, after ``[``, ``{`` or ``,``, after a ``:``
+    that a space follows, or after a ``- `` item marker. Everywhere else the
+    quote is text inside a plain scalar, as the apostrophe in
+    ``labels: [dependabot's]`` is.
+
+    Args:
+        text: One configuration line, comment and all.
+        index: Index of the quote character.
+
+    Returns:
+        Whether a quoted scalar opens at that quote.
+
+    """
+    before = text[:index]
+    head = before.rstrip()
+    if not head:
+        return True
+    if head[-1] in "[{,":
+        return True
+    if head[-1] == ":" or head.lstrip() == "-":
+        return len(head) < len(before)
+    return False
+
+
 def _outside_quotes(text: str) -> list[tuple[int, str]]:
     """Return the ``(index, character)`` pairs of ``text`` outside every quoted scalar.
 
-    A ``"…"`` or ``'…'`` span is scalar text: a ``#`` or a flow bracket written
-    inside it neither opens a comment nor a collection. A backslash escape
-    inside a double-quoted scalar is skipped, as YAML reads it.
+    A ``"…"`` or ``'…'`` span that starts where a scalar starts is scalar text: a
+    ``#`` or a flow bracket written inside it neither opens a comment nor a
+    collection. A quote elsewhere is part of a plain scalar and stays text
+    outside any span. A backslash escape inside a double-quoted scalar is
+    skipped, as YAML reads it.
 
     Args:
         text: One configuration line, comment and all.
@@ -5642,7 +5748,7 @@ def _outside_quotes(text: str) -> list[tuple[int, str]]:
                 continue
             if character == quote:
                 quote = ""
-        elif character in _QUOTE_CHARACTERS:
+        elif character in _QUOTE_CHARACTERS and _starts_quoted_scalar(text, index):
             quote = character
         else:
             outside.append((index, character))
@@ -5676,8 +5782,8 @@ def _flow_depth(text: str) -> int:
     Returns:
         The number of ``[``/``{`` characters outside a quoted scalar minus the
         number of ``]``/``}`` characters outside one. Zero means every flow
-        collection the line carries is complete, so a wrapped collection is the
-        only legal case with a positive value.
+        collection the line carries is complete; a positive value means one is
+        still open, so it continues on a later line.
 
     """
     return sum(
@@ -6137,29 +6243,111 @@ class TestDependabotUpdateEcosystems:
         )
 
     @pytest.mark.parametrize(
-        ("shape", "config"),
+        ("shape", "config", "ignored"),
         (
-            ("block", DEPENDABOT_BLOCK_STYLE_ENTRY),
-            ("zero-indent", DEPENDABOT_ZERO_INDENT_ENTRY),
-            ("flow-ignore", DEPENDABOT_FLOW_STYLE_IGNORE_ENTRY),
-            ("flow-mapping-item", DEPENDABOT_FLOW_MAPPING_ITEM_ENTRY),
-            ("key-column-ignore", DEPENDABOT_KEY_COLUMN_IGNORE_ENTRY),
-            ("zero-indent-trailing-key", DEPENDABOT_ZERO_INDENT_TRAILING_KEY_ENTRY),
-            ("multiline-flow-ignore", DEPENDABOT_MULTILINE_FLOW_IGNORE_ENTRY),
-            ("flow-item-inline-comment", DEPENDABOT_FLOW_ITEM_INLINE_COMMENT_ENTRY),
-            ("flow-item-wrapped", DEPENDABOT_FLOW_ITEM_WRAPPED_ENTRY),
-            ("multiline-flow-closing-comment", DEPENDABOT_MULTILINE_FLOW_CLOSING_COMMENT_ENTRY),
-            ("flow-ignore-on-next-line", DEPENDABOT_FLOW_IGNORE_ON_NEXT_LINE_ENTRY),
-            ("quoted-scalar-hash-in-quote", DEPENDABOT_QUOTED_SCALAR_HASH_IN_QUOTE_ENTRY),
+            ("block", DEPENDABOT_BLOCK_STYLE_ENTRY, GPU_SENSITIVE_DEPENDENCIES),
+            ("zero-indent", DEPENDABOT_ZERO_INDENT_ENTRY, GPU_SENSITIVE_DEPENDENCIES),
+            ("flow-ignore", DEPENDABOT_FLOW_STYLE_IGNORE_ENTRY, GPU_SENSITIVE_DEPENDENCIES),
+            (
+                "flow-mapping-item",
+                DEPENDABOT_FLOW_MAPPING_ITEM_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "key-column-ignore",
+                DEPENDABOT_KEY_COLUMN_IGNORE_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "zero-indent-trailing-key",
+                DEPENDABOT_ZERO_INDENT_TRAILING_KEY_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "multiline-flow-ignore",
+                DEPENDABOT_MULTILINE_FLOW_IGNORE_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "flow-item-inline-comment",
+                DEPENDABOT_FLOW_ITEM_INLINE_COMMENT_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "flow-item-wrapped",
+                DEPENDABOT_FLOW_ITEM_WRAPPED_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "multiline-flow-closing-comment",
+                DEPENDABOT_MULTILINE_FLOW_CLOSING_COMMENT_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "flow-ignore-on-next-line",
+                DEPENDABOT_FLOW_IGNORE_ON_NEXT_LINE_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "quoted-scalar-hash-in-quote",
+                DEPENDABOT_QUOTED_SCALAR_HASH_IN_QUOTE_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
             (
                 "quoted-scalar-unbalanced-bracket",
                 DEPENDABOT_QUOTED_SCALAR_UNBALANCED_BRACKET_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
             ),
-            ("three-line-wrapped-flow", DEPENDABOT_THREE_LINE_WRAPPED_FLOW_ENTRY),
-            ("next-line-plus-wrapped-flow", DEPENDABOT_NEXT_LINE_WRAPPED_FLOW_ENTRY),
-            ("comment-between-flow-items", DEPENDABOT_COMMENT_BETWEEN_FLOW_ITEMS_ENTRY),
-            ("middle-item-inline-comment", DEPENDABOT_MIDDLE_ITEM_INLINE_COMMENT_ENTRY),
-            ("wrapped-item-inline-comment", DEPENDABOT_WRAPPED_ITEM_INLINE_COMMENT_ENTRY),
+            (
+                "three-line-wrapped-flow",
+                DEPENDABOT_THREE_LINE_WRAPPED_FLOW_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "next-line-plus-wrapped-flow",
+                DEPENDABOT_NEXT_LINE_WRAPPED_FLOW_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "comment-between-flow-items",
+                DEPENDABOT_COMMENT_BETWEEN_FLOW_ITEMS_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "middle-item-inline-comment",
+                DEPENDABOT_MIDDLE_ITEM_INLINE_COMMENT_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "wrapped-item-inline-comment",
+                DEPENDABOT_WRAPPED_ITEM_INLINE_COMMENT_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "plain-apostrophe-flow",
+                DEPENDABOT_PLAIN_APOSTROPHE_FLOW_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "plain-apostrophe-flow-multi",
+                DEPENDABOT_PLAIN_APOSTROPHE_FLOW_MULTI_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "escaped-quote-in-quote",
+                DEPENDABOT_ESCAPED_QUOTE_IN_QUOTE_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "quoted-hash-in-block-ignore-item",
+                DEPENDABOT_QUOTED_HASH_IN_BLOCK_ITEM_ENTRY,
+                ("torch # not a comment", "nvidia-*"),
+            ),
+            (
+                "quoted-scalar-on-wrapped-flow",
+                DEPENDABOT_QUOTED_SCALAR_ON_WRAPPED_FLOW_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
         ),
         ids=(
             "block",
@@ -6180,10 +6368,15 @@ class TestDependabotUpdateEcosystems:
             "comment-between-flow-items",
             "middle-item-inline-comment",
             "wrapped-item-inline-comment",
+            "plain-apostrophe-flow",
+            "plain-apostrophe-flow-multi",
+            "escaped-quote-in-quote",
+            "quoted-hash-in-block-ignore-item",
+            "quoted-scalar-on-wrapped-flow",
         ),
     )
     def test_the_parser_reads_one_entry_from_each_legal_shape(
-        self, shape: str, config: str
+        self, shape: str, config: str, ignored: tuple[str, ...]
     ) -> None:
         """Every legal spelling of one entry must parse to the same record.
 
@@ -6194,16 +6387,32 @@ class TestDependabotUpdateEcosystems:
         key's own column, and a flow collection may wrap over several lines, may
         carry an inline comment, and may begin on the line after its key.
 
-        A `` #`` or a ``[`` written *inside* a quoted scalar is text, not a
-        comment opener and not a flow bracket, so a sibling key above
-        ``ignore:`` spelled that way must leave the two names below it intact:
-        the line is a complete one-item flow sequence, and nothing after it
-        belongs to it.
+        A `` #``, a ``[`` or an escaped inner quote written *inside* a quoted
+        scalar is text, not a comment opener and not a flow bracket, so a
+        sibling key above ``ignore:`` spelled that way must leave the two names
+        below it intact: the line is a complete one-item flow sequence, and
+        nothing after it belongs to it.
+
+        An apostrophe inside a *plain* scalar is scalar text too. YAML starts a
+        quoted scalar only at the first character of a scalar, so the ``'`` in
+        ``labels: [dependabot's]`` opens nothing, and that line and
+        ``labels: [don't, deps]`` are complete flow sequences. A scanner that
+        opens a quoted span at any ``'`` never closes it, counts that line's
+        ``]`` as quoted, and folds the ``ignore:`` block into the ``labels:``
+        value, which empties the ignore list on a legal file.
+
+        A quoted value is scalar text on the ``ignore:`` side as well: a `` #``
+        inside one belongs to the dependency name, and a quoted name on either
+        line of a wrapped flow collection belongs to that collection.
+
+        Every fixture in this matrix is legal YAML. ``uv run --frozen --with
+        pyyaml`` reads two ``ignore`` names from each, and reads the expected
+        tuple of every row: ``torch # not a comment`` included.
         """
         expected = _DependabotUpdate(
             package_ecosystem="uv",
             directory="/",
-            ignored_dependencies=("torch", "nvidia-*"),
+            ignored_dependencies=ignored,
         )
 
         parsed = _dependabot_updates(config)
