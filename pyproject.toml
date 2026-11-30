@@ -84,11 +84,23 @@ select = [
     "T20",
 ]
 
+# Two docstring pairs conflict, so ruff would drop one member of each on its own
+# and say so on every run; declare the dropped member with its reason instead
+# (conventions §8).
+ignore = [
+    "D203",  # conflicting pair: D211 (no blank line before class) is the chosen shape
+    "D213",  # conflicting pair: D212 (summary on the first line) is the chosen shape
+]
+
 [tool.ruff.lint.per-file-ignores]
 # Tests assert with bare `assert` (S101), compare literal ids (PLR2004) and run
 # the gate commands themselves through subprocess with a fixed argument vector
 # (S603); the rules above apply to shipped code, not to the specs.
-"tests/**" = ["S101", "PLR2004", "S603"]
+"tests/**" = [
+    "S101",  # specs assert with a bare assert
+    "PLR2004",  # specs compare literal ids
+    "S603",  # specs run a fixed argument vector through subprocess
+]
 
 [tool.ty.src]
 include = ["src", "tests"]
