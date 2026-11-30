@@ -443,14 +443,15 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   `PR title (conventional commits)`, `Env var documentation` — are not gating
   names, so their `SKIPPED` is not a G2 failure; `Branch name` is likewise
   exempt on any `dependabot/` or `renovate/` head.
-- **G3** the gating name set is present on the head: `CI / Lint & format`,
+- **G3** the gating name set is present on the head:
+  `CI / Detect project layout`, `CI / Lint & format`,
   `CI / Type check`, `CI / Tests`, `CI / Dependency audit (runtime)`,
   `CI / Integration (compose stack)`,
   `CI / Secret scan (gitleaks)`, `PR Checks / Branch name`,
   `PR Checks / PR title (conventional commits)`, `PR Checks / PR size`,
   `PR Checks / Lockfile consistency`,
   `PR Checks / Env var documentation`, `CodeQL / Analyze (python)`,
-  `Security / Dependency review`.
+  `CodeQL / Detect project layout`, `Security / Dependency review`.
   **Bootstrap carve-out (G2 and G3).** Each Python name follows its own
   detector. While `CI / Detect project layout` reports no Python project
   (`pyproject.toml` absent), the five `CI / …` names — `CI / Lint & format`,
