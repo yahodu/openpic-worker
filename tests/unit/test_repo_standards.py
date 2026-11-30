@@ -2005,6 +2005,105 @@ def _workflow_events(text: str) -> frozenset[str]:
     return frozenset()
 
 
+def _trigger_options(text: str, event: str) -> dict[str, str]:
+    """Return one ``on:`` event's own option block, keyed by option name.
+
+    A trigger's own keys decide *when* the workflow runs: ``paths:`` and
+    ``paths-ignore:`` decide which file changes a run sees and ``types:`` replaces
+    GitHub's default activity set. Only the option's inline spelling is read, so a
+    block-sequence value (``types:`` above ``- opened`` lines) yields an empty
+    value, which fails closed: an empty ``paths:`` is still a filter and an empty
+    ``types:`` lists no ``opened``.
+
+    Args:
+        text: Workflow YAML as written.
+        event: The ``on:`` event key whose block to read, for example
+            ``pull_request``.
+
+    Returns:
+        One entry per option key in that event's block; empty when the workflow
+        declares no such event.
+
+    """
+    lines = text.splitlines()
+    on_index: int | None = None
+    for index, line in enumerate(lines):
+        if line.startswith((" ", "\t", "#")):
+            continue
+        match = _WORKFLOW_KEY.match(line)
+        if match is not None and match.group("key") == "on":
+            on_index = index
+            break
+    if on_index is None:
+        return {}
+    event_indent: int | None = None
+    event_index: int | None = None
+    for index in range(on_index + 1, len(lines)):
+        line = lines[index]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 0:
+            break
+        if event_indent is None:
+            event_indent = indent
+        if indent != event_indent:
+            continue
+        match = _WORKFLOW_KEY.match(stripped)
+        if match is not None and match.group("key") == event:
+            event_index = index
+            break
+    if event_index is None or event_indent is None:
+        return {}
+    option_indent = event_indent + 2
+    options: dict[str, str] = {}
+    for line in lines[event_index + 1 :]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent <= event_indent:
+            break
+        if indent != option_indent:
+            continue
+        match = _WORKFLOW_KEY.match(stripped)
+        if match is not None:
+            options[match.group("key")] = _strip_inline_comment(match.group("value")).strip()
+    return options
+
+
+def _pull_request_trigger_refusal(text: str) -> str | None:
+    """Say why a workflow's ``pull_request:`` trigger skips PR heads.
+
+    A workflow that lists ``pull_request:`` still misses heads when that trigger
+    filters on paths or narrows the activity ``types:``, so listing the event is
+    not yet reachability.
+
+    Args:
+        text: Workflow YAML as written.
+
+    Returns:
+        Why the trigger cannot report a check on every PR head, or ``None`` when
+        it can.
+
+    """
+    options = _trigger_options(text, "pull_request")
+    for key in ("paths", "paths-ignore"):
+        if key in options:
+            return (
+                f"its `pull_request:` trigger declares `{key}: {options[key]}`, so the "
+                "workflow skips every PR head the filter does not match"
+            )
+    narrowed = options.get("types")
+    if narrowed is not None and "opened" not in re.findall(r"[A-Za-z_][A-Za-z0-9_-]*", narrowed):
+        return (
+            f"its `pull_request:` trigger narrows `types:` to {narrowed}, which drops "
+            "`opened`, so the workflow never runs for a newly opened PR"
+        )
+    return None
+
+
 @dataclass(frozen=True)
 class _WorkflowDeclaration:
     """When one workflow's jobs can report a check-run.
@@ -2094,12 +2193,72 @@ def _workflow_declarations(repo_root: Path) -> dict[str, _WorkflowDeclaration]:
     return _declarations_from_texts(_workflow_texts(repo_root))
 
 
+def _split_top_level(expression: str, operator: str) -> list[str]:
+    """Split a boolean expression on one operator, outside quotes and brackets.
+
+    Args:
+        expression: A GitHub expression with its ``${{ }}`` wrapper removed.
+        operator: The boolean operator to split on, ``||`` or ``&&``.
+
+    Returns:
+        The operands, in written order; one entry when the operator is absent.
+
+    """
+    parts: list[str] = []
+    depth = 0
+    quote = ""
+    start = 0
+    index = 0
+    while index < len(expression):
+        char = expression[index]
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char in "([":
+            depth += 1
+        elif char in ")]":
+            depth -= 1
+        elif depth == 0 and expression.startswith(operator, index):
+            parts.append(expression[start:index])
+            index += len(operator)
+            start = index
+            continue
+        index += 1
+    parts.append(expression[start:])
+    return parts
+
+
+def _constant_false(condition: str) -> bool:
+    """Report whether a job-level ``if:`` normalises to a literal false.
+
+    A job-level ``if:`` that never evaluates true reports the gating check as
+    ``SKIPPED`` on every head, which conventions §10.1 G2 never accepts as a pass.
+    ``false``, ``${{ false }}`` and a conjunction that starts from false are the
+    same disarm, and none of them names ``github.event_name``, so an event-filter
+    reader cannot see any of them.
+
+    Args:
+        condition: A job-level ``if:`` expression.
+
+    Returns:
+        True when every ``||`` branch contains a literal ``false`` conjunct.
+
+    """
+    expression = _condition_expression(condition)
+    return bool(expression) and all(
+        any(atom.strip() == "false" for atom in _split_top_level(disjunct, "&&"))
+        for disjunct in _split_top_level(expression, "||")
+    )
+
+
 def _pull_request_refusal(condition: str | None) -> str | None:
     """Say why a job-level ``if:`` cannot report on a ``pull_request`` head.
 
-    Three shapes are in the tree and only one of them excludes a pull request: an
+    Four shapes are in the tree and only two of them exclude a pull request: an
     event allow-list (``== 'pull_request'``), an event denylist
-    (``!= 'pull_request'``) and a condition that never reads
+    (``!= 'pull_request'``), a constant false and a condition that never reads
     ``github.event_name`` at all — a ``needs:`` gate or the ``dependabot[bot]`` /
     ``renovate/`` carve-out conventions §10.1 G2 documents. A denylist of other
     events keeps pull requests in, and any other use of ``github.event_name`` is
@@ -2121,6 +2280,8 @@ def _pull_request_refusal(condition: str | None) -> str | None:
     allowed = sorted({event for operator, event in comparisons if operator == "=="})
     denied = {event for operator, event in comparisons if operator == "!="}
     reasons: list[str] = []
+    if _constant_false(condition):
+        reasons.append("its `if:` is a constant false, so the job never runs and reports no check")
     if "github.event_name" in condition and not comparisons:
         reasons.append(
             "its `if:` tests `github.event_name` in a shape this guard cannot read, so "
@@ -2171,6 +2332,13 @@ def _unreachable_gating_names(gating: Sequence[str], workflows: Mapping[str, str
                 f"{name}: workflow '{workflow_name}' declares no `pull_request:` trigger "
                 f"(it runs on {sorted(declaration.events)}), so the check never appears on "
                 "a pull request — add `pull_request:` to that workflow's `on:` block"
+            )
+            continue
+        trigger_refusal = _pull_request_trigger_refusal(workflows[workflow_name])
+        if trigger_refusal is not None:
+            unreachable.append(
+                f"{name}: {trigger_refusal} — remove that filter so the check reports on "
+                "every PR head, or remove the name from G3 and the fence"
             )
             continue
         for condition in conditions:
