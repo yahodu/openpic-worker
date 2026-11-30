@@ -137,6 +137,21 @@ ANCHOR_DEFINITION = re.compile(r"(?<![*&\w])&(?P<name>\w[\w-]*)(?=\s|$)(?:\s+(?P
 #: A YAML alias used as the whole written value: ``*name``.
 ALIAS_VALUE = re.compile(r"\*(?P<name>\w[\w-]*)")
 
+#: An anchor definition that writes a literal. An environment entry that aliases
+#: it commits that literal: an alias names the definition in force above it, so a
+#: later mention of the same name — a duplicate anchor or a token inside an
+#: inline comment — does not change what the entry writes.
+LITERAL_ANCHOR_DEFINITIONS = ('x-a: &tok "hunter2"',)
+
+#: The credential entries that alias the literal anchor above, with the two other
+#: credentials declared as bare interpolations so the report has no ``missing``
+#: key to explain.
+LITERAL_ANCHOR_ENTRIES = (
+    "SRH_TOKEN: *tok",
+    "MINIO_ROOT_USER: ${MINIO_ROOT_USER}",
+    "MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}",
+)
+
 #: An immutable image reference: a lowercase 64-hex digest at the end of the name.
 IMMUTABLE_IMAGE_SUFFIX = re.compile(r"@sha256:[0-9a-f]{64}$")
 
@@ -423,13 +438,14 @@ def _compose_environment_assignments(text: str) -> list[tuple[str, str]]:
     ``!reset``/``!override`` tag that replaces the whole ``environment:`` value.
     Neither is an alias or a merge key used as the whole ``environment:`` value.
     An alias used as a credential *value* is read and reported: the ``&name
-    VALUE`` definition it names is looked up in the same file, and the node behind
-    the anchor decides, so ``SRH_TOKEN: *tok`` is an offender exactly when
-    ``x-token: &tok "literal"`` is and is accepted when that node writes no value
-    (``&tok ""``, ``&tok "${NAME:-}"``, or a bare ``&tok``). An alias whose
-    definition is not written on one line — no definition at all, or a node
-    continued on the next line — is not resolved and is reported as written, so
-    it fails closed. A tag in front of a credential *value*
+    VALUE`` definition it names is looked up in the same file — an inline comment
+    never defines one — and the node behind the anchor decides, so
+    ``SRH_TOKEN: *tok`` is an offender exactly when ``x-token: &tok "literal"``
+    is and is accepted when that node writes no value (``&tok ""``,
+    ``&tok "${NAME:-}"``, or a bare ``&tok``). An alias whose definition is not
+    written on one line — no definition at all, a node continued on the next
+    line, or a name defined more than once — is not resolved and is reported as
+    written, so it fails closed. A tag in front of a credential *value*
     is read the same way: every leading anchor or tag token is peeled and the
     value behind them decides, so ``SRH_TOKEN: !override "literal"`` is an
     offender exactly as that literal would be, while a value that is only those
@@ -677,21 +693,30 @@ def _anchor_definitions(text: str) -> dict[str, str | None]:
 
     Returns:
         One entry per anchor name: the node as written, ``""`` for a definition
-        with no node, and ``None`` for a node this pin does not read. Every
-        definition in the file is read, and a name defined twice keeps its last
-        definition; an anchor defined below the alias that names it is therefore
-        resolved too, which cannot let a value through because compose rejects
-        such a file outright.
+        with no node, and ``None`` for a node this pin does not read or a name
+        the file defines more than once. An inline comment defines nothing, so it
+        is removed before the line is read. An anchor defined below the alias
+        that names it is resolved too, which cannot let a value through because
+        compose rejects such a file outright. A reused name is ambiguous: compose
+        resolves the nearest definition above the alias, and this pin does not
+        track position, so the alias is reported as written instead of judged by
+        a node compose may not use.
 
     """
     definitions: dict[str, str | None] = {}
+    seen: set[str] = set()
     lines = text.splitlines()
     for index, raw_line in enumerate(lines):
-        line = raw_line.rstrip()
+        line = _INLINE_COMMENT.sub("", raw_line.rstrip())
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         for match in ANCHOR_DEFINITION.finditer(line):
-            definitions[cast("str", match.group("name"))] = _anchor_node(lines, index, line, match)
+            name = cast("str", match.group("name"))
+            if name in seen:
+                definitions[name] = None
+                continue
+            seen.add(name)
+            definitions[name] = _anchor_node(lines, index, line, match)
     return definitions
 
 
@@ -1830,6 +1855,42 @@ def test_an_alias_as_a_credential_value_is_judged_by_the_node_it_names(
 
 
 @pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param("", id="the-definition-in-force"),
+        pytest.param('x-b: &tok ""\n', id="a-later-duplicate-anchor"),
+        pytest.param(
+            'x-b: whatever  # &tok ""\n',
+            id="an-anchor-mentioned-in-a-later-inline-comment",
+        ),
+    ],
+)
+def test_an_alias_is_judged_by_the_definition_in_force(extra: str) -> None:
+    """An alias is judged by the definition in force where it is used.
+
+    The pin is about *which* ``&name`` definition decides, not about how the
+    alias entry is worded: the entry stays ``SRH_TOKEN: *tok`` and only the node
+    behind the name changes. YAML resolves an alias to the definition in force
+    above it, so a duplicate anchor further down the file, or the same token
+    mentioned inside an inline comment, must not replace the node the entry is
+    judged by. An ambiguous name has to fail closed — reported as written —
+    rather than be judged by a node compose never uses.
+    """
+    document = (
+        _compose_document_with_anchors(LITERAL_ANCHOR_DEFINITIONS, LITERAL_ANCHOR_ENTRIES) + extra
+    )
+
+    missing, offenders = _credential_report(document)
+
+    assert missing == [], f"the document must declare every credential: {missing}"
+    assert len(offenders) == 1, (
+        f"the alias must be judged by the definition in force, not the last mention: {offenders}"
+    )
+    assert "SRH_TOKEN" in offenders[0], f"the offending entry must name the key: {offenders[0]}"
+    assert "*tok" in offenders[0], f"the offending entry must quote the alias: {offenders[0]}"
+
+
+@pytest.mark.parametrize(
     ("definitions", "entry", "resolved"),
     [
         pytest.param(
@@ -1878,6 +1939,40 @@ def test_an_alias_value_resolves_in_compose_as_the_pin_judges_it(
     environment = _environment(_service(services, "redis-http"))
 
     assert environment.get("SRH_TOKEN") == resolved
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param("", id="the-definition-in-force"),
+        pytest.param('x-b: &tok ""\n', id="a-later-duplicate-anchor"),
+        pytest.param(
+            'x-b: whatever  # &tok ""\n',
+            id="an-anchor-mentioned-in-a-later-inline-comment",
+        ),
+    ],
+)
+def test_the_definition_in_force_is_the_node_compose_resolves(extra: str, tmp_path: Path) -> None:
+    """Compose resolves every one of these documents to the literal above them.
+
+    Each document carries the same alias entry, so the text pin says each is an
+    offender; this pin resolves the same document with ``docker compose config``,
+    so the verdict is anchored to what compose really does instead of to the
+    pin's own reading. A duplicate anchor below the alias and an anchor mentioned
+    inside an inline comment both leave compose resolving ``hunter2``, which is
+    the literal the entry commits.
+    """
+    document = (
+        _compose_document_with_anchors(LITERAL_ANCHOR_DEFINITIONS, LITERAL_ANCHOR_ENTRIES) + extra
+    )
+    (tmp_path / "docker-compose.yml").write_text(document, encoding="utf-8")
+
+    services = _services(_resolve_compose(tmp_path, _resolution_environment()))
+    environment = _environment(_service(services, "redis-http"))
+
+    assert environment.get("SRH_TOKEN") == "hunter2", (
+        f"compose must resolve the alias to the definition in force: got {environment!r}"
+    )
 
 
 @pytest.mark.parametrize(
