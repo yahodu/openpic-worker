@@ -4206,6 +4206,45 @@ updates:
              {dependency-name: "nvidia-*"}]
 """
 
+DEPENDABOT_FLOW_ITEM_INLINE_COMMENT_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      - {dependency-name: "torch"}  # CUDA wheel, bump deliberately
+      - dependency-name: "nvidia-*"
+"""
+
+DEPENDABOT_FLOW_ITEM_WRAPPED_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      - {dependency-name: "torch",
+         update-types: ["version-update:semver-major"]}
+      - dependency-name: "nvidia-*"
+"""
+
+DEPENDABOT_MULTILINE_FLOW_CLOSING_COMMENT_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore: [{dependency-name: "torch"},
+             {dependency-name: "nvidia-*"}]  # bump deliberately
+"""
+
+DEPENDABOT_FLOW_IGNORE_ON_NEXT_LINE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      [{dependency-name: "torch"}, {dependency-name: "nvidia-*"}]
+"""
+
 
 @dataclass(frozen=True)
 class _DependabotUpdate:
@@ -4247,9 +4286,11 @@ def _dependabot_updates(config: str) -> list[_DependabotUpdate]:
     ``key: value`` scalars; and ``ignore:`` as a nested block sequence — items
     written ``- dependency-name: …`` or as a flow mapping
     ``- {dependency-name: …}``, at any column from the entry's keys outward,
-    its own key's column included — or a ``[…]`` flow sequence, wrapped over as
-    many lines as its brackets need. Commented lines are dropped, which is what
-    makes a re-commented entry an absent entry rather than an active one.
+    its own key's column included — or a ``[…]`` flow sequence. A flow
+    collection may wrap over as many lines as its brackets need, may begin on
+    the line after its key, and may carry an inline comment on any of its lines.
+    Commented lines are dropped, which is what makes a re-commented entry an
+    absent entry rather than an active one.
 
     A shape this reader does not read must never become a silent pass, and both
     outcomes are loud. A structurally broken block raises here: a mapping key
@@ -4260,10 +4301,13 @@ def _dependabot_updates(config: str) -> list[_DependabotUpdate]:
     the GPU-ignore pin. That is a false RED to fix here, not a silent pass on a
     clean file. Boundaries measured today: a flow collection that continues at
     column 0 under a zero-indented ``updates:`` (that column is where the next
-    top-level key starts), an anchored or tagged collection, and a block
-    scalar. This is not a full Dependabot schema check: an entry that states no
-    ``directory`` still parses, and ``_dependabot_violations`` reports that
-    absence instead of reading it as the repository root.
+    top-level key starts), an anchored or tagged collection, a block scalar, and
+    a quoted scalar carrying an unbalanced bracket — the depth count that drives
+    the wrap is textual, so that line swallows the lines after it and the item
+    reads wrong, which reddens the pin that owns it. This is not a full
+    Dependabot schema check: an entry that states no ``directory`` still parses,
+    and ``_dependabot_violations`` reports that absence instead of reading it as
+    the repository root.
 
     Args:
         config: ``.github/dependabot.yml`` as written.
@@ -4351,13 +4395,67 @@ def _dependabot_entry_bodies(lines: list[str], start: int) -> list[list[tuple[in
     return bodies
 
 
+def _flow_depth(text: str) -> int:
+    """Return how many flow brackets ``text`` opens without closing.
+
+    Args:
+        text: One configuration line, with any inline comment already removed.
+
+    Returns:
+        The number of ``[``/``{`` characters minus the number of ``]``/``}``
+        characters. Zero means every flow collection the line carries is
+        complete, so a wrapped collection is the only case with a positive
+        value.
+
+    """
+    return sum(text.count(opener) for opener in "[{") - sum(text.count(closer) for closer in "]}")
+
+
+def _fold_flow_collections(body: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """Fold every flow collection the body wraps over several lines into one line.
+
+    YAML lets a flow collection continue on the lines that follow it, and lets
+    any of those lines carry an inline comment. Both are legal, so the record
+    reader must see one line: a wrapped or commented collection read line by
+    line is either a partial item, which asserts, or an item the reader drops,
+    which leaves the ignore list empty in silence.
+
+    Args:
+        body: The entry's (indent-relative, stripped line) pairs.
+
+    Returns:
+        The same pairs, each with any inline comment removed, every flow
+        collection written on its opening line, and a value that begins on the
+        line after its key joined onto that key.
+
+    """
+    folded: list[tuple[int, str]] = []
+    index = 0
+    while index < len(body):
+        relative, stripped = body[index]
+        text = _strip_inline_comment(stripped).strip()
+        index += 1
+        if text.endswith(":") and index < len(body):
+            following = _strip_inline_comment(body[index][1]).strip()
+            if following.startswith(("[", "{")):
+                text = f"{text} {following}"
+                index += 1
+        while index < len(body) and _flow_depth(text) > 0:
+            text = f"{text} {_strip_inline_comment(body[index][1]).strip()}".strip()
+            index += 1
+        folded.append((relative, text))
+    return folded
+
+
 def _dependabot_update_record(body: list[tuple[int, str]]) -> _DependabotUpdate:
     """Read one ``updates:`` entry body into the record the pins compare.
 
     An ``ignore:`` item may be written ``- dependency-name: …`` or as a flow
     mapping ``- {dependency-name: …}``, and either form may sit at the entry's
-    key column or deeper. A flow sequence may continue on the lines that follow
-    it, so the value is accumulated until its brackets balance.
+    key column or deeper. Both forms are read after
+    ``_fold_flow_collections``, so a collection wrapped over several lines, an
+    inline comment on any of its lines, and a collection that begins on the line
+    after its key all arrive as one line.
 
     Args:
         body: The entry's (indent-relative, stripped line) pairs.
@@ -4369,26 +4467,16 @@ def _dependabot_update_record(body: list[tuple[int, str]]) -> _DependabotUpdate:
     scalars: dict[str, str] = {}
     ignored: list[str] = []
     in_ignore = False
-    continued: str | None = None
-    for relative, stripped in body:
-        if continued is not None:
-            continued = f"{continued} {stripped}"
-            if continued.count("[") <= continued.count("]"):
-                ignored.extend(_flow_ignore_items(continued))
-                continued = None
-            continue
+    for relative, stripped in _fold_flow_collections(body):
         if relative == 0 and not stripped.startswith("- "):
             in_ignore = stripped == "ignore:"
             match = _DEPENDABOT_SCALAR.match(stripped)
             if match is None:
                 continue
             key = match.group("key")
-            value = _strip_inline_comment(match.group("value").strip())
+            value = match.group("value").strip()
             if key == "ignore" and value.startswith("["):
-                if value.count("[") > value.count("]"):
-                    continued = value
-                else:
-                    ignored.extend(_flow_ignore_items(value))
+                ignored.extend(_flow_ignore_items(value))
                 continue
             scalars[key] = _unquote_scalar(value)
             continue
@@ -4782,6 +4870,10 @@ class TestDependabotUpdateEcosystems:
             ("key-column-ignore", DEPENDABOT_KEY_COLUMN_IGNORE_ENTRY),
             ("zero-indent-trailing-key", DEPENDABOT_ZERO_INDENT_TRAILING_KEY_ENTRY),
             ("multiline-flow-ignore", DEPENDABOT_MULTILINE_FLOW_IGNORE_ENTRY),
+            ("flow-item-inline-comment", DEPENDABOT_FLOW_ITEM_INLINE_COMMENT_ENTRY),
+            ("flow-item-wrapped", DEPENDABOT_FLOW_ITEM_WRAPPED_ENTRY),
+            ("multiline-flow-closing-comment", DEPENDABOT_MULTILINE_FLOW_CLOSING_COMMENT_ENTRY),
+            ("flow-ignore-on-next-line", DEPENDABOT_FLOW_IGNORE_ON_NEXT_LINE_ENTRY),
         ),
         ids=(
             "block",
@@ -4791,6 +4883,10 @@ class TestDependabotUpdateEcosystems:
             "key-column-ignore",
             "zero-indent-trailing-key",
             "multiline-flow-ignore",
+            "flow-item-inline-comment",
+            "flow-item-wrapped",
+            "multiline-flow-closing-comment",
+            "flow-ignore-on-next-line",
         ),
     )
     def test_the_parser_reads_one_entry_from_each_legal_shape(
@@ -4802,7 +4898,8 @@ class TestDependabotUpdateEcosystems:
         suite for no defect. The ``-`` markers of ``updates:`` may sit at the
         key's own column, and the block still ends at the next top-level key; an
         ``ignore:`` item may be a flow mapping, the sequence may sit at its
-        key's own column, and a flow sequence may wrap over several lines.
+        key's own column, and a flow collection may wrap over several lines, may
+        carry an inline comment, and may begin on the line after its key.
         """
         expected = _DependabotUpdate(
             package_ecosystem="uv",
