@@ -5329,6 +5329,8 @@ class TestRequiredCheckFence:
             "${{ (false && true) }}",
             "${{ false && true }} || false",
             "false || ${{ false && true }}",
+            "((false) && (true))",
+            "${{ ((false) && (true)) }}",
         ],
         ids=[
             "one-wrapper-per-conjunct",
@@ -5336,6 +5338,8 @@ class TestRequiredCheckFence:
             "wrapped-parenthesised-conjunction",
             "group-left-of-disjunction",
             "group-right-of-disjunction",
+            "double-parenthesised-conjunction",
+            "wrapped-double-parenthesised-conjunction",
         ],
     )
     def test_a_gating_job_disarmed_by_a_compound_constant_false_is_reported(
@@ -5358,6 +5362,14 @@ class TestRequiredCheckFence:
         its mirror are false on every head, and a reader that split the group's
         ``&&`` into two disjunct atoms would read neither disjunct as a constant
         and stay silent.
+
+        A parenthesis peeled from the outside must be the one it is closed by.
+        ``((false) && (true))`` pairs an outer ``(`` with the ``)`` that closes the
+        first conjunct, which leaves ``false) && (true``: the ``&&`` that joins the
+        two conjuncts is then read inside a bracket, the compound reaches no
+        literal and the disarm is missed. Both conjuncts there are the same
+        constant false, so the condition never runs, with or without a ``${{ }}``
+        wrapper around the pair.
         """
         name, reported = _report_after_editing_workflow(
             repo_root, lambda text, job: _with_job_condition(text, job, condition)
@@ -5390,6 +5402,8 @@ class TestRequiredCheckFence:
             "${{ false }} || ${{ true }}",
             "(github.actor != 'dependabot[bot]' && true)",
             "(false && true) || ${{ github.actor != 'dependabot[bot]' }}",
+            "((false && true) || (true))",
+            "((false && true) || github.actor != 'dependabot[bot]')",
         ],
     )
     def test_a_gating_job_whose_condition_is_not_a_constant_false_is_not_reported(
@@ -5408,6 +5422,14 @@ class TestRequiredCheckFence:
         constant false": ``(false && true) || ${{ github.actor != 'dependabot[bot]'
         }}`` is false on a bot head and true on every other one, so the job still
         runs and still reports.
+
+        A parenthesis around the whole disjunction is not an unwrap licence
+        either. ``((false && true) || (true))`` is false on its left disjunct and
+        true on its right, so the job runs; a reader that pairs the outer ``(``
+        with the ``)`` closing the left disjunct trims the text to ``false && true)
+        || (true``, reads a fragment and refuses a reachable gate. Its control,
+        ``((false && true) || github.actor != 'dependabot[bot]')``, must stay
+        reachable for the same reason.
         """
         name, reported = _report_after_editing_workflow(
             repo_root, lambda text, job: _with_job_condition(text, job, condition)
