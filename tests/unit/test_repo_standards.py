@@ -2107,6 +2107,32 @@ def _workflow_events(text: str) -> frozenset[str]:
     return frozenset()
 
 
+def _indented_entries(lines: Sequence[str], start: int) -> list[tuple[int, str, str]]:
+    """Return ``(indent, key, value)`` for each keyed line of one indented block.
+
+    Args:
+        lines: Workflow lines, original indentation intact.
+        start: Index of the first line after the block's own opening key.
+
+    Returns:
+        Every ``key: value`` line until the block ends at a column-0 line.
+
+    """
+    entries: list[tuple[int, str, str]] = []
+    for line in lines[start:]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 0:
+            break
+        match = _WORKFLOW_KEY.match(stripped)
+        if match is not None:
+            value = _strip_inline_comment(match.group("value")).strip()
+            entries.append((indent, match.group("key"), value))
+    return entries
+
+
 def _trigger_options(text: str, event: str) -> dict[str, str]:
     """Return one ``on:`` event's own option block, keyed by option name.
 
@@ -2138,40 +2164,24 @@ def _trigger_options(text: str, event: str) -> dict[str, str]:
             break
     if on_index is None:
         return {}
-    event_indent: int | None = None
-    event_index: int | None = None
-    for index in range(on_index + 1, len(lines)):
-        line = lines[index]
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip())
-        if indent == 0:
-            break
-        if event_indent is None:
-            event_indent = indent
-        if indent != event_indent:
-            continue
-        match = _WORKFLOW_KEY.match(stripped)
-        if match is not None and match.group("key") == event:
-            event_index = index
-            break
-    if event_index is None or event_indent is None:
+    entries = _indented_entries(lines, on_index + 1)
+    event_indent = entries[0][0] if entries else 0
+    position = next(
+        (
+            index
+            for index, (indent, key, _) in enumerate(entries)
+            if indent == event_indent and key == event
+        ),
+        None,
+    )
+    if position is None:
         return {}
-    option_indent = event_indent + 2
     options: dict[str, str] = {}
-    for line in lines[event_index + 1 :]:
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip())
+    for indent, key, value in entries[position + 1 :]:
         if indent <= event_indent:
             break
-        if indent != option_indent:
-            continue
-        match = _WORKFLOW_KEY.match(stripped)
-        if match is not None:
-            options[match.group("key")] = _strip_inline_comment(match.group("value")).strip()
+        if indent == event_indent + 2:
+            options[key] = value
     return options
 
 
