@@ -13,16 +13,18 @@ so the standard can be specified before ``src/openpic_worker`` exists:
 * U9 — the CI merge gate runs the same four commands as I2 (conventions §10.1);
 * U10 — every test module declares the layer marker of its directory (§3);
 * U11 — the lockfile guard tells a dependency edit from a config edit (§10.1 G3).
-* U11 — the secret scan runs on every head, licensed or not (§9, §10.1 G2/G3);
-* U12 — the agent-worktree directory stays untracked (conventions §10.2);
-* U13 — the CD image-scan gate keeps its inputs, its digest target and its
+* U12 — the secret scan runs on every head, licensed or not (§9, §10.1 G2/G3);
+* U13 — the agent-worktree directory stays untracked (conventions §10.2);
+* U14 — the CD image-scan gate keeps its inputs, its digest target and its
   no-allow-list rule (§9);
-* U14 — the Dependabot update ecosystems stay switched on (§9);
-* U15 — the recommended check list equals §10.1 G3, every gating name is a
+* U15 — the Dependabot update ecosystems stay switched on (§9);
+* U16 — the recommended check list equals §10.1 G3, every gating name is a
   real workflow and job, and every gating job can report on a ``pull_request``
   head (§10.1 G3);
-* U16 — §10.1 G2 judges the latest run of each workflow-qualified name, and that
-  collapse is executed offline against the measured Dependabot rollups (§10.1 G2).
+* U17 — §10.1 G2 judges the latest run of each workflow-qualified name, and that
+  collapse is executed offline against the measured Dependabot rollups (§10.1 G2);
+* U18 — the secret-scan classifier is pinned on synthetic workflow text, not on
+  the shipped file (§9, §10.1 G2/G3).
 
 Every guard is hermetic: it reads a file or runs a fixed command in the checkout,
 never the network, a container daemon or the wall clock beyond a duration budget.
@@ -2740,7 +2742,7 @@ class TestEnvironmentTemplate:
 
 
 class TestGitignore:
-    """U12 — the local agent-worktree directory stays untracked (conventions §10.2)."""
+    """U13 — the local agent-worktree directory stays untracked (conventions §10.2)."""
 
     @pytest.mark.parametrize(
         "probe",
@@ -3084,7 +3086,7 @@ def _assert_no_violations(violations: Mapping[str, str], *codes: str) -> None:
 
 
 class TestSecretScanWorkflow:
-    """U11 — the secret scan runs on every head, with or without the licence.
+    """U12 — the secret scan runs on every head, with or without the licence.
 
     A ``dependabot[bot]`` head never receives repository secrets, so the licensed
     action refuses to run there and the ``Secret scan (gitleaks)`` check-run — a
@@ -3225,9 +3227,9 @@ class TestSecretScanWorkflow:
 
 
 class TestSecretScanClassifier:
-    """U11 — the classifier is pinned on synthetic workflow text, not on the file.
+    """U18 — the classifier is pinned on synthetic workflow text, not on the file.
 
-    Every other U11 spec reads ``.github/workflows/ci.yml``, so a rewrite of the
+    Every other U12 spec reads ``.github/workflows/ci.yml``, so a rewrite of the
     parser could relax the guard while the shipped file still passes every pin.
     These specs hand ``_secret_scan_violations`` text alone — no file, no temporary
     directory — and assert both the accepted shapes and one rejected case per
@@ -3403,7 +3405,7 @@ class TestSecretScanClassifier:
 
 
 class TestRequiredCheckFence:
-    """U15 — the recommended check list is the G3 set, and every name is real.
+    """U16 — the recommended check list is the G3 set, and every name is real.
 
     ``.github/CI-CD.md`` recommends the required status checks and conventions
     §10.1 G3 requires them, so the two lists are one fact written twice. They
@@ -3806,7 +3808,7 @@ class TestRequiredCheckFence:
 
 
 class TestCdImageScan:
-    """U13 — the CD image scan stays armed, scoped and traceable to the digest.
+    """U14 — the CD image scan stays armed, scoped and traceable to the digest.
 
     ``CD`` publishes the deployable image on every push to ``main``, and the scan
     step is the only thing in that workflow that fails on a fixable vulnerability.
@@ -4810,7 +4812,7 @@ def _drop_entry_directory(config: str, ecosystem: str) -> str:
 
 
 class TestDependabotUpdateEcosystems:
-    """U14 — the Dependabot update ecosystems stay live, not commented out (§9).
+    """U15 — the Dependabot update ecosystems stay live, not commented out (§9).
 
     ``dependabot.yml`` shipped its Python and ``docker`` blocks commented out
     behind a note that named a manifest-exists condition. The condition was met
@@ -5433,6 +5435,155 @@ def _jq_call_argument(block: str, function: str) -> str:
     return ""
 
 
+# U16's document pins were token pins only: `sort_by(...) | reverse | last`
+# keeps every token G2 looks for and still picks the superseded run, so the
+# measured fixture B flipped from COMPLETED/CANCELLED to COMPLETED/SUCCESS while
+# the class stayed 10/10 green. §10.1's own jq program is therefore executed over
+# the measured rollups. `jq` 1.7 is installed at /usr/bin/jq on this host and on
+# the ubuntu-latest runners; a missing binary is asserted, never skipped, because
+# a skip would silently return the class to the token reading this spec exists to
+# replace. The three ordering pins below (`sort_by` key order, the `createdAt`
+# fallback, no `reverse` before the pick) redden that mutation without jq.
+
+
+def _g2_collapse_program(block: str) -> str:
+    """Return the jq program §10.1's G2 collapse step runs.
+
+    Args:
+        block: The gate command block.
+
+    Returns:
+        The single-quoted program that groups, orders and picks one run per name;
+        empty when the block keeps no such program.
+
+    """
+    for quoted in re.finditer(r"'([^']*)'", block):
+        program = cast("str", quoted.group(1))
+        if "group_by(" in program:
+            return program
+    return ""
+
+
+def _run_jq(program: str, document: Mapping[str, object]) -> str:
+    """Run one jq program over one JSON document and return its standard output.
+
+    Args:
+        program: The jq filter, as §10.1's command block writes it.
+        document: The JSON document to feed on stdin.
+
+    Returns:
+        The program's standard output.
+
+    """
+    jq = shutil.which("jq")
+    assert jq is not None, (
+        "jq must be on PATH to execute docs/CONVENTIONS.md §10.1's documented G2 "
+        "collapse (it ships at /usr/bin/jq on the ubuntu-latest runners); matching "
+        "the program's tokens instead cannot judge which run the collapse picks"
+    )
+    command = [jq, "-r", program]
+    result = subprocess.run(
+        command,
+        input=json.dumps(document),
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT_SECONDS,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        f"§10.1's documented jq program must run; jq exited {result.returncode}: "
+        f"{result.stderr.strip()} — program: {program!r}"
+    )
+    return result.stdout
+
+
+def _collapsed_verdicts(
+    block: str, rollup: Sequence[Mapping[str, object]]
+) -> dict[str, tuple[str, str]]:
+    """Execute §10.1's documented collapse and return one verdict per name.
+
+    Args:
+        block: The gate command block.
+        rollup: The head's ``statusCheckRollup`` entries.
+
+    Returns:
+        ``{qualified name: (status, conclusion)}`` as the documented program
+        prints it.
+
+    """
+    program = _g2_collapse_program(block)
+    assert program, (
+        "docs/CONVENTIONS.md §10.1 must keep the jq program that collapses "
+        "statusCheckRollup to one run per name; the G2 verdict cannot be executed "
+        f"without it. Got: {block!r}"
+    )
+    output = _run_jq(program, {"statusCheckRollup": list(rollup)})
+    verdicts: dict[str, tuple[str, str]] = {}
+    for line in output.splitlines():
+        fields = line.split("\t")
+        assert len(fields) == 3, (
+            f"§10.1's collapse must print name, status and conclusion per line: {line!r}"
+        )
+        verdicts[fields[0]] = (fields[1], fields[2])
+    return verdicts
+
+
+def _same_started_at_rollup(
+    *, greater_id_conclusion: str, lesser_id_conclusion: str
+) -> list[dict[str, object]]:
+    """Return the measured ``PR size`` pair whose two runs share one ``startedAt``.
+
+    Args:
+        greater_id_conclusion: Conclusion of the run with the greater check-run id.
+        lesser_id_conclusion: Conclusion of the run with the lesser check-run id.
+
+    Returns:
+        The two entries, lesser id first, in the order a rollup lists them.
+
+    """
+    runs = (
+        _CheckRun(
+            PR_CHECKS_WORKFLOW_NAME,
+            PR_SIZE_JOB_NAME,
+            "COMPLETED",
+            lesser_id_conclusion,
+            EARLIER_RUN_STARTED_AT,
+            PR_SIZE_CANCELLED_RUN_ID,
+        ),
+        _CheckRun(
+            PR_CHECKS_WORKFLOW_NAME,
+            PR_SIZE_JOB_NAME,
+            "COMPLETED",
+            greater_id_conclusion,
+            EARLIER_RUN_STARTED_AT,
+            PR_SIZE_SURVIVING_RUN_ID,
+        ),
+    )
+    return [run.rollup_entry() for run in runs]
+
+
+def _sort_to_latest_pick(block: str) -> str:
+    """Return the text from ``sort_by(...)``'s closing paren to the array's end.
+
+    Args:
+        block: The gate command block.
+
+    Returns:
+        The segment that carries the latest-run pick after the ordering step;
+        empty when the call or the closing bracket is absent.
+
+    """
+    start = block.find("sort_by(")
+    if start < 0:
+        return ""
+    order = _jq_call_argument(block, "sort_by")
+    close = start + len("sort_by(") + len(order)
+    end = block.find("]", close)
+    if end < 0:
+        return ""
+    return block[close + 1 : end + 1]
+
+
 def _g2_bullet(text: str) -> str:
     """Return the §10.1 G2 bullet with its markdown wrapping collapsed.
 
@@ -5457,7 +5608,7 @@ def _g2_bullet(text: str) -> str:
 
 
 class TestPerNameMergeGate:
-    """U16 — §10.1 G2 is a per-name collapse, and its verdict is executed offline.
+    """U17 — §10.1 G2 is a per-name collapse, and its verdict is executed offline.
 
     G2 was prose plus a shell snippet, so a later edit could restore the
     per-rollup-entry reading — "no entry in ``statusCheckRollup`` is
@@ -5474,6 +5625,13 @@ class TestPerNameMergeGate:
     *latest* run is ``CANCELLED`` still fails — is executed rather than merely
     written down. The rule lives in the test tree on purpose: the merge gate is
     applied by an agent, not by the worker, so it has no runtime module.
+
+    A token match cannot judge *which* run the collapse picks: an
+    ordered-then-reversed sort keeps every token G2 looks for and flips fixture
+    B's verdict to the superseded ``SUCCESS``. The document's own jq program is
+    therefore executed over the same measured rollups — one verdict per case —
+    and three ordering pins hold the same properties when ``jq`` itself is what
+    went missing.
     """
 
     def test_the_gate_block_collapses_each_run_on_its_workflow_and_check_name(
@@ -5527,6 +5685,163 @@ class TestPerNameMergeGate:
             "runs on PR #48 head c508e36 were created 16:52:33Z — so the collapse must "
             "break the tie on the greater check-run id (.id). Without it the surviving "
             f"run is whichever the rollup happens to list last. Got: sort_by({order})"
+        )
+
+    def test_the_sort_key_orders_each_run_on_its_timestamp_before_its_id(
+        self, repo_root: Path
+    ) -> None:
+        """The ordering key is one composite pair: timestamp first, id as tie-break."""
+        block = _merge_gate_block(_read(repo_root, CONVENTIONS_DOCUMENT))
+        order = _jq_call_argument(block, "sort_by")
+
+        assert order.lstrip().startswith("["), (
+            "the per-name ordering must compare one composite key, not two separate "
+            f"arguments, so every entry is ordered on the same pair. Got: sort_by({order})"
+        )
+        started = order.find(".startedAt")
+        check_id = order.find(".id")
+        assert started >= 0 and check_id > started, (
+            "the ordering must compare startedAt first and use the check-run id only to "
+            "break a tie; with .id before .startedAt the key is effectively the id alone, "
+            "which is not the order G2 documents. "
+            f"Got: sort_by({order})"
+        )
+
+    def test_the_sort_key_keeps_the_created_at_fallback_of_a_status_context(
+        self, repo_root: Path
+    ) -> None:
+        """A ``StatusContext`` carries ``createdAt``, so the key must fall back to it."""
+        block = _merge_gate_block(_read(repo_root, CONVENTIONS_DOCUMENT))
+        order = _jq_call_argument(block, "sort_by")
+
+        assert "createdAt" in order, (
+            "a StatusContext rollup entry carries createdAt and no startedAt, so a key "
+            "that reads .startedAt alone orders every StatusContext as the empty string "
+            "and silently falls through to the id. "
+            f"Got: sort_by({order})"
+        )
+
+    def test_the_latest_run_is_taken_by_last_without_reversing_the_order(
+        self, repo_root: Path
+    ) -> None:
+        """The pick must follow the ascending sort directly, never through ``reverse``."""
+        block = _merge_gate_block(_read(repo_root, CONVENTIONS_DOCUMENT))
+        tail = _sort_to_latest_pick(block)
+
+        assert re.search(r"\|\s*last\b", tail), (
+            "the collapse must take the last run *after* the ordering step, inside the "
+            f"same array the sort feeds; got the sort-to-array-end segment: {tail!r}"
+        )
+        assert "reverse" not in tail, (
+            "a reverse between sort_by(...) and the '| last' pick turns the ascending "
+            "order into a descending one, so the collapse keeps the earliest run of each "
+            "name and a name whose latest run is CANCELLED passes on its superseded "
+            f"SUCCESS — the measured fixture B verdict flips. Got: {tail!r}"
+        )
+
+    def test_the_documented_collapse_keeps_a_later_success_over_a_cancelled_duplicate(
+        self, repo_root: Path
+    ) -> None:
+        """Fixture A, executed: §10.1's own program keeps each name's later green run."""
+        block = _merge_gate_block(_read(repo_root, CONVENTIONS_DOCUMENT))
+
+        verdicts = _collapsed_verdicts(block, _measured_bot_rollup(latest="SUCCESS"))
+
+        expected = dict.fromkeys(PR_CHECKS_GATING_NAMES, ("COMPLETED", "SUCCESS"))
+        assert verdicts == expected, (
+            "on the measured Dependabot 'opened' head the surviving run of each name is "
+            "COMPLETED/SUCCESS and started a second after the cancelled duplicate, so "
+            "§10.1's documented collapse must report SUCCESS for both names; a program "
+            "that takes the earliest run reports the superseded CANCELLED one. "
+            f"Got: {verdicts}"
+        )
+
+    def test_the_documented_collapse_reports_a_latest_cancel_over_an_earlier_pass(
+        self, repo_root: Path
+    ) -> None:
+        """Fixture B, executed: a latest ``CANCELLED`` is never excused by an earlier pass."""
+        block = _merge_gate_block(_read(repo_root, CONVENTIONS_DOCUMENT))
+
+        verdicts = _collapsed_verdicts(block, _measured_bot_rollup(latest="CANCELLED"))
+
+        expected = dict.fromkeys(PR_CHECKS_GATING_NAMES, ("COMPLETED", "CANCELLED"))
+        assert verdicts == expected, (
+            "the carve-out is bounded by the per-name rule: a name whose latest run is "
+            "COMPLETED/CANCELLED fails G2 even when an earlier run passed, so §10.1's "
+            "documented collapse must report CANCELLED for both names; an "
+            "ordered-then-reversed sort reports the superseded SUCCESS instead. "
+            f"Got: {verdicts}"
+        )
+
+    def test_the_documented_collapse_takes_the_greater_id_on_a_started_at_tie(
+        self, repo_root: Path
+    ) -> None:
+        """Equal ``startedAt``: the documented program judges the greater id's run."""
+        block = _merge_gate_block(_read(repo_root, CONVENTIONS_DOCUMENT))
+        rollup = _same_started_at_rollup(
+            greater_id_conclusion="SUCCESS", lesser_id_conclusion="CANCELLED"
+        )
+
+        verdicts = _collapsed_verdicts(block, rollup)
+
+        assert verdicts == {PR_CHECKS_GATING_NAMES[0]: ("COMPLETED", "SUCCESS")}, (
+            "startedAt cannot order these two runs — both 'PR Checks' runs on PR #48 head "
+            "c508e36 started at 16:52:33Z — so the collapse must break the tie on the "
+            "greater check-run id, which is the run that survived and succeeded. "
+            f"Got: {verdicts}"
+        )
+
+    def test_the_documented_collapse_takes_a_cancelled_greater_id_on_a_started_at_tie(
+        self, repo_root: Path
+    ) -> None:
+        """Equal ``startedAt``: a cancelled greater id must not fall back to the earlier pass."""
+        block = _merge_gate_block(_read(repo_root, CONVENTIONS_DOCUMENT))
+        rollup = _same_started_at_rollup(
+            greater_id_conclusion="CANCELLED", lesser_id_conclusion="SUCCESS"
+        )
+
+        verdicts = _collapsed_verdicts(block, rollup)
+
+        assert verdicts == {PR_CHECKS_GATING_NAMES[0]: ("COMPLETED", "CANCELLED")}, (
+            "a tie must never fall back to the earlier passing run: the greater id is the "
+            f"latest run and it was cancelled. Got: {verdicts}"
+        )
+
+    def test_the_documented_collapse_keeps_the_two_detect_project_layout_jobs_apart(
+        self, repo_root: Path
+    ) -> None:
+        """Executed on the measured pair: grouping on the bare name drops the red job."""
+        block = _merge_gate_block(_read(repo_root, CONVENTIONS_DOCUMENT))
+        rollup = [
+            _CheckRun(
+                "CI",
+                "Detect project layout",
+                "COMPLETED",
+                "SUCCESS",
+                DETECT_LAYOUT_STARTED_AT,
+                142055944446,
+            ).rollup_entry(),
+            _CheckRun(
+                "CodeQL",
+                "Detect project layout",
+                "COMPLETED",
+                "FAILURE",
+                DETECT_LAYOUT_STARTED_AT,
+                142055943462,
+            ).rollup_entry(),
+        ]
+
+        verdicts = _collapsed_verdicts(block, rollup)
+
+        assert verdicts == {
+            "CI / Detect project layout": ("COMPLETED", "SUCCESS"),
+            "CodeQL / Detect project layout": ("COMPLETED", "FAILURE"),
+        }, (
+            "one bare name can carry two gating workflows — the measured pair on PR #65 "
+            "head e0405f6 started in the same second — so §10.1's documented collapse must "
+            "report both, each with its own verdict; grouping on the bare .name drops the "
+            "red CodeQL job and prints the green CI one in its place. "
+            f"Got: {verdicts}"
         )
 
     def test_the_g2_bullet_reads_per_check_name_and_keeps_the_bounded_carve_out(
