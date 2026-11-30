@@ -182,6 +182,71 @@ GITLEAKS_RELEASE_URL = (
 #: The archive name that release publishes for this runner architecture.
 GITLEAKS_ARCHIVE = "gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
 
+#: The digest the release archives are checked against. A synthetic arm uses this
+#: literal; the shipped workflow carries its own, which the pins never compare.
+_GITLEAKS_ARCHIVE_DIGEST = "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+
+#: A minimal workflow whose ``secret-scan`` job is the accepted two-arm shape, so
+#: the classifier can be pinned on text instead of on the file the repository
+#: ships. ``%(arm)s`` is the licence-free arm's run body, already indented.
+_SYNTHETIC_WORKFLOW = """\
+name: ci
+on: pull_request
+jobs:
+  secret-scan:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      GITLEAKS_LICENSE: %(licence)s
+      GITLEAKS_VERSION: "%(version)s"
+    steps:
+      - name: Checkout (full history)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: gitleaks (licensed action)
+        if: env.GITLEAKS_LICENSE != ''
+        uses: %(action)s # v3
+
+      - name: gitleaks (licence-free CLI)
+        if: env.GITLEAKS_LICENSE == ''
+        run: |
+%(arm)s
+"""
+
+#: The reference licence-free arm, as the shipped workflow writes it: check the
+#: archive against an inline digest, extract it, scan with full redaction, and end
+#: on the scan so its exit code is the step's exit code.
+_REFERENCE_ARM = (
+    "set -euo pipefail\n"
+    "curl --fail --silent --show-error --location \\\n"
+    '  -o "$RUNNER_TEMP/gitleaks.tar.gz" \\\n'
+    f'  "{GITLEAKS_RELEASE_URL}{GITLEAKS_ARCHIVE}"\n'
+    f'echo "{_GITLEAKS_ARCHIVE_DIGEST}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -\n'
+    'tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks\n'
+    '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner\n'
+)
+
+#: The same arm written the other legitimate way: the digest goes to a checksum
+#: file, and ``sha256sum --check`` reads it back. The literal and the check are on
+#: different lines, which is still a verification done before the extraction.
+_CHECKSUM_FILE_ARM = (
+    "set -euo pipefail\n"
+    "curl --fail --silent --show-error --location \\\n"
+    '  -o "$RUNNER_TEMP/gitleaks.tar.gz" \\\n'
+    f'  "{GITLEAKS_RELEASE_URL}{GITLEAKS_ARCHIVE}"\n'
+    f'echo "{_GITLEAKS_ARCHIVE_DIGEST}  $RUNNER_TEMP/gitleaks.tar.gz"'
+    ' > "$RUNNER_TEMP/gitleaks.sha256"\n'
+    'sha256sum --check "$RUNNER_TEMP/gitleaks.sha256"\n'
+    'tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks\n'
+    '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner\n'
+)
+
 _COVERAGE_FLOOR_PERCENT = 90
 _LINE_LENGTH_LIMIT = 100
 _MINIMUM_REASON_WORDS = 2
@@ -236,6 +301,8 @@ _PIN_VERSION_REDECLARED = "gitleaks-version-redeclared"
 _PIN_CONTINUE_ON_ERROR = "gitleaks-arm-continue-on-error"
 _PIN_FORCED_SUCCESS = "gitleaks-arm-forced-success"
 _PIN_EXIT_CODE = "gitleaks-arm-exit-code"
+_PIN_ABSORBER_TRAILER = "gitleaks-arm-absorber-trailer"
+_PIN_UNLICENSED_ARM_REDACT_PARTIAL = "gitleaks-unlicensed-arm-redact-partial"
 
 #: A workflow scalar or mapping key: ``name: value``, at whatever indentation.
 _WORKFLOW_KEY = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_-]*):(?P<value>.*)$")
@@ -263,6 +330,16 @@ _REDACT_FLAG = re.compile(r"(?<![\w-])--redact(?![\w-])")
 _SOURCE_FLAG = re.compile(r"(?<![\w-])--source(?![\w-])")
 _EXIT_CODE_FLAG = re.compile(r"(?<![\w-])--exit-code(?![\w-])")
 _FORCED_SUCCESS = re.compile(r"\|\|\s*true\b")
+
+#: ``--redact`` carrying a percentage (gitleaks v8.30.1: bare ``--redact`` means
+#: 100 %, ``--redact <n>`` and ``--redact=<n>`` mean ``n`` %). Anything below 100
+#: prints a share of the findings in clear, so only the value form can weaken it.
+_REDACT_PERCENTAGE = re.compile(r"(?<![\w-])--redact(?:=|\s+)(?P<percent>\d+)(?![.\w])")
+
+#: What may follow the gitleaks invocation on its own line: flags and their
+#: values. A shell control operator there (``;``, ``|``, ``&``, ``||``, ``&&``)
+#: links a second command, and that command is what absorbs the exit code.
+_INVOCATION_TRAILER = re.compile(r"(?:\s*--[A-Za-z0-9][A-Za-z0-9-]*(?:=\S+)?(?:\s+[^\s;|&]+)?)*\s*")
 
 
 def _load_toml(path: Path) -> dict[str, object]:
@@ -712,6 +789,35 @@ def _command_lines(command: str) -> list[str]:
     return [line.strip() for line in command.splitlines() if line.strip()]
 
 
+def _absorber_trailer(command: str) -> str | None:
+    """Return the exit-code absorber appended after a gitleaks invocation.
+
+    The arm must end on the gitleaks invocation: a shell control operator after it
+    (``;``, ``||``, ``&&``, ``|``, ``&``) links a second command whose status
+    replaces the scan's, so a real leak would publish a passing check-run. ``true``,
+    ``:``, ``exit 0`` and ``/bin/true`` are only the spellings seen in review; the
+    rule is positional, so any spelling is caught.
+
+    Args:
+        command: The step's run body.
+
+    Returns:
+        The offending text, or ``None`` when the invocation is the last command.
+
+    """
+    lines = _command_lines(command)
+    invocations = [position for position, line in enumerate(lines) if _GITLEAKS_GIT.search(line)]
+    if not invocations:
+        return None
+    last = invocations[-1]
+    if last != len(lines) - 1:
+        return "\n".join(lines[last + 1 :])
+    invocation = _GITLEAKS_GIT.search(lines[last])
+    assert invocation is not None, f"the gitleaks invocation vanished from {lines[last]!r}"
+    trailing = lines[last][invocation.end() :].strip()
+    return None if _INVOCATION_TRAILER.fullmatch(trailing) is not None else trailing
+
+
 def _unlicensed_arm_violations(step: _WorkflowStep) -> dict[str, str]:
     """Report every way the licence-free CLI arm breaks the pinned contract.
 
@@ -731,21 +837,22 @@ def _unlicensed_arm_violations(step: _WorkflowStep) -> dict[str, str]:
             f"{GITLEAKS_RELEASE_URL}, got: {command!r}"
         )
     lines = _command_lines(command)
-    verified = [
+    literals = [position for position, line in enumerate(lines) if _SHA256_LITERAL.search(line)]
+    checks = [
         position
         for position, line in enumerate(lines)
-        if _SHA256SUM.search(line)
-        and _SHA256_CHECK_MODE.search(line)
-        and _SHA256_LITERAL.search(line)
+        if _SHA256SUM.search(line) and _SHA256_CHECK_MODE.search(line)
     ]
     extracted = [position for position, line in enumerate(lines) if _ARCHIVE_EXTRACT.search(line)]
     invoked = [position for position, line in enumerate(lines) if _GITLEAKS_GIT.search(line)]
-    if not verified:
+    verified = checks[0] if checks and any(position <= checks[0] for position in literals) else None
+    if verified is None:
         violations[_PIN_UNLICENSED_ARM_DIGEST] = (
             "the licence-free arm must verify the archive against a 64-lowercase-hex "
-            f"sha256 literal with `sha256sum -c` before extracting it, got: {command!r}"
+            "sha256 literal with `sha256sum -c` or `sha256sum --check`, inline or from a "
+            f"checksum file, before extracting it; got: {command!r}"
         )
-    elif (extracted and verified[0] > extracted[0]) or (invoked and verified[0] > invoked[0]):
+    elif (extracted and verified > extracted[0]) or (invoked and verified > invoked[0]):
         violations[_PIN_UNLICENSED_ARM_DIGEST_ORDER] = (
             "the licence-free arm must verify the sha256 before it extracts or runs "
             f"the archive, got: {command!r}"
@@ -767,6 +874,24 @@ def _unlicensed_arm_violations(step: _WorkflowStep) -> dict[str, str]:
         violations[_PIN_UNLICENSED_ARM_REDACT] = (
             "the licence-free arm must pass --redact so a finding is never printed "
             f"in clear, got: {command!r}"
+        )
+    partial = [
+        match.group(0)
+        for match in _REDACT_PERCENTAGE.finditer(command)
+        if int(match.group("percent")) < 100
+    ]
+    if partial:
+        violations[_PIN_UNLICENSED_ARM_REDACT_PARTIAL] = (
+            "`--redact` must redact everything: a percentage below 100 prints findings "
+            "in clear, so pass bare `--redact` (100 %) or `--redact=100`; got "
+            f"{partial[0]!r} in {command!r}"
+        )
+    absorber = _absorber_trailer(command)
+    if absorber is not None:
+        violations[_PIN_ABSORBER_TRAILER] = (
+            "the licence-free arm must end on the gitleaks invocation: anything "
+            "appended after it absorbs the scan's exit code and turns a leak into a "
+            f"passing check-run; found {absorber!r} in {command!r}"
         )
     if _SOURCE_FLAG.search(command):
         violations[_PIN_UNLICENSED_ARM_SOURCE] = (
@@ -958,6 +1083,32 @@ def _secret_scan_violations(text: str) -> dict[str, str]:
     violations.update(_arm_violations(steps))
     violations.update(_strictness_violations(steps))
     return violations
+
+
+def _synthetic_scan_workflow(arm: str | None = None) -> str:
+    """Return workflow text whose ``secret-scan`` job is the accepted two-arm shape.
+
+    The text never reaches the filesystem: it is handed straight to
+    ``_secret_scan_violations``, so the classifier is pinned independently of the
+    workflow the repository ships and stays pinned when that file changes.
+
+    Args:
+        arm: The licence-free arm's run body; the reference body when omitted.
+
+    Returns:
+        Workflow YAML as text, indented like a real workflow file.
+
+    """
+    body = _REFERENCE_ARM if arm is None else arm
+    indented = "\n".join(
+        f"          {line}" if line else "" for line in body.strip("\n").splitlines()
+    )
+    return _SYNTHETIC_WORKFLOW % {
+        "action": GITLEAKS_ACTION,
+        "licence": GITLEAKS_LICENCE,
+        "version": PINNED_GITLEAKS_VERSION,
+        "arm": indented,
+    }
 
 
 def _is_placeholder(value: str) -> bool:
@@ -1938,3 +2089,135 @@ class TestSecretScanWorkflow:
         violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
 
         _assert_no_violations(violations, _PIN_EXIT_CODE)
+
+    def test_the_licence_free_arm_ends_with_the_gitleaks_invocation(self, repo_root: Path) -> None:
+        """Nothing may follow the scan, because anything appended absorbs its status."""
+        violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_ABSORBER_TRAILER)
+
+    def test_the_licence_free_arm_redacts_every_finding_in_full(self, repo_root: Path) -> None:
+        """``--redact`` may not carry a percentage below 100, or a finding prints in clear."""
+        violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_UNLICENSED_ARM_REDACT_PARTIAL)
+
+
+class TestSecretScanClassifier:
+    """U11 — the classifier is pinned on synthetic workflow text, not on the file.
+
+    Every other U11 spec reads ``.github/workflows/ci.yml``, so a rewrite of the
+    parser could relax the guard while the shipped file still passes every pin.
+    These specs hand ``_secret_scan_violations`` text alone — no file, no temporary
+    directory — and assert both the accepted shapes and one rejected case per
+    property, so the acceptance and the rejection are pinned on their own.
+    """
+
+    def test_the_two_arm_reference_shape_reports_no_violation(self) -> None:
+        """The accepted two-arm shape must report nothing at all."""
+        violations = _secret_scan_violations(_synthetic_scan_workflow())
+
+        assert violations == {}, f"the reference two-arm shape must be accepted, got: {violations}"
+
+    @pytest.mark.parametrize(
+        "absorber",
+        ["|| true", "|| :", "|| exit 0", "; true", "; exit 0", "|| /bin/true"],
+    )
+    def test_an_absorber_appended_after_the_scan_is_a_violation(self, absorber: str) -> None:
+        """Any exit-code absorber after the invocation must be reported, not just ``|| true``."""
+        arm = _REFERENCE_ARM.replace(
+            '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner',
+            f'"$RUNNER_TEMP/gitleaks" git . --redact --no-banner {absorber}',
+        )
+
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=arm))
+
+        assert _PIN_ABSORBER_TRAILER in violations, (
+            f"an arm ending in {absorber!r} must report {_PIN_ABSORBER_TRAILER} "
+            f"(a leak would be absorbed), got: {violations}"
+        )
+
+    def test_an_absorber_on_the_line_after_the_scan_is_a_violation(self) -> None:
+        """The rule is positional: a separate command after the scan is still an absorber."""
+        arm = f"{_REFERENCE_ARM}true\n"
+
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=arm))
+
+        assert _PIN_ABSORBER_TRAILER in violations, (
+            f"a command on the line after the scan must report {_PIN_ABSORBER_TRAILER}, "
+            f"got: {violations}"
+        )
+
+    @pytest.mark.parametrize("flags", ["--redact 0", "--redact=0", "--redact 50", "--redact=99"])
+    def test_a_partial_redaction_percentage_is_a_violation(self, flags: str) -> None:
+        """A ``--redact`` value below 100 prints a share of the findings in clear."""
+        arm = _REFERENCE_ARM.replace("--redact --no-banner", f"{flags} --no-banner")
+
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=arm))
+
+        assert _PIN_UNLICENSED_ARM_REDACT_PARTIAL in violations, (
+            f"`{flags}` must report {_PIN_UNLICENSED_ARM_REDACT_PARTIAL}, got: {violations}"
+        )
+
+    @pytest.mark.parametrize("flags", ["--redact", "--redact=100", "--redact 100"])
+    def test_a_full_redaction_is_accepted(self, flags: str) -> None:
+        """Bare ``--redact`` (100 %) and an explicit 100 % are both full redaction."""
+        arm = _REFERENCE_ARM.replace("--redact --no-banner", f"{flags} --no-banner")
+
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=arm))
+
+        assert _PIN_UNLICENSED_ARM_REDACT_PARTIAL not in violations, (
+            f"`{flags}` is full redaction and must not report "
+            f"{_PIN_UNLICENSED_ARM_REDACT_PARTIAL}, got: {violations}"
+        )
+        assert _PIN_UNLICENSED_ARM_REDACT not in violations, (
+            f"`{flags}` passes --redact and must not report {_PIN_UNLICENSED_ARM_REDACT}, "
+            f"got: {violations}"
+        )
+
+    def test_a_checksum_file_checked_before_extracting_is_accepted(self) -> None:
+        """A digest written to a file and checked with ``--check`` is a valid verification."""
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=_CHECKSUM_FILE_ARM))
+
+        assert violations == {}, (
+            "a checksum file verified with `sha256sum --check` before the extraction is "
+            f"the same guarantee as the inline form and must be accepted, got: {violations}"
+        )
+
+    def test_a_digest_literal_after_the_check_is_a_violation(self) -> None:
+        """The literal must be findable before the check, or the check verified nothing."""
+        arm = _CHECKSUM_FILE_ARM.replace(
+            f'echo "{_GITLEAKS_ARCHIVE_DIGEST}  $RUNNER_TEMP/gitleaks.tar.gz"'
+            ' > "$RUNNER_TEMP/gitleaks.sha256"\n'
+            'sha256sum --check "$RUNNER_TEMP/gitleaks.sha256"\n',
+            'sha256sum --check "$RUNNER_TEMP/gitleaks.sha256"\n'
+            f'echo "{_GITLEAKS_ARCHIVE_DIGEST}  $RUNNER_TEMP/gitleaks.tar.gz"'
+            ' > "$RUNNER_TEMP/gitleaks.sha256"\n',
+        )
+
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=arm))
+
+        assert _PIN_UNLICENSED_ARM_DIGEST in violations, (
+            "a digest literal that only appears after the check verified nothing and must "
+            f"report {_PIN_UNLICENSED_ARM_DIGEST}, got: {violations}"
+        )
+
+    def test_a_checksum_checked_after_extracting_is_an_order_violation(self) -> None:
+        """The check must precede the extraction, whatever form it takes."""
+        arm = _CHECKSUM_FILE_ARM.replace(
+            'sha256sum --check "$RUNNER_TEMP/gitleaks.sha256"\n'
+            'tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks\n',
+            'tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks\n'
+            'sha256sum --check "$RUNNER_TEMP/gitleaks.sha256"\n',
+        )
+
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=arm))
+
+        assert _PIN_UNLICENSED_ARM_DIGEST_ORDER in violations, (
+            "a check that runs after the extraction must report "
+            f"{_PIN_UNLICENSED_ARM_DIGEST_ORDER}, got: {violations}"
+        )
+        assert _PIN_UNLICENSED_ARM_DIGEST not in violations, (
+            "the digest is present, only out of order: this must not be reported as a "
+            f"missing digest, got: {violations}"
+        )
