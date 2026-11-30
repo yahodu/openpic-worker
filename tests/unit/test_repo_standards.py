@@ -9131,6 +9131,15 @@ _SPEC_LABEL_TOKEN = re.compile(r"U[0-9]+")
 #: The sentence a synthetic row inserts its probe line before, as the matrix measured.
 _PREAMBLE_ANCHOR = "Every guard is hermetic:"
 
+#: A preamble with the shipped shape, so a synthetic row never mutates the text the
+#: real-tree spec reads: it inserts one line before the anchor sentence, exactly as the
+#: measured matrix did, and the module under pin stays untouched.
+_PREAMBLE_SAMPLE = """\
+Guard specs for a module whose spec classes own their numbered labels.
+
+Every guard is hermetic: it reads a file or runs a fixed command, never the network.
+"""
+
 #: The first label this module may use; the two lower numbers belong to ``test_settings.py``.
 _FIRST_SPEC_LABEL = 3
 
@@ -9303,22 +9312,25 @@ class TestSpecLabelDiscipline:
             pytest.param("* U15 —", ["U15"], id="label-ends-the-line"),
             pytest.param("* U15 \N{EN DASH} probe bullet", ["U15"], id="en-dash-separator"),
             pytest.param(None, [], id="control-shipped-preamble"),
-            pytest.param("* a probe bullet naming no label number", [], id="control-no-label"),
+            pytest.param("* a sentence that names no label number", [], id="control-no-label"),
         ],
     )
-    def test_a_probe_line_in_the_preamble_is_reported_in_every_shape(
+    def test_a_preamble_reports_a_label_in_every_shape(
         self, repo_root: Path, probe_line: str | None, expected: list[str]
     ) -> None:
         """A ``U`` number is reported whatever the separator, the bolding or the position.
 
-        The rows are the measured matrix: one line inserted before the anchor sentence
-        of this module's own preamble. ``None`` inserts nothing, which keeps the shipped
-        preamble as the control that the rule reports no label where there is none.
+        ``None`` is the calibration row: it probes this module's own preamble, read from
+        disk, which must report nothing. Every other row inserts its line into a fixed
+        sample preamble with the shipped shape, so a probe of the module under pin
+        reddens the real-tree spec and not this matrix.
         """
-        preamble = ast.get_docstring(_own_module_tree(repo_root)) or ""
-        text = preamble if probe_line is None else _preamble_with_line(preamble, probe_line)
+        if probe_line is None:
+            preamble = ast.get_docstring(_own_module_tree(repo_root)) or ""
+        else:
+            preamble = _preamble_with_line(_PREAMBLE_SAMPLE, probe_line)
 
-        reported = _numbered_labels_in(text)
+        reported = _numbered_labels_in(preamble)
 
         assert reported == expected, (
             "ADR-0008 D1 deletes the numbered list from the module preamble, so a label "
