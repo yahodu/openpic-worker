@@ -1514,6 +1514,177 @@ def test_credential_environment_verdict(entry: str, expected: tuple[list[str], l
     assert _credential_report(_compose_document(entries)) == expected
 
 
+def test_a_node_token_glued_to_a_value_is_reported() -> None:
+    """A value glued to an anchor token is a literal, not a token-only value.
+
+    ``NODE_PROPERTY_ONLY`` accepts any run of non-space characters behind an
+    ``&``, so ``SRH_TOKEN: &a:hunter2`` is read as one token and accepted, while
+    compose ends the anchor name at ``:`` and commits ``":hunter2"``. A token
+    ends at whitespace — the boundary ``LEADING_NODE_PROPERTY`` already assumes —
+    so whatever follows the token is a value and has to be judged as one.
+    """
+    document = _compose_document(
+        (
+            "SRH_TOKEN: &a:hunter2",
+            "MINIO_ROOT_USER: ${MINIO_ROOT_USER}",
+            "MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}",
+        )
+    )
+
+    missing, offenders = _credential_report(document)
+
+    assert missing == [], (
+        "the document declares both MinIO credentials on their own lines, so "
+        f"neither may be reported missing: {missing}"
+    )
+    assert len(offenders) == 1, (
+        "a value glued to an anchor token commits a literal, so exactly the "
+        f"credential it writes must be reported: {offenders}"
+    )
+    assert "hunter2" in offenders[0], (
+        f"the report must quote the value compose commits: {offenders[0]!r}"
+    )
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param('SRH_TOKEN: &a\n        "hunter2"', id="anchor-token-then-a-literal"),
+        pytest.param('SRH_TOKEN: !!str\n        "hunter2"', id="tag-token-then-a-literal"),
+        pytest.param('SRH_TOKEN:\n        "hunter2"', id="null-then-a-literal"),
+        pytest.param(
+            'SRH_TOKEN: ${UPSTASH_REDIS_REST_TOKEN}\n        "hunter2"',
+            id="interpolation-then-a-literal",
+        ),
+    ],
+)
+def test_a_value_continued_on_the_next_line_is_read(entry: str) -> None:
+    """A value on the following, more-indented line is what compose commits.
+
+    The environment read is line-based, so a value continued below its key is
+    never seen: the entry looks like a bare ``SRH_TOKEN:``, a null pass-through,
+    a value that is only an anchor or tag token, or a bare interpolation, and
+    passes. Compose folds the more-indented line into the scalar and commits it,
+    so the folded value has to be judged like any other written value.
+    """
+    document = _compose_document(
+        (
+            entry,
+            "MINIO_ROOT_USER: ${MINIO_ROOT_USER}",
+            "MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}",
+        )
+    )
+
+    missing, offenders = _credential_report(document)
+
+    assert missing == [], (
+        "the document declares both MinIO credentials on their own lines, so "
+        f"neither may be reported missing: {missing}"
+    )
+    assert len(offenders) == 1, (
+        "the continuation carries the literal compose commits, so exactly that "
+        f"entry must be reported: {offenders}"
+    )
+    assert "hunter2" in offenders[0], (
+        f"the report must quote the value compose commits: {offenders[0]!r}"
+    )
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param(
+            'SRH_TOKEN: &a\n        "${UPSTASH_REDIS_REST_TOKEN}"',
+            id="anchor-token-then-an-interpolation",
+        ),
+        pytest.param(
+            'SRH_TOKEN: &a\n        "${UPSTASH_REDIS_REST_TOKEN:-}"',
+            id="anchor-token-then-an-empty-default",
+        ),
+    ],
+)
+def test_a_continued_empty_interpolation_stays_accepted(entry: str) -> None:
+    """Reading the continuation must not turn a pass-through into an offender.
+
+    Compose resolves both shapes to ``""``: the anchor decorates the folded
+    interpolation, and the ``:-`` default is empty. Reading the next line
+    therefore has to reach the same verdict as the one-line form does.
+    """
+    document = _compose_document(
+        (
+            entry,
+            "MINIO_ROOT_USER: ${MINIO_ROOT_USER}",
+            "MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}",
+        )
+    )
+
+    assert _credential_report(document) == ([], [])
+
+
+def test_a_uri_tag_token_stays_accepted() -> None:
+    """A ``!<uri>`` tag is one token even though the URI carries a colon.
+
+    Compose resolves ``SRH_TOKEN: !<tag:yaml.org,2002:str>`` to ``""``: the tag
+    decorates an empty scalar, so the shape writes no credential. A token
+    boundary read as "ends at any colon" would split this tag and report a
+    pass-through as an offender, so the shape stays pinned as accepted.
+    """
+    document = _compose_document(
+        (
+            "SRH_TOKEN: !<tag:yaml.org,2002:str>",
+            "MINIO_ROOT_USER: ${MINIO_ROOT_USER}",
+            "MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}",
+        )
+    )
+
+    assert _credential_report(document) == ([], [])
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param("SRH_TOKEN: &a:hunter2", id="anchor-token-glued-to-a-literal"),
+        pytest.param('SRH_TOKEN: &a\n        "hunter2"', id="anchor-token-then-a-literal"),
+        pytest.param('SRH_TOKEN: !!str\n        "hunter2"', id="tag-token-then-a-literal"),
+        pytest.param('SRH_TOKEN:\n        "hunter2"', id="null-then-a-literal"),
+        pytest.param(
+            'SRH_TOKEN: ${UPSTASH_REDIS_REST_TOKEN}\n        "hunter2"',
+            id="interpolation-then-a-literal",
+        ),
+    ],
+)
+def test_a_reported_value_resolves_to_a_committed_value_in_compose(
+    entry: str, tmp_path: Path
+) -> None:
+    """Every entry the pin reports as an offender is a value compose commits.
+
+    The text pin says these entries write a credential; this pin resolves the
+    same document with ``docker compose config``, so the offender verdict is
+    anchored to what compose really does instead of to the pin's own reading.
+    Each of them resolves to a non-empty value, which is the only outcome that
+    makes the entry an offender at all.
+    """
+    document = _compose_document(
+        (
+            entry,
+            "MINIO_ROOT_USER: ${MINIO_ROOT_USER}",
+            "MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}",
+        )
+    )
+    (tmp_path / "docker-compose.yml").write_text(document, encoding="utf-8")
+
+    services = _services(_resolve_compose(tmp_path, _resolution_environment()))
+    resolved = _environment(_service(services, "redis-http")).get("SRH_TOKEN")
+
+    assert resolved is not None, (
+        f"compose must commit a value here instead of passing the entry through: got {resolved!r}"
+    )
+    assert resolved != "", (
+        "compose must commit a non-empty value here, because that is what makes "
+        f"the entry an offender: got {resolved!r}"
+    )
+
+
 @pytest.mark.parametrize(
     ("definitions", "entry", "expected"),
     [
