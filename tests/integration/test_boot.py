@@ -285,11 +285,17 @@ def test_an_invalid_environment_exits_two_with_one_fatal_line(
 def test_a_valid_environment_logs_the_resolved_providers(
     repo_root: Path, worker_environment: dict[str, str]
 ) -> None:
-    """A valid environment boots to one info line naming the resolved providers.
+    """A valid environment boots to one boot record naming the resolved providers.
 
-    The line names the five selectors and their values, never an endpoint or a
-    credential. The only endpoint allowed to see a connection is the internal
-    API, because the heartbeat is the one outbound call the boot may start.
+    The boot record is the first line of the log stream: it names the five
+    selectors and their values, never an endpoint or a credential. The only
+    endpoint allowed to see a connection is the internal API, because the
+    heartbeat is the one outbound call the boot may start.
+
+    The total number of info lines is deliberately not capped: conventions §6.2
+    requires one info line per lifecycle fact (``heartbeat started``, ``shutdown
+    drained``, one per item completion), so a later claim-loop line must not
+    redden this boot pin — only the first record is held to the boot contract.
     """
     with _listening_sockets(ENDPOINT_COUNT) as listeners:
         environment = _loopback_environment(worker_environment, _ports(listeners))
@@ -299,11 +305,6 @@ def test_a_valid_environment_logs_the_resolved_providers(
         accepted = [_accepted_connections(listener) for listener in listeners]
 
     records = _json_records(stdout)
-    info = [record for record in records if record.get("level") == "info"]
-    missing_names = [name for name in PROVIDER_ENVIRONMENT_NAMES if name not in stdout]
-    missing_values = [
-        environment[name] for name in PROVIDER_ENVIRONMENT_NAMES if environment[name] not in stdout
-    ]
     endpoints = (
         environment["MONGODB_URI"],
         environment["QUEUE_URL"],
@@ -315,18 +316,33 @@ def test_a_valid_environment_logs_the_resolved_providers(
         "a valid configuration must start and exit cleanly (0), including on "
         f"SIGTERM; got {code}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     )
-    assert len(info) == 1, f"the boot must log exactly one info line, got {records}"
+    assert records, (
+        "a valid configuration must log its boot record before it does anything "
+        f"else, got no JSON line\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    )
+    boot_record = records[0]
+    boot_line = json.dumps(boot_record)
+    missing_names = [name for name in PROVIDER_ENVIRONMENT_NAMES if name not in boot_line]
+    missing_values = [
+        environment[name]
+        for name in PROVIDER_ENVIRONMENT_NAMES
+        if environment[name] not in boot_line
+    ]
+
+    assert boot_record.get("level") == "info", (
+        f"the first record must be the boot record at level=info, got {boot_record!r}"
+    )
     assert missing_names == [], (
-        f"the boot line must name every resolved provider key, missing {missing_names}"
+        f"the boot record must name every resolved provider key, missing {missing_names}"
     )
     assert missing_values == [], (
-        f"the boot line must carry every resolved provider value, missing {missing_values}"
+        f"the boot record must carry every resolved provider value, missing {missing_values}"
     )
     assert [record for record in records if record.get("level") in {"error", "fatal"}] == [], (
         f"a valid configuration must log no error, got {records}"
     )
-    assert [endpoint for endpoint in endpoints if endpoint in stdout] == [], (
-        f"the boot line must never render an endpoint, got {stdout!r}"
+    assert [endpoint for endpoint in endpoints if endpoint in boot_line] == [], (
+        f"the boot record must never render an endpoint, got {boot_line!r}"
     )
     assert _leaked_secrets(environment, f"{stdout}{stderr}") == [], (
         f"the boot must never render a secret value; got {stdout!r}{stderr!r}"
