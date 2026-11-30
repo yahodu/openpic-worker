@@ -128,6 +128,11 @@ CD_WORKFLOW = ".github/workflows/cd.yml"
 CD_IMAGE_SCAN_JOB_ID = "build-image"
 CD_IMAGE_SCAN_JOB_NAME = "Build & publish image"
 
+#: The scan step the mutation controls anchor on. The pins find the step by its
+#: action, so a rename here fails a control's anchor assert instead of silently
+#: skipping the property it proves.
+CD_IMAGE_SCAN_STEP_NAME = "Scan image for vulnerabilities"
+
 #: The scanner action, which must be pinned to a commit and never to a tag.
 CD_IMAGE_SCAN_ACTION = "aquasecurity/trivy-action"
 _CD_IMAGE_SCAN_ACTION_SHA = re.compile(r"aquasecurity/trivy-action@[0-9a-f]{40}")
@@ -148,6 +153,13 @@ CD_IMAGE_SCAN_FIXED_INPUTS = {
 
 #: Inputs that would let the scan skip a finding instead of failing on it.
 CD_IMAGE_SCAN_ALLOW_LIST_INPUTS = ("trivyignores", "ignorefile")
+
+#: The only job-level ``if:`` the build job may carry: the Dockerfile probe that
+#: skips an image build for a checkout that has none. No condition, or
+#: ``if: true``, is the other acceptable form. Anything else can hold the build —
+#: and with it the only vulnerability gate in ``CD`` — off a push to ``main``,
+#: which reports the check-run as skipped, never failed.
+CD_IMAGE_SCAN_JOB_GUARD = "needs.project.outputs.dockerfile == 'true'"
 
 #: Ignore files the scanner reads from the working directory. Any of them silences
 #: the gate without touching a workflow input, so the root must carry none.
@@ -409,6 +421,8 @@ _PIN_CD_SCAN_EXIT_CODE = "cd-image-scan-exit-code"
 _PIN_CD_SCAN_IMAGE_REF = "cd-image-scan-image-ref-digest"
 _PIN_CD_SCAN_BUILD_DIGEST_STEP = "cd-image-scan-build-digest-step"
 _PIN_CD_SCAN_ALLOW_LIST_INPUT = "cd-image-scan-allow-list-input"
+_PIN_CD_SCAN_CONTINUE_ON_ERROR = "cd-image-scan-continue-on-error"
+_PIN_CD_SCAN_CONDITIONAL = "cd-image-scan-conditional"
 
 #: A workflow scalar or mapping key: ``name: value``, at whatever indentation.
 _WORKFLOW_KEY = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_-]*):(?P<value>.*)$")
@@ -1308,6 +1322,59 @@ def _secret_scan_violations(text: str) -> dict[str, str]:
     return violations
 
 
+def _cd_image_scan_disarm_violations(scan: _WorkflowStep, body: list[str]) -> dict[str, str]:
+    """Report every way the scan step or its job is disarmed rather than failing.
+
+    The pinned inputs say what the scan does; these two channels decide whether the
+    step runs and whether its failure counts. A ``continue-on-error`` on either
+    level, or an ``if:`` on either that can be false, keeps every input exactly as
+    pinned and still reports ``CD`` green on a fixable finding.
+
+    Args:
+        scan: The parsed scanner step.
+        body: The job body lines, so the job-level keys can be read.
+
+    Returns:
+        Violation code to detail; empty when the step runs unconditionally and its
+        failure reddens the job.
+
+    """
+    violations: dict[str, str] = {}
+    if scan.continue_on_error is not None:
+        violations[_PIN_CD_SCAN_CONTINUE_ON_ERROR] = (
+            "the scan step must not declare continue-on-error in any form (`false` "
+            "included): the key buys nothing here, and one later edit turns the only "
+            "gate on a fixable finding into a passing step; it declares "
+            f"{scan.continue_on_error!r}"
+        )
+    elif _job_accepts_failure(body):
+        violations[_PIN_CD_SCAN_CONTINUE_ON_ERROR] = (
+            f"the {CD_IMAGE_SCAN_JOB_ID} job must not declare continue-on-error: a "
+            "fixable CRITICAL/HIGH has to redden the gating check-run, and a job-level "
+            "key absorbs the failing step just as a step-level one does; the job block "
+            "declares one"
+        )
+    if scan.condition is not None and _condition_expression(scan.condition) != "true":
+        violations[_PIN_CD_SCAN_CONDITIONAL] = (
+            "the scan step must run unconditionally (no `if:`, or `if: true`): a "
+            "condition that can be false skips the only vulnerability gate in CD and "
+            "reports the check-run as skipped, which is never a pass; it declares "
+            f"{scan.condition!r}"
+        )
+    job_condition = _job_scalar(body, "if")
+    if job_condition is not None and _condition_expression(job_condition) not in {
+        "true",
+        CD_IMAGE_SCAN_JOB_GUARD,
+    }:
+        violations[_PIN_CD_SCAN_CONDITIONAL] = (
+            f"the {CD_IMAGE_SCAN_JOB_ID} job may keep only the Dockerfile probe "
+            f"(`if: {CD_IMAGE_SCAN_JOB_GUARD}`) or no condition at all: any other "
+            "job-level `if:` can hold the build — and with it the scan — off a push to "
+            f"main while CD still reports green; it declares {job_condition!r}"
+        )
+    return violations
+
+
 def _cd_image_scan_violations(text: str) -> dict[str, str]:
     """Report every way a workflow disarms or blinds the CD image scan.
 
@@ -1351,6 +1418,7 @@ def _cd_image_scan_violations(text: str) -> dict[str, str]:
     scan = scans[0]
     inputs = scan.with_inputs
     violations: dict[str, str] = {}
+    violations.update(_cd_image_scan_disarm_violations(scan, body))
     uses = scan.uses or ""
     if _CD_IMAGE_SCAN_ACTION_SHA.fullmatch(uses) is None:
         violations[_PIN_CD_SCAN_ACTION_NOT_SHA_PINNED] = (
@@ -1405,6 +1473,25 @@ def _cd_image_scan_violations(text: str) -> dict[str, str]:
             f"gate exists to fail on; the step sets {allow_list}"
         )
     return violations
+
+
+def _present_trivy_ignore_files(root: Path) -> list[str]:
+    """Return the scanner ignore files the working directory carries.
+
+    ``trivy`` reads ``.trivyignore`` and ``.trivyignore.yaml`` from its working
+    directory without any workflow input naming them, so a file dropped at the
+    root silences the gate in a diff that never touches ``cd.yml``. The check is
+    a function of one directory so a spec can drive it over a throw-away tree
+    that carries an ignore file, without planting one in this repository.
+
+    Args:
+        root: Directory the scan runs in, normally the repository root.
+
+    Returns:
+        The names from ``TRIVY_IGNORE_FILES`` that exist under ``root``.
+
+    """
+    return [name for name in TRIVY_IGNORE_FILES if (root / name).exists()]
 
 
 def _mutate_workflow(text: str, old: str, new: str) -> str:
@@ -3424,6 +3511,14 @@ class TestCdImageScan:
     Every pin therefore has a negative control that mutates the shipped text and
     asserts the predicate reports the owned violation, so a predicate that stopped
     biting reddens its own spec instead of staying quietly green.
+
+    The inputs are not the only way to disarm this gate. ``continue-on-error`` on
+    the step or on the job, and an ``if:`` on either that can be false, report the
+    gate as passed or skipped while every input stays exactly as pinned — measured
+    on the merged trunk, where all four mutations left the input pins green. Both
+    channels are pinned here, and the two input properties that had a live pin but
+    no control (``scan-type`` and the shipped ignore file) plus the step count now
+    have one.
     """
 
     def test_the_cd_workflow_declares_the_image_build_job(self, repo_root: Path) -> None:
@@ -3484,11 +3579,127 @@ class TestCdImageScan:
 
     def test_the_repository_ships_no_trivy_ignore_file(self, repo_root: Path) -> None:
         """An ignore file in the working directory silences the scan without a diff."""
-        present = [name for name in TRIVY_IGNORE_FILES if (repo_root / name).exists()]
+        present = _present_trivy_ignore_files(repo_root)
 
         assert present == [], (
             f"a root ignore file {present} lets the scan skip the CVE it exists to fail "
             "on; fix the image or record the risk in review, never silence the gate"
+        )
+
+    @pytest.mark.parametrize("ignore_file", TRIVY_IGNORE_FILES)
+    def test_the_ignore_file_check_rejects_a_planted_ignore_file(
+        self, tmp_path: Path, ignore_file: str
+    ) -> None:
+        """The filesystem rule must report a planted ignore file, not pass by silence."""
+        (tmp_path / ignore_file).write_text("CVE-2024-0001\n", encoding="utf-8")
+
+        assert _present_trivy_ignore_files(tmp_path) == [ignore_file], (
+            "a root ignore file is the silent exemption this rule exists to forbid, so "
+            f"the check must report {ignore_file!r}, never an empty list"
+        )
+
+    def test_the_scan_step_cannot_absorb_its_failure(self, repo_root: Path) -> None:
+        """No ``continue-on-error`` may sit on the scan step or on the job block."""
+        _assert_cd_scan_pins(repo_root, _PIN_CD_SCAN_CONTINUE_ON_ERROR)
+
+    def test_the_scan_step_cannot_be_conditionally_skipped(self, repo_root: Path) -> None:
+        """The scan step, and its job, must keep no ``if:`` that can be false."""
+        _assert_cd_scan_pins(repo_root, _PIN_CD_SCAN_CONDITIONAL)
+
+    def test_the_gate_rejects_a_scan_step_that_absorbs_its_failure(self, repo_root: Path) -> None:
+        """``continue-on-error: true`` on the scan step must report its pin."""
+        anchor = f"      - name: {CD_IMAGE_SCAN_STEP_NAME}\n"
+        absorbing = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW), anchor, anchor + "        continue-on-error: true\n"
+        )
+
+        violations = _cd_image_scan_violations(absorbing)
+
+        assert _PIN_CD_SCAN_CONTINUE_ON_ERROR in violations, (
+            "continue-on-error turns a fixable CRITICAL/HIGH into a passing step, so the "
+            f"scan step setting it must report {_PIN_CD_SCAN_CONTINUE_ON_ERROR}, "
+            f"got: {violations}"
+        )
+        assert _PIN_CD_SCAN_CONDITIONAL not in violations, (
+            "the step and its job stay unconditional in this mutation, so only the "
+            f"continue-on-error pin owns it, got: {violations}"
+        )
+
+    def test_the_gate_rejects_a_condition_on_the_scan_step(self, repo_root: Path) -> None:
+        """``if: ${{ false }}`` on the scan step must report the conditional pin."""
+        anchor = f"      - name: {CD_IMAGE_SCAN_STEP_NAME}\n"
+        disarmed = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW), anchor, anchor + "        if: ${{ false }}\n"
+        )
+
+        violations = _cd_image_scan_violations(disarmed)
+
+        assert _PIN_CD_SCAN_CONDITIONAL in violations, (
+            "a false condition skips the only vulnerability gate in CD, and a skipped "
+            "check-run is never a pass, so it must report "
+            f"{_PIN_CD_SCAN_CONDITIONAL}, got: {violations}"
+        )
+        assert _PIN_CD_SCAN_CONTINUE_ON_ERROR not in violations, (
+            f"only the condition was mutated here, got: {violations}"
+        )
+
+    def test_the_gate_rejects_a_job_level_continue_on_error(self, repo_root: Path) -> None:
+        """``continue-on-error`` on the job block must report the same pin."""
+        anchor = f"  {CD_IMAGE_SCAN_JOB_ID}:\n"
+        absorbing = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW), anchor, anchor + "    continue-on-error: true\n"
+        )
+
+        violations = _cd_image_scan_violations(absorbing)
+
+        assert _PIN_CD_SCAN_CONTINUE_ON_ERROR in violations, (
+            "a job-level continue-on-error absorbs the failing scan exactly as a "
+            f"step-level one does, so it must report {_PIN_CD_SCAN_CONTINUE_ON_ERROR}, "
+            f"got: {violations}"
+        )
+
+    def test_the_gate_rejects_a_job_level_condition(self, repo_root: Path) -> None:
+        """A job-level ``if:`` that can be false must report the conditional pin."""
+        anchor = f"  {CD_IMAGE_SCAN_JOB_ID}:\n"
+        disarmed = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW), anchor, anchor + "    if: ${{ false }}\n"
+        )
+
+        violations = _cd_image_scan_violations(disarmed)
+
+        assert _PIN_CD_SCAN_CONDITIONAL in violations, (
+            "a job condition that can be false skips the build and the scan while CD "
+            f"reports green, so it must report {_PIN_CD_SCAN_CONDITIONAL}, "
+            f"got: {violations}"
+        )
+
+    def test_the_gate_rejects_a_filesystem_scan(self, repo_root: Path) -> None:
+        """Mutating ``scan-type: image`` to ``fs`` must report the scan-type pin."""
+        narrowed = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW), "scan-type: image", "scan-type: fs"
+        )
+
+        violations = _cd_image_scan_violations(narrowed)
+
+        assert _PIN_CD_SCAN_TYPE in violations, (
+            "a filesystem scan reads the build context, not the published image, so "
+            f"`scan-type: fs` must report {_PIN_CD_SCAN_TYPE}, got: {violations}"
+        )
+
+    def test_the_gate_rejects_a_second_scan_step(self, repo_root: Path) -> None:
+        """A second scanner step must report the step-count pin."""
+        anchor = f"      - name: {CD_IMAGE_SCAN_STEP_NAME}\n"
+        duplicate = (
+            "      - name: Duplicate image scan\n"
+            f"        uses: {CD_IMAGE_SCAN_ACTION}@ed142fd0673e97e23eac54620cfb913e5ce36c25\n"
+        )
+        duplicated = _mutate_workflow(_read(repo_root, CD_WORKFLOW), anchor, duplicate + anchor)
+
+        violations = _cd_image_scan_violations(duplicated)
+
+        assert _PIN_CD_SCAN_STEP_COUNT in violations, (
+            "two scanner steps mean the pinned inputs describe one of them, not the "
+            f"gate, so the pair must report {_PIN_CD_SCAN_STEP_COUNT}, got: {violations}"
         )
 
     def test_the_gate_rejects_a_disarmed_exit_code(self, repo_root: Path) -> None:
@@ -3641,10 +3852,9 @@ _PIN_DEPENDABOT_GPU_IGNORES = "dependabot-python-gpu-ignores-missing"
 _DEPENDABOT_SCALAR = re.compile(r"^(?P<key>[A-Za-z][A-Za-z0-9_-]*):(?P<value>.*)$")
 #: One item of a nested block sequence, e.g. ``- dependency-name: "torch"``.
 _DEPENDABOT_ITEM = re.compile(r"^-\s+(?P<key>[A-Za-z][A-Za-z0-9_-]*):(?P<value>.*)$")
-#: The key indentation inside an ``updates:`` entry, and the item indentation of
-#: the nested ``ignore:`` list those keys own.
-_ENTRY_KEY_INDENT = 4
-_ENTRY_ITEM_INDENT = 6
+#: One ``dependency-name`` value inside a flow-style ``ignore:`` list, e.g.
+#: ``[{dependency-name: "torch"}, {dependency-name: "nvidia-*"}]``.
+_DEPENDABOT_FLOW_ITEM = re.compile(r"""dependency-name:\s*(?P<value>"[^"]*"|'[^']*'|[^,}\]]+)""")
 
 #: A minimal configuration in the state this pin protects. The negative controls
 #: mutate this sample rather than the shipped file, so a control still proves its
@@ -3663,19 +3873,54 @@ updates:
     directory: "/"
 """
 
+#: One Python entry written three ways a maintainer may legally spell it in
+#: YAML: the block style the shipped file uses; a block sequence whose ``-``
+#: markers sit at the ``updates:`` key's own column instead of indented under
+#: it; and an ``ignore:`` list in flow style. All three describe the same entry,
+#: so ``test_the_parser_reads_one_entry_from_each_legal_shape`` holds the parser
+#: to one record rather than to one spelling.
+DEPENDABOT_BLOCK_STYLE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+DEPENDABOT_ZERO_INDENT_ENTRY = """\
+version: 2
+updates:
+- package-ecosystem: "uv"
+  directory: "/"
+  ignore:
+    - dependency-name: "torch"
+    - dependency-name: "nvidia-*"
+"""
+
+DEPENDABOT_FLOW_STYLE_IGNORE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore: [{dependency-name: "torch"}, {dependency-name: "nvidia-*"}]
+"""
+
 
 @dataclass(frozen=True)
 class _DependabotUpdate:
     """One active entry of ``updates:``, parsed from the configuration text.
 
     Only the keys these pins read are kept: the ecosystem, the directory it
-    resolves, and the ``dependency-name`` patterns of its ``ignore:`` list in
-    file order. Schedule, groups, labels and commit-message settings stay free,
-    so a legitimate retune of those is not a failure here.
+    names (``None`` when the entry states none), and the ``dependency-name``
+    patterns of its ``ignore:`` list in file order. Schedule, groups, labels and
+    commit-message settings stay free, so a legitimate retune of those is not a
+    failure here.
     """
 
     package_ecosystem: str
-    directory: str
+    directory: str | None
     ignored_dependencies: tuple[str, ...]
 
 
@@ -3696,12 +3941,20 @@ def _dependabot_updates(config: str) -> list[_DependabotUpdate]:
     """Parse the ``updates:`` sequence of a Dependabot configuration.
 
     PyYAML is not a project dependency and a guard may not add one, so this
-    reader implements the subset the Dependabot schema uses: ``version: 2`` at
-    column 0, ``updates:`` as a block sequence of mappings, and plain
-    ``key: value`` scalars. Anything outside that subset fails here instead of
-    being silently skipped, so a file Dependabot would reject cannot pass.
-    Commented lines are dropped, which is what makes a re-commented entry an
-    absent entry rather than an active one.
+    reader accepts the shapes a maintainer can legitimately write for the keys
+    these pins read: ``version: 2`` at column 0; ``updates:`` as a block
+    sequence of mappings whose ``-`` markers are either indented under the key
+    or placed at the key's own column; plain ``key: value`` scalars; and
+    ``ignore:`` as either a nested block sequence of ``- dependency-name: …``
+    items or a flow sequence of ``{dependency-name: …}`` mappings. Commented
+    lines are dropped, which is what makes a re-commented entry an absent entry
+    rather than an active one.
+
+    A shape outside that set fails here instead of being silently skipped, so no
+    entry and no ecosystem can be lost to the parse. This is not a full
+    Dependabot schema check: an entry that states no ``directory`` still parses,
+    and ``_dependabot_violations`` reports that absence instead of reading it as
+    the repository root.
 
     Args:
         config: ``.github/dependabot.yml`` as written.
@@ -3727,77 +3980,137 @@ def _dependabot_updates(config: str) -> list[_DependabotUpdate]:
         "without one the file configures no ecosystem at all"
     )
 
-    bodies: list[list[str]] = []
-    current: list[str] | None = None
-    for line in lines[start + 1 :]:
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = _indent(line)
-        if indent == 0:
-            break
-        if indent == 2:
-            assert stripped.startswith("- "), (
-                "'updates:' must be a block sequence of mappings, but this line is "
-                f"a mapping key directly under it: {line!r}"
-            )
-            # Normalise the item marker away so every entry key reads at one
-            # indentation, whichever style the file uses.
-            current = ["    " + stripped[2:]]
-            bodies.append(current)
-            continue
-        assert current is not None, (
-            f"'updates:' holds entry content before its first '- ' item: {line!r}"
-        )
-        current.append(line)
-
-    updates: list[_DependabotUpdate] = []
-    for body in bodies:
-        scalars: dict[str, str] = {}
-        ignored: list[str] = []
-        in_ignore = False
-        for line in body:
-            indent = _indent(line)
-            stripped = line.strip()
-            if indent == _ENTRY_KEY_INDENT:
-                in_ignore = stripped == "ignore:"
-                match = _DEPENDABOT_SCALAR.match(stripped)
-                if match is not None:
-                    scalars[match.group("key")] = _unquote_scalar(
-                        _strip_inline_comment(match.group("value").strip())
-                    )
-                continue
-            if not in_ignore or indent < _ENTRY_ITEM_INDENT:
-                continue
-            item = _DEPENDABOT_ITEM.match(stripped)
-            if item is not None and item.group("key") == "dependency-name":
-                ignored.append(_unquote_scalar(_strip_inline_comment(item.group("value").strip())))
-        assert "package-ecosystem" in scalars, (
-            f"every 'updates:' entry must name a package-ecosystem, got keys {sorted(scalars)}"
-        )
-        updates.append(
-            _DependabotUpdate(
-                package_ecosystem=scalars["package-ecosystem"],
-                directory=scalars.get("directory", ""),
-                ignored_dependencies=tuple(ignored),
-            )
-        )
+    updates = [_dependabot_update_record(body) for body in _dependabot_entry_bodies(lines, start)]
 
     assert updates, "'updates:' must hold at least one active entry"
     return updates
 
 
-def _resolves_root(directory: str) -> bool:
+def _dependabot_entry_bodies(lines: list[str], start: int) -> list[list[tuple[int, str]]]:
+    """Split the ``updates:`` block into its entry bodies.
+
+    Each line is stored with its indentation relative to the entry's first key,
+    so the record reader does not depend on one indentation width: ``updates:``
+    may indent its ``-`` markers or write them at the key's own column, and a
+    nested sequence may sit at any width right of its key.
+
+    Args:
+        lines: The configuration, one line per element.
+        start: Index of the ``updates:`` line.
+
+    Returns:
+        One body per ``- `` item, in file order.
+
+    """
+    bodies: list[list[tuple[int, str]]] = []
+    current: list[tuple[int, str]] | None = None
+    item_indent: int | None = None
+    key_indent = 0
+    for line in lines[start + 1 :]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = _indent(line)
+        item = _DEPENDABOT_ITEM.match(stripped)
+        if item_indent is None or indent == item_indent:
+            assert item is not None, (
+                "'updates:' must be a block sequence of mappings, but this line is "
+                f"not a '- ' item: {line!r}"
+            )
+            item_indent = indent
+            key_indent = indent + item.start("key")
+            current = [(0, f"{item.group('key')}:{item.group('value')}")]
+            bodies.append(current)
+            continue
+        if indent < item_indent:
+            # A key at or left of the sequence's own column ends ``updates:``.
+            break
+        assert current is not None, (
+            f"'updates:' holds entry content before its first '- ' item: {line!r}"
+        )
+        relative = indent - key_indent
+        assert relative >= 0, (
+            "an 'updates:' entry continuation line sits left of the entry's keys, "
+            f"which no mapping allows: {line!r}"
+        )
+        current.append((relative, stripped))
+    return bodies
+
+
+def _dependabot_update_record(body: list[tuple[int, str]]) -> _DependabotUpdate:
+    """Read one ``updates:`` entry body into the record the pins compare.
+
+    Args:
+        body: The entry's (indent-relative, stripped line) pairs.
+
+    Returns:
+        The entry's ecosystem, stated directory and ignored dependency names.
+
+    """
+    scalars: dict[str, str] = {}
+    ignored: list[str] = []
+    in_ignore = False
+    for relative, stripped in body:
+        if relative == 0:
+            in_ignore = stripped == "ignore:"
+            match = _DEPENDABOT_SCALAR.match(stripped)
+            if match is None:
+                continue
+            key = match.group("key")
+            value = _strip_inline_comment(match.group("value").strip())
+            if key == "ignore" and value.startswith("["):
+                ignored.extend(_flow_ignore_items(value))
+                continue
+            scalars[key] = _unquote_scalar(value)
+            continue
+        if not in_ignore or relative < 2:
+            continue
+        item = _DEPENDABOT_ITEM.match(stripped)
+        if item is not None and item.group("key") == "dependency-name":
+            ignored.append(_unquote_scalar(_strip_inline_comment(item.group("value").strip())))
+    assert "package-ecosystem" in scalars, (
+        f"every 'updates:' entry must name a package-ecosystem, got keys {sorted(scalars)}"
+    )
+    return _DependabotUpdate(
+        package_ecosystem=scalars["package-ecosystem"],
+        directory=scalars.get("directory"),
+        ignored_dependencies=tuple(ignored),
+    )
+
+
+def _flow_ignore_items(value: str) -> list[str]:
+    """Return the ``dependency-name`` values of a flow-style ``ignore:`` list.
+
+    Args:
+        value: The flow sequence as written, e.g.
+            ``[{dependency-name: "torch"}, {dependency-name: "nvidia-*"}]``.
+
+    Returns:
+        The ``dependency-name`` values, in file order.
+
+    """
+    assert value.startswith("[") and value.endswith("]"), (
+        f"'ignore:' must be a block sequence or a '[...]' flow sequence, got: {value!r}"
+    )
+    return [
+        _unquote_scalar(match.group("value").strip())
+        for match in _DEPENDABOT_FLOW_ITEM.finditer(value)
+    ]
+
+
+def _resolves_root(directory: str | None) -> bool:
     """Return whether a Dependabot ``directory`` points at the repository root.
 
     Args:
-        directory: The entry's ``directory`` value, e.g. ``"/"``.
+        directory: The entry's ``directory`` value, or ``None`` when the entry
+            states no such key.
 
     Returns:
-        True for the root, written either ``/`` or ``.``.
+        True for the root, written either ``/`` or ``.``; false for ``None``, so
+        an entry that says nothing cannot pass as if it named the root.
 
     """
-    return directory.strip("/") in {"", "."}
+    return directory in {"/", "."}
 
 
 def _dependabot_violations(config: str) -> list[str]:
@@ -3876,6 +4189,41 @@ def _comment_out_entry(config: str, ecosystem: str) -> str:
     return "\n".join(mutated) + "\n"
 
 
+def _drop_entry_directory(config: str, ecosystem: str) -> str:
+    """Delete the ``directory:`` key of one ``updates:`` entry, for a control.
+
+    Args:
+        config: The configuration as written.
+        ecosystem: The ``package-ecosystem`` value of the entry to strip.
+
+    Returns:
+        The text with that entry's ``directory`` line removed: an entry that
+        names no manifest location, the shape the directory pin exists to
+        reject.
+
+    """
+    lines = config.splitlines()
+    marker = f'  - package-ecosystem: "{ecosystem}"'
+
+    assert marker in lines, (
+        f"the mutation target {marker!r} is absent, so this control would pass "
+        "without proving that the pin bites"
+    )
+    start = lines.index(marker)
+    end = start + 1
+    while end < len(lines) and (not lines[end].strip() or _indent(lines[end]) > 2):
+        end += 1
+    body = lines[start:end]
+    kept = [
+        line for line in body if not (_indent(line) == 4 and line.strip().startswith("directory:"))
+    ]
+    assert len(kept) == len(body) - 1, (
+        f"the {ecosystem} entry must carry exactly one 'directory:' line to drop, "
+        f"got {len(body) - len(kept)}"
+    )
+    return "\n".join([*lines[:start], *kept, *lines[end:]]) + "\n"
+
+
 class TestDependabotUpdateEcosystems:
     """U14 — the Dependabot update ecosystems stay live, not commented out (§9).
 
@@ -3888,7 +4236,8 @@ class TestDependabotUpdateEcosystems:
     Mutation note: commenting out the Python entry reddens
     ``test_the_python_update_ecosystem_is_active``; commenting out ``docker``
     reddens ``test_the_docker_update_ecosystem_is_active``; deleting the
-    ``nvidia-*`` ignore reddens
+    ``directory:`` key from an entry reddens that entry's ecosystem spec;
+    deleting the ``nvidia-*`` ignore reddens
     ``test_the_python_update_keeps_the_gpu_safety_ignores``; restoring
     "Uncomment when … lands" to the header reddens
     ``test_the_documents_carry_no_stale_reenable_instruction`` for
@@ -3897,8 +4246,8 @@ class TestDependabotUpdateEcosystems:
     Each spec owns exactly one property, so a mutation of one of them reddens
     one spec and the reviewer can read which edit broke which rule. The
     configuration is read as text: PyYAML is not a project dependency, so
-    ``_dependabot_updates`` parses the subset the Dependabot schema uses and
-    fails loudly outside it.
+    ``_dependabot_updates`` parses the shapes a maintainer may legally write and
+    fails loudly outside them.
     """
 
     def test_the_python_update_ecosystem_is_active(self, repo_root: Path) -> None:
@@ -3984,6 +4333,78 @@ class TestDependabotUpdateEcosystems:
         assert violations == [], (
             "a configuration with an active uv entry, a root directory, the torch "
             f"and nvidia-* ignores and an active docker entry must pass; got: {violations}"
+        )
+
+    def test_the_pin_rejects_a_python_entry_that_states_no_directory(self) -> None:
+        """An entry with no ``directory`` key must report the Python pin.
+
+        Dependabot needs a directory to find the manifest; an entry that omits
+        the key ships no update PR, and reading the absence as ``""`` made the
+        pin mistake "says nothing" for "points at the root".
+        """
+        stripped = _drop_entry_directory(CONFORMING_DEPENDABOT_CONFIG, "uv")
+
+        violations = _dependabot_violations(stripped)
+
+        assert _PIN_DEPENDABOT_PYTHON_ECOSYSTEM in violations, (
+            "an entry that names no directory cannot serve the root uv.lock, so it "
+            f"must report {_PIN_DEPENDABOT_PYTHON_ECOSYSTEM}, got: {violations}"
+        )
+
+    def test_the_pin_rejects_a_docker_entry_that_states_no_directory(self) -> None:
+        """An entry with no ``directory`` key must report the ``docker`` pin."""
+        stripped = _drop_entry_directory(CONFORMING_DEPENDABOT_CONFIG, "docker")
+
+        violations = _dependabot_violations(stripped)
+
+        assert _PIN_DEPENDABOT_DOCKER_ECOSYSTEM in violations, (
+            "an entry that names no directory cannot serve the root Dockerfile, so it "
+            f"must report {_PIN_DEPENDABOT_DOCKER_ECOSYSTEM}, got: {violations}"
+        )
+
+    def test_a_root_directory_written_as_dot_still_passes(self) -> None:
+        """``directory: "."`` names the root too, so it must satisfy every pin."""
+        dotted = CONFORMING_DEPENDABOT_CONFIG.replace('directory: "/"', 'directory: "."')
+
+        parsed = _dependabot_updates(dotted)
+        violations = _dependabot_violations(dotted)
+
+        assert [entry.directory for entry in parsed] == [".", "."], (
+            "the parser must keep '.' as the entry's directory, not rewrite it"
+        )
+        assert violations == [], (
+            f"'.' is the repository root, so both entries must pass; got: {violations}"
+        )
+
+    @pytest.mark.parametrize(
+        ("shape", "config"),
+        (
+            ("block", DEPENDABOT_BLOCK_STYLE_ENTRY),
+            ("zero-indent", DEPENDABOT_ZERO_INDENT_ENTRY),
+            ("flow-ignore", DEPENDABOT_FLOW_STYLE_IGNORE_ENTRY),
+        ),
+        ids=("block", "zero-indent", "flow-ignore"),
+    )
+    def test_the_parser_reads_one_entry_from_each_legal_shape(
+        self, shape: str, config: str
+    ) -> None:
+        """Every legal spelling of one entry must parse to the same record.
+
+        A maintainer who reformats a valid ``dependabot.yml`` must not get a red
+        suite for no defect: the ``-`` markers of ``updates:`` may sit at the
+        key's own column, and ``ignore:`` may be a flow sequence.
+        """
+        expected = _DependabotUpdate(
+            package_ecosystem="uv",
+            directory="/",
+            ignored_dependencies=("torch", "nvidia-*"),
+        )
+
+        parsed = _dependabot_updates(config)
+
+        assert parsed == [expected], (
+            f"the {shape} spelling is valid YAML for the same entry, so it must parse "
+            f"to {[expected]}, got: {parsed}"
         )
 
     def test_the_pin_rejects_a_recommented_python_entry(self) -> None:
