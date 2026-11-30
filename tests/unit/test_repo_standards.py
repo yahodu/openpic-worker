@@ -6781,6 +6781,20 @@ updates:
       - dependency-name: "it\\"s # x"
 """
 
+#: The same flow-mapping item with a *tab* escape instead of an escaped quote.
+#: YAML reads ``\t`` in a double-quoted scalar as one tab, so the name it states
+#: is ``a`` + tab + ``b``; this reader decodes only ``\"`` and ``\\``, so the
+#: record keeps the literal backslash and letter. The pin holds that subset
+#: still, because a decoder that drops every backslash would name ``ab``.
+DEPENDABOT_FLOW_ITEM_NON_QUOTE_ESCAPE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      - {dependency-name: "a\\tb"}
+"""
+
 #: The same doubling in the ``directory`` value, which sits outside every
 #: ``ignore:`` list. YAML reads ``/it's # 1``; the collapse of a doubled ``''``
 #: that the ignore items apply does not reach this key, so the record keeps the
@@ -6804,6 +6818,22 @@ version: 2
 updates:
   - package-ecosystem: "uv"
     directory: "/a\\"b"
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+#: The same key carrying a *newline* escape instead of an escaped quote. YAML
+#: reads ``\n`` in a double-quoted scalar as one newline, so the directory it
+#: states is ``/a`` + newline + ``b``; this reader decodes only ``\"`` and
+#: ``\\``, so the record keeps the literal backslash and letter. A directory
+#: path never carries the other escapes, and the pin keeps that subset from
+#: moving without a red run.
+DEPENDABOT_DIRECTORY_NON_QUOTE_ESCAPE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/a\\nb"
     ignore:
       - dependency-name: "torch"
       - dependency-name: "nvidia-*"
@@ -7812,6 +7842,11 @@ class TestDependabotUpdateEcosystems:
                 ('it"s # x',),
             ),
             (
+                "flow-item-non-quote-escape-verbatim",
+                DEPENDABOT_FLOW_ITEM_NON_QUOTE_ESCAPE_ENTRY,
+                ("a\\tb",),
+            ),
+            (
                 "dash-item-quoted",
                 DEPENDABOT_QUOTED_ITEM_ENTRY,
                 GPU_SENSITIVE_DEPENDENCIES,
@@ -7854,6 +7889,7 @@ class TestDependabotUpdateEcosystems:
             "flow-item-doubled-quote",
             "flow-item-double-quote-escape",
             "block-item-double-quote-escape",
+            "flow-item-non-quote-escape-verbatim",
             "dash-item-quoted",
             "colon-no-space",
         ),
@@ -7861,7 +7897,7 @@ class TestDependabotUpdateEcosystems:
     def test_the_parser_reads_one_entry_from_each_legal_shape(
         self, shape: str, config: str, ignored: tuple[str, ...]
     ) -> None:
-        """Every legal spelling of one entry must parse to the same record.
+        r"""Every legal spelling of one entry must parse to the same record.
 
         A maintainer who reformats a valid ``dependabot.yml`` must not get a red
         suite for no defect. The ``-`` markers of ``updates:`` may sit at the
@@ -7919,15 +7955,25 @@ class TestDependabotUpdateEcosystems:
         keeps the backslash in the value, names a dependency the file does not
         state.
 
+        A double-quoted scalar may carry escapes other than a quote as well,
+        and YAML reads ``\t`` as a tab and ``\n`` as a newline. This reader
+        decodes only ``\"`` and ``\\``, because a dependency name or a
+        ``directory`` path never carries the rest, and dropping the backslash
+        would name a dependency the file does not state. The ``\t`` row
+        therefore expects the literal backslash and letter, and that subset
+        stays a deliberate choice: widening it or narrowing it reddens this
+        row instead of passing silently.
+
         The other two rows pin where a quote does and does not open a scalar. A
         quoted item after a ``- `` marker is a scalar (``- "deps"``), while
         ``note:"draft"`` after a value's own text is not: YAML needs a space
         after a mapping key's ``:``, so those quotes are plain text.
 
         Every fixture in this matrix is legal YAML. ``uv run --frozen --with
-        pyyaml`` reads the expected ``ignore`` tuple from every row:
-        ``torch # not a comment`` and ``it's # x`` included, and the two names
-        from each of the rest.
+        pyyaml`` reads the expected ``ignore`` tuple from every row but
+        ``flow-item-non-quote-escape-verbatim``, the one row whose tab escape
+        this reader deliberately keeps as text: ``torch # not a comment`` and
+        ``it's # x`` included, and the two names from each of the rest.
         """
         expected = _DependabotUpdate(
             package_ecosystem="uv",
@@ -7999,6 +8045,43 @@ class TestDependabotUpdateEcosystems:
         the doubled-quote spec above nor the item rows cover it. The ignore list
         here is the shared control, so this spec owns the ``directory`` value
         alone.
+        """
+        expected = _DependabotUpdate(
+            package_ecosystem="uv",
+            directory=directory,
+            ignored_dependencies=GPU_SENSITIVE_DEPENDENCIES,
+        )
+
+        parsed = _dependabot_updates(config)
+
+        assert parsed == [expected], (
+            f"the {shape} spelling is valid YAML for the same entry, so it must parse "
+            f"to {[expected]}, got: {parsed}"
+        )
+
+    @pytest.mark.parametrize(
+        ("shape", "config", "directory"),
+        (
+            (
+                "directory-non-quote-escape-verbatim",
+                DEPENDABOT_DIRECTORY_NON_QUOTE_ESCAPE_ENTRY,
+                "/a\\nb",
+            ),
+        ),
+        ids=("directory-non-quote-escape-verbatim",),
+    )
+    def test_the_parser_keeps_a_non_quote_escape_verbatim_in_a_directory_value(
+        self, shape: str, config: str, directory: str
+    ) -> None:
+        r"""A ``directory`` keeps an escape this reader does not decode as text.
+
+        YAML reads ``\n`` in a double-quoted scalar as a newline and ``\t`` as
+        a tab. This reader decodes only ``\"`` and ``\\``, because a
+        ``directory`` path never carries the other escapes and dropping the
+        backslash would name a directory the file does not state. The pin holds
+        that subset still: widening it or narrowing it has to be a deliberate
+        change that reddens this spec, never a silent one. The ignore list here
+        is the shared control, so this spec owns the ``directory`` value alone.
         """
         expected = _DependabotUpdate(
             package_ecosystem="uv",
