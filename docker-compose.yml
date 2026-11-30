@@ -4,9 +4,9 @@
 # init step; every one of them reports healthy. The worker image is built and
 # validated but scaled to zero until a runnable entry point lands.
 #
-# The values below are local-development defaults, not credentials: none of them
-# is valid outside this compose network, and every real secret arrives as an
-# environment variable at run time.
+# No credential is committed here. The two secrets below are read from `.env`
+# through the shell; without it the stack fails closed (MinIO refuses to start).
+# Every port binds loopback only, so the stack is never reachable off-host.
 name: openpic-worker
 
 services:
@@ -14,7 +14,7 @@ services:
     image: mongo:7
     command: ["--replSet", "rs0", "--bind_ip_all"]
     ports:
-      - "27017:27017"
+      - "127.0.0.1:27017:27017"
     volumes:
       - mongo-data:/data/db
     healthcheck:
@@ -24,6 +24,8 @@ services:
       retries: 30
 
   # Transactions need a replica set, so the stack initiates one once mongo is up.
+  # The advertised host `mongo:27017` resolves only inside this network; a host
+  # client connects with `?replicaSet=rs0&directConnection=true` instead.
   mongo-init:
     image: mongo:7
     depends_on:
@@ -41,7 +43,7 @@ services:
   redis:
     image: redis:7
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -53,13 +55,13 @@ services:
     image: hiett/serverless-redis-http:0.0.10
     environment:
       SRH_MODE: env
-      SRH_TOKEN: ${UPSTASH_REDIS_REST_TOKEN:-local-development-token}
+      SRH_TOKEN: ${UPSTASH_REDIS_REST_TOKEN}
       SRH_CONNECTION_STRING: redis://redis:6379
     depends_on:
       redis:
         condition: service_healthy
     ports:
-      - "8079:80"
+      - "127.0.0.1:8079:80"
     healthcheck:
       test: ["CMD", "nc", "-z", "127.0.0.1", "80"]
       interval: 5s
@@ -67,16 +69,18 @@ services:
       retries: 30
 
   minio:
-    # Upstream publishes MinIO only on quay.io since it left Docker Hub; this is
-    # the community mirror of the same release, pinned to one RELEASE tag.
-    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    # Upstream publishes MinIO only on quay.io since it left Docker Hub, and this
+    # host cannot reach quay.io (401), so the community mirror of the same release
+    # is pinned by digest rather than by its mutable tag. The deviation is
+    # recorded in the pull request body.
+    image: pgsty/minio@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-openpic}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-openpic-local-development}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     volumes:
       - minio-data:/data
     healthcheck:

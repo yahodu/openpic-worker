@@ -142,6 +142,46 @@ jobs:
       - name: Run tests
         run: uv run --frozen pytest -q --cov --cov-report=term-missing
 
+  # The integration layer runs against the real compose stack (conventions §3:
+  # a real mongod replica set, real Redis, real MinIO). It starts the stack
+  # first and always tears it down, so the compose contract is enforced by the
+  # merge gate and not only on a developer machine.
+  integration:
+    name: Integration (compose stack)
+    needs: project
+    if: needs.project.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Sync environment
+        run: uv sync --frozen
+
+      # The compose file fails closed without the variables it requires and holds
+      # no fallback credential; CI seeds the documented placeholders instead.
+      - name: Seed the compose environment
+        run: cp .env.example .env
+
+      - name: Start the compose stack
+        run: docker compose up -d --wait
+
+      - name: Run the integration layer
+        run: uv run --frozen pytest -q -m integration
+
+      - name: Tear the compose stack down
+        if: always()
+        run: docker compose down -v
+
   # Blocking on purpose: a moderate+ advisory in a dependency that actually
   # ships to the GPU hosts is a supply-chain incident, not a chore.
   audit:
