@@ -10,15 +10,14 @@ the ledger it refers to.
 
 ## Ledger
 
-The worker is being rebuilt from an empty tree, so no record has been accepted
-yet. The first accepted ADR adds its row here, in the same pull request as the
-record.
+The worker is being rebuilt from an empty tree. Every accepted record has one row
+here, landing in the same pull request as the record.
 
 | ADR | Title | Status | Date |
 | --- | ----- | ------ | ---- |
-| —   | No records accepted yet | — | — |
+| `ADR-0008` | Test-spec labels are class-owned, and one card writes the guard module at a time | Accepted | 2026-11-30 |
 
-**Next free: 0008** — informational only. Never derive a number from this cell;
+**Next free: 0009** — informational only. Never derive a number from this cell;
 see *Allocation* below.
 
 ## Reserved numbers
