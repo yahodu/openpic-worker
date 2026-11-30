@@ -6288,8 +6288,12 @@ _DEPENDABOT_SCALAR = re.compile(r"^(?P<key>[A-Za-z][A-Za-z0-9_-]*):(?P<value>.*)
 #: One item of a nested block sequence, e.g. ``- dependency-name: "torch"``.
 _DEPENDABOT_ITEM = re.compile(r"^-\s+(?P<key>[A-Za-z][A-Za-z0-9_-]*):(?P<value>.*)$")
 #: One ``dependency-name`` value inside a flow-style ``ignore:`` list, e.g.
-#: ``[{dependency-name: "torch"}, {dependency-name: "nvidia-*"}]``.
-_DEPENDABOT_FLOW_ITEM = re.compile(r"""dependency-name:\s*(?P<value>"[^"]*"|'[^']*'|[^,}\]]+)""")
+#: ``[{dependency-name: "torch"}, {dependency-name: "nvidia-*"}]``. A
+#: single-quoted value reads a ``''`` pair as the one quote it stands for, so
+#: the span runs to the quote that actually closes it.
+_DEPENDABOT_FLOW_ITEM = re.compile(
+    r"""dependency-name:\s*(?P<value>"[^"]*"|'(?:[^']|'')*'|[^,}\]]+)"""
+)
 
 #: A minimal configuration in the state this pin protects. The negative controls
 #: mutate this sample rather than the shipped file, so a control still proves its
@@ -6666,6 +6670,61 @@ updates:
       - dependency-name: "nvidia-*"
 """
 
+#: One ``ignore:`` item written as a flow mapping whose single-quoted value
+#: carries both a doubled quote and a `` #``. YAML reads the name as
+#: ``it's # x``. ``_DEPENDABOT_FLOW_ITEM``'s ``'[^']*'`` alternative closes on
+#: the first quote of the pair and the `` #`` then starts a comment, so the
+#: record carries the name ``it``, which the file does not state.
+DEPENDABOT_FLOW_ITEM_DOUBLED_QUOTE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      - {dependency-name: 'it''s # x'}
+"""
+
+#: The same doubling in the ``directory`` value, which sits outside every
+#: ``ignore:`` list. YAML reads ``/it's # 1``; the collapse of a doubled ``''``
+#: that the ignore items apply does not reach this key, so the record keeps the
+#: pair and names a directory the file does not state.
+DEPENDABOT_DIRECTORY_DOUBLED_QUOTE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: '/it''s # 1'
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+#: A ``labels:`` value that is the plain scalar ``a[[b``. The second bracket
+#: follows the first, so a scanner that opens a collection at any character
+#: after a flow indicator counts a depth of one and folds the ``ignore:`` block
+#: below it into that value. YAML reads one label plus the ``torch`` name.
+DEPENDABOT_PLAIN_SCALAR_AFTER_BRACKET_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels: a[[b
+    ignore:
+      - dependency-name: 'torch'
+"""
+
+#: The same shape with the bracket after a ``,`` instead of after a ``[``, so
+#: the escape the previous row leaves open is not the only one a flow indicator
+#: in plain-scalar text can open.
+DEPENDABOT_PLAIN_SCALAR_AFTER_COMMA_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels: a,{b
+    ignore:
+      - dependency-name: 'torch'
+"""
+
 
 @dataclass(frozen=True)
 class _DependabotUpdate:
@@ -6821,14 +6880,48 @@ def _dependabot_entry_bodies(lines: list[str], start: int) -> list[list[tuple[in
     return bodies
 
 
+def _quote_end(text: str, position: int) -> int:
+    """Return the index just past the quoted scalar that opens at ``position``.
+
+    A backslash escape inside a double-quoted scalar and a ``''`` pair inside a
+    single-quoted one each stand for one character of the scalar, so neither
+    closes it: the span runs to the quote that does.
+
+    Args:
+        text: One configuration line, comment and all.
+        position: Index of the opening quote.
+
+    Returns:
+        The index of the first character after the closing quote, or the end of
+        the line when the span never closes.
+
+    """
+    quote = text[position]
+    position += 1
+    while position < len(text):
+        escaped = text[position] == "\\" and quote == '"'
+        doubled = quote == "'" and text.startswith("''", position)
+        if escaped or doubled:
+            position += 2
+        elif text[position] == quote:
+            return position + 1
+        else:
+            position += 1
+    return len(text)
+
+
 def _starts_node(text: str, index: int) -> bool:
     """Return whether a quoted scalar or flow collection starts at ``index``.
 
-    YAML opens one only where a node can start: at the first non-space
-    character of a line, after ``[``, ``{`` or ``,``, after a ``:`` that a space
-    follows, or after a ``- `` item marker. Everywhere else the character is
-    text inside a plain scalar, as the apostrophe in ``labels: [dependabot's]``
-    and the bracket in ``labels: a[b`` are.
+    YAML opens one only where a node can start, and a plain scalar that already
+    started owns the rest of its line: the apostrophe in
+    ``labels: [dependabot's]``, the ``[`` in ``labels: a[b`` and the second one
+    in ``labels: a[[b`` are all scalar text. So the character before the opener
+    says nothing on its own; the scanner replays the line to ``index`` and asks
+    whether a plain scalar is still open there. A plain scalar starts at a node
+    position — the first non-space character of the line, after ``: ``, after a
+    ``- `` item marker, or directly inside a flow collection — and ends at a
+    ``,`` or a closing ``]``/``}`` that belongs to an open collection.
 
     Args:
         text: One configuration line, comment and all.
@@ -6838,15 +6931,39 @@ def _starts_node(text: str, index: int) -> bool:
         Whether a node opens at that character.
 
     """
-    before = text[:index]
-    head = before.rstrip()
-    if not head:
-        return True
-    if head[-1] in "[{,":
-        return True
-    if head[-1] == ":" or head.lstrip() == "-":
-        return len(head) < len(before)
-    return False
+    plain = False
+    depth = 0
+    at_node = True
+    seen = False
+    position = 0
+    while position < index:
+        character = text[position]
+        first = not seen
+        if character == " ":
+            position += 1
+            continue
+        seen = True
+        following = text[position + 1 : position + 2]
+        if character in _QUOTE_CHARACTERS and not plain:
+            at_node = False
+            position = _quote_end(text, position)
+            continue
+        if character in "[{," and not plain:
+            at_node = True
+            depth += character in "[{"
+        elif character == "," and depth > 0:
+            plain, at_node = False, True
+        elif character in "]}" and depth > 0:
+            depth -= 1
+            plain, at_node = False, True
+        elif character == ":" and following == " ":
+            plain, at_node = False, True
+        elif character == "-" and first and following == " ":
+            at_node = True
+        else:
+            plain, at_node = True, False
+        position += 1
+    return at_node
 
 
 def _outside_quotes(text: str) -> list[tuple[int, str]]:
@@ -6855,9 +6972,8 @@ def _outside_quotes(text: str) -> list[tuple[int, str]]:
     A ``"…"`` or ``'…'`` span that starts where a scalar starts is scalar text: a
     ``#`` or a flow bracket written inside it neither opens a comment nor a
     collection. A quote elsewhere is part of a plain scalar and stays text
-    outside any span. A backslash escape inside a double-quoted scalar is
-    skipped, as YAML reads it, and so is a ``''`` pair inside a single-quoted
-    one, which YAML reads as the one quote.
+    outside any span. ``_quote_end`` reads the span, so a backslash escape and a
+    ``''`` pair stay inside it as YAML reads them.
 
     Args:
         text: One configuration line, comment and all.
@@ -6867,23 +6983,12 @@ def _outside_quotes(text: str) -> list[tuple[int, str]]:
 
     """
     outside: list[tuple[int, str]] = []
-    quote = ""
     index = 0
     while index < len(text):
-        character = text[index]
-        if quote:
-            if character == "\\" and quote == '"':
-                index += 2
-                continue
-            if quote == "'" and text.startswith("''", index):
-                index += 2
-                continue
-            if character == quote:
-                quote = ""
-        elif character in _QUOTE_CHARACTERS and _starts_node(text, index):
-            quote = character
-        else:
-            outside.append((index, character))
+        if text[index] in _QUOTE_CHARACTERS and _starts_node(text, index):
+            index = _quote_end(text, index)
+            continue
+        outside.append((index, text[index]))
         index += 1
     return outside
 
@@ -6997,7 +7102,7 @@ def _dependabot_update_record(body: list[tuple[int, str]]) -> _DependabotUpdate:
             if key == "ignore" and value.startswith("["):
                 ignored.extend(_flow_ignore_items(value))
                 continue
-            scalars[key] = _unquote_scalar(value)
+            scalars[key] = _unquote_dependabot_scalar(value)
             continue
         if not in_ignore:
             continue
@@ -7012,19 +7117,19 @@ def _dependabot_update_record(body: list[tuple[int, str]]) -> _DependabotUpdate:
     )
 
 
-def _unquote_ignore_name(value: str) -> str:
-    """Remove the quotes from one ``dependency-name`` value, as YAML reads it.
+def _unquote_dependabot_scalar(value: str) -> str:
+    """Remove the quotes from one ``.github/dependabot.yml`` scalar, as YAML reads it.
 
     A single-quoted YAML scalar writes ``''`` for one ``'`` inside it, so the
-    name ``'it''s # x'`` is ``it's # x``. ``_unquote_scalar`` only strips the
-    outer pair, and the other parsers that call it have their own specs, so the
-    collapse lives here.
+    value ``'it''s # x'`` is ``it's # x`` whether it sits on an ``ignore:`` item
+    or on an entry key. ``_unquote_scalar`` only strips the outer pair, and the
+    other parsers that call it have their own specs, so the collapse lives here.
 
     Args:
-        value: The name as written, one surrounding quote pair included.
+        value: The value as written, one surrounding quote pair included.
 
     Returns:
-        The name without its quotes and with every doubled ``''`` collapsed.
+        The value without its quotes and with every doubled ``''`` collapsed.
 
     """
     if len(value) >= 2 and value[0] == value[-1] == "'":
@@ -7049,7 +7154,7 @@ def _ignore_item_names(text: str) -> list[str]:
         if plain.group("key") != "dependency-name":
             return []
         value = _strip_comment_outside_quotes(plain.group("value").strip())
-        return [_unquote_ignore_name(value)]
+        return [_unquote_dependabot_scalar(value)]
     mapping = text.removeprefix("- ").strip()
     if mapping.startswith("{"):
         return _flow_ignore_items(mapping)
@@ -7075,7 +7180,7 @@ def _flow_ignore_items(value: str) -> list[str]:
         f"'{{...}}' flow mapping item, got: {value!r}"
     )
     return [
-        _unquote_scalar(match.group("value").strip())
+        _unquote_dependabot_scalar(match.group("value").strip())
         for match in _DEPENDABOT_FLOW_ITEM.finditer(value)
     ]
 
@@ -7527,6 +7632,16 @@ class TestDependabotUpdateEcosystems:
                 GPU_SENSITIVE_DEPENDENCIES,
             ),
             (
+                "plain-scalar-after-bracket",
+                DEPENDABOT_PLAIN_SCALAR_AFTER_BRACKET_ENTRY,
+                ("torch",),
+            ),
+            (
+                "plain-scalar-after-comma",
+                DEPENDABOT_PLAIN_SCALAR_AFTER_COMMA_ENTRY,
+                ("torch",),
+            ),
+            (
                 "single-quote-doubled-hash",
                 DEPENDABOT_SINGLE_QUOTE_DOUBLED_HASH_ENTRY,
                 GPU_SENSITIVE_DEPENDENCIES,
@@ -7535,6 +7650,11 @@ class TestDependabotUpdateEcosystems:
                 "block-item-doubled-single-quote",
                 DEPENDABOT_BLOCK_ITEM_DOUBLED_SINGLE_QUOTE_ENTRY,
                 ("it's # x", "nvidia-*"),
+            ),
+            (
+                "flow-item-doubled-quote",
+                DEPENDABOT_FLOW_ITEM_DOUBLED_QUOTE_ENTRY,
+                ("it's # x",),
             ),
             (
                 "dash-item-quoted",
@@ -7572,8 +7692,11 @@ class TestDependabotUpdateEcosystems:
             "quoted-hash-in-block-ignore-item",
             "quoted-scalar-on-wrapped-flow",
             "plain-scalar-bracket",
+            "plain-scalar-after-bracket",
+            "plain-scalar-after-comma",
             "single-quote-doubled-hash",
             "block-item-doubled-single-quote",
+            "flow-item-doubled-quote",
             "dash-item-quoted",
             "colon-no-space",
         ),
@@ -7617,7 +7740,18 @@ class TestDependabotUpdateEcosystems:
         ``ignore:`` block below it keeps its two names; a depth that counts that
         bracket folds the block into the ``labels`` value. The ``[`` in
         ``labels: [dependabot's]`` is a real opener because it follows ``: ``,
-        which is the difference the plain-scalar rows pin.
+        which is the difference the plain-scalar rows pin. The same holds for a
+        bracket *after* another flow indicator character inside the scalar:
+        ``labels: a[[b`` and ``labels: a,{b`` are one plain scalar each, because
+        YAML opens a collection only where a node starts and the scalar already
+        started at the ``: ``. A rule that opens a collection after any ``[``,
+        ``{`` or ``,`` reads a depth of one there and swallows the ``ignore:``
+        block below it as well.
+
+        The doubling applies on the ``ignore:`` side in both spellings. A block
+        item (``- dependency-name: 'it''s # x'``) and a flow-mapping item
+        (``- {dependency-name: 'it''s # x'}``) are the same name, so both rows
+        expect ``it's # x`` and both used to arrive cut at the `` #``.
 
         The other two rows pin where a quote does and does not open a scalar. A
         quoted item after a ``- `` marker is a scalar (``- "deps"``), while
@@ -7633,6 +7767,41 @@ class TestDependabotUpdateEcosystems:
             package_ecosystem="uv",
             directory="/",
             ignored_dependencies=ignored,
+        )
+
+        parsed = _dependabot_updates(config)
+
+        assert parsed == [expected], (
+            f"the {shape} spelling is valid YAML for the same entry, so it must parse "
+            f"to {[expected]}, got: {parsed}"
+        )
+
+    @pytest.mark.parametrize(
+        ("shape", "config", "directory"),
+        (
+            (
+                "directory-doubled-quote",
+                DEPENDABOT_DIRECTORY_DOUBLED_QUOTE_ENTRY,
+                "/it's # 1",
+            ),
+        ),
+        ids=("directory-doubled-quote",),
+    )
+    def test_the_parser_collapses_a_doubled_quote_in_a_directory_value(
+        self, shape: str, config: str, directory: str
+    ) -> None:
+        """A ``directory`` value is read as YAML reads it, doubled quotes included.
+
+        The ignore items collapse a doubled ``''`` to one quote; that collapse
+        lives on the item path, so the entry's own keys never used it and a
+        ``directory: '/it''s # 1'`` arrived with the pair still in it. The
+        ignore list here is the shared control, so this spec owns the
+        ``directory`` value alone.
+        """
+        expected = _DependabotUpdate(
+            package_ecosystem="uv",
+            directory=directory,
+            ignored_dependencies=GPU_SENSITIVE_DEPENDENCIES,
         )
 
         parsed = _dependabot_updates(config)
