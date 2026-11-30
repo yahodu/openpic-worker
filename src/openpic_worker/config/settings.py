@@ -35,6 +35,10 @@ _HOST_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?")
 #: The reasons a validator states; kept here so no raise carries a literal.
 _HOST_ENTRY_REASON = "must be a bare host: no scheme, port, path or wildcard"
 _HTTPS_REASON = "must be an https URL or a plain-http loopback URL"
+#: Inclusive bounds of a TCP port, in port numbers.
+_PORT_BOUNDS = (1, 65_535)
+_PORT_REASON = f"must use a port within {_PORT_BOUNDS[0]}-{_PORT_BOUNDS[1]}"
+_HOST_REASON = "must name a host: not empty and no whitespace"
 _ABSOLUTE_PATH_REASON = "must be an absolute path"
 
 #: Inclusive bounds of every integer field: ``(minimum, maximum)`` in the unit
@@ -209,25 +213,41 @@ class Settings(BaseModel):
 
     @field_validator("internal_api_base_url")
     @classmethod
-    def _must_be_https_or_loopback(cls, value: str) -> str:
-        """Refuse plain http off the loopback host (conventions §9).
+    def _must_be_a_usable_url(cls, value: str) -> str:
+        """Refuse a URL the worker cannot address (conventions §9).
+
+        The scheme must be https, or plain http on the loopback host; the host
+        must be present and free of whitespace; the port, when given, must be a
+        real one. Without the last two checks the worker boots and then dies at
+        its first heartbeat, mid-batch.
 
         Args:
             value: The configured base URL.
 
         Returns:
-            The unchanged URL when it is https or plain-http loopback.
+            The unchanged URL when it is https or plain-http loopback and usable.
 
         Raises:
-            ValueError: When the URL is any other scheme or host.
+            ValueError: When the scheme, host or port cannot be used.
 
         """
         parsed = urlsplit(value)
-        if parsed.scheme == _HTTPS_SCHEME or (
-            parsed.scheme == _HTTP_SCHEME and parsed.hostname in _LOOPBACK_HOSTS
+        if not (
+            parsed.scheme == _HTTPS_SCHEME
+            or (parsed.scheme == _HTTP_SCHEME and parsed.hostname in _LOOPBACK_HOSTS)
         ):
-            return value
-        raise ValueError(_HTTPS_REASON)
+            raise ValueError(_HTTPS_REASON)
+        host = parsed.hostname or ""
+        if not host or any(character.isspace() for character in host):
+            raise ValueError(_HOST_REASON)
+        try:
+            port = parsed.port
+        except ValueError:
+            # A malformed port is a refusal, not a crash.
+            raise ValueError(_PORT_REASON) from None
+        if port is not None and not _PORT_BOUNDS[0] <= port <= _PORT_BOUNDS[1]:
+            raise ValueError(_PORT_REASON)
+        return value
 
     @field_validator("spool_dir", "model_cache_dir", "watermark_asset_path")
     @classmethod
