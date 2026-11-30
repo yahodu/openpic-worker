@@ -1,30 +1,11 @@
 """Guard specs for the repository standard the worker is built on (OP-153).
 
 Every spec in this module reads the artefact it polices instead of importing it,
-so the standard can be specified before ``src/openpic_worker`` exists:
+so the standard can be specified before ``src/openpic_worker`` exists.
 
-* U3 — pytest markers and the default selection (conventions §3);
-* U4 — the coverage floor and its source root (conventions §3);
-* U5 — the ruff rule set, line length, ignore reasons and the absence of a
-  silently ignored rule conflict (conventions §8);
-* U6 — the container contract (conventions §9);
-* U7 — the environment template (conventions §7, §9);
-* U8 — the type-checker strictness and the no-``Any`` rule (conventions §8);
-* U9 — the CI merge gate runs the same four commands as I2 (conventions §10.1);
-* U10 — every test module declares the layer marker of its directory (§3);
-* U11 — the lockfile guard tells a dependency edit from a config edit (§10.1 G3).
-* U12 — the secret scan runs on every head, licensed or not (§9, §10.1 G2/G3);
-* U13 — the agent-worktree directory stays untracked (conventions §10.2);
-* U14 — the CD image-scan gate keeps its inputs, its digest target and its
-  no-allow-list rule (§9);
-* U15 — the Dependabot update ecosystems stay switched on (§9);
-* U16 — the recommended check list equals §10.1 G3, every gating name is a
-  real workflow and job, and every gating job can report on a ``pull_request``
-  head (§10.1 G3);
-* U17 — §10.1 G2 judges the latest run of each workflow-qualified name, and that
-  collapse is executed offline against the measured Dependabot rollups (§10.1 G2);
-* U18 — the secret-scan classifier is pinned on synthetic workflow text, not on
-  the shipped file (§9, §10.1 G2/G3).
+Each spec class owns its own numbered label, declared in its own docstring, so two
+cards that add specs to different classes never share an append anchor.
+Label discipline: ADR-0008; conventions §3.
 
 Every guard is hermetic: it reads a file or runs a fixed command in the checkout,
 never the network, a container daemon or the wall clock beyond a duration budget.
@@ -1018,14 +999,22 @@ def _job_condition(body: list[str]) -> str | None:
     which is the reading the reachability spec treats as reporting on a pull
     request.
 
+    A repeated job-level ``if:`` has no single condition: YAML keeps one value per
+    key and a parser keeps the last duplicate, so reading only the first match can
+    hide the event filter that actually takes effect. Every occurrence is therefore
+    folded into one conjunction instead of one value being picked, and a one-key
+    body still reads as that key's plain value.
+
     Args:
         body: Job body lines, original indentation intact.
 
     Returns:
-        The condition with its continuation lines joined and comments removed, or
-        ``None`` when the job sets no ``if:`` at job level.
+        The condition with its continuation lines joined and comments removed; a
+        repeated key joins every occurrence with ``&&``. ``None`` when the job sets
+        no ``if:`` at job level.
 
     """
+    conditions: list[str] = []
     for index, line in enumerate(body):
         if len(line) - len(line.lstrip()) != _JOB_KEY_INDENT:
             continue
@@ -1034,7 +1023,8 @@ def _job_condition(body: list[str]) -> str | None:
             continue
         value = _strip_inline_comment(match.group("value")).strip()
         if value not in _BLOCK_SCALAR_MARKERS:
-            return value
+            conditions.append(value)
+            continue
         continuation: list[str] = []
         for following in body[index + 1 :]:
             inner = following.strip()
@@ -1043,8 +1033,10 @@ def _job_condition(body: list[str]) -> str | None:
             if len(following) - len(following.lstrip()) <= _JOB_KEY_INDENT:
                 break
             continuation.append(_strip_inline_comment(inner))
-        return " ".join(continuation)
-    return None
+        conditions.append(" ".join(continuation))
+    if not conditions:
+        return None
+    return " && ".join(conditions)
 
 
 def _job_environment(body: list[str]) -> dict[str, str]:
@@ -4428,6 +4420,15 @@ class TestRequiredCheckFence:
     ways, an inline value and the ``|`` block scalar of the bot carve-out, so the
     block scalar's joined reading is pinned too: widening the reader must not
     change what the shipped workflows already read as.
+
+    A job-level ``if:`` is judged on its *value*, but YAML keeps one value per key
+    and a parser keeps the last duplicate, so a gating job written with two ``if:``
+    lines has no single condition. A first-match read reports the carve-out-then-
+    ``push`` order reachable while the ``push`` filter it hides is the value that
+    takes effect, and a last-match read repairs that order while breaking the
+    mirror one. The duplicate is therefore judged in both orders, through a real
+    gating job, and the shipped one-line carve-out is the calibration that stops
+    the repair from refusing every job that declares an ``if:`` at all.
     """
 
     def test_the_recommended_required_check_list_equals_the_g3_set(self, repo_root: Path) -> None:
@@ -5053,6 +5054,114 @@ class TestRequiredCheckFence:
             "!startsWith(github.head_ref, 'dependabot/') && "
             "!startsWith(github.head_ref, 'renovate/')"
         ), f"the block scalar must keep its joined reading; got {condition!r}"
+
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [
+            ("github.actor != 'dependabot[bot]'", "github.event_name == 'push'"),
+            ("github.event_name == 'push'", "github.actor != 'dependabot[bot]'"),
+        ],
+        ids=["carve-out-first", "push-first"],
+    )
+    def test_a_repeated_job_condition_on_a_gating_job_reads_as_unreachable(
+        self, repo_root: Path, tmp_path: Path, first: str, second: str
+    ) -> None:
+        """A job that declares its job-level ``if:`` twice has no single condition.
+
+        YAML makes a mapping key unique and a parser keeps the last duplicate — a
+        real loader given two ``if:`` lines returns the second value — so a gating
+        job written with two ``if:`` lines runs the condition GitHub resolves to,
+        not the one a first-match read returns. A first-match read of the carve-out-then-``push``
+        order therefore reports the job as reachable while the ``push`` filter is
+        the value that takes effect, and the required check never appears on a pull
+        request. A last-match read repairs that order and breaks the mirror one, so
+        the duplicate itself must leave the job's reachability unreadable instead
+        of picking a value: the reading has to refuse this job and name the event
+        that filters it, in either order.
+
+        The control drives ``_workflow_declarations`` over a copy of the shipped
+        workflow with a real gating job's ``if:`` rewritten to two lines, so it
+        measures the reading the live reachability spec judges and not only the
+        helper behind it. The push-first row is the control that the repair must
+        not flip: a last-match read would refuse it only by refusing the carve-out
+        order's mirror.
+        """
+        text = _read(repo_root, PR_CHECKS_WORKFLOW)
+        duplicated = _mutate_workflow(
+            text,
+            f"    name: {PR_TITLE_JOB_NAME}\n    if: github.actor != 'dependabot[bot]'",
+            f"    name: {PR_TITLE_JOB_NAME}\n    if: {first}\n    if: {second}",
+        )
+        workflows = tmp_path / WORKFLOWS_DIRECTORY
+        workflows.mkdir(parents=True)
+        (workflows / "pr-checks.yml").write_text(duplicated, encoding="utf-8")
+        workflow_name = _workflow_display_name(duplicated)
+        gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+
+        declarations = _workflow_declarations(tmp_path)
+
+        assert workflow_name is not None, (
+            f"{PR_CHECKS_WORKFLOW} must keep its document-root `name:`"
+        )
+        assert f"{workflow_name} / {PR_TITLE_JOB_NAME}" in gating, (
+            f"{PR_TITLE_JOB_NAME} must stay a G3 gating name, or this control says nothing "
+            f"about a required check; G3 lists {gating}"
+        )
+        conditions = declarations[workflow_name].conditions[PR_TITLE_JOB_NAME]
+        assert len(conditions) == 1, (
+            "a duplicate `if:` belongs to the one job that carries it, so it must fold into "
+            f"that job's single condition entry; measured {len(conditions)}: {conditions}"
+        )
+        refusal = _pull_request_refusal(conditions[0])
+        assert refusal is not None, (
+            "a job that declares `if:` twice has no single condition — YAML keeps the last "
+            f"duplicate — so this job ({first!r} then {second!r}) cannot be judged "
+            f"reachable: the reading measured {conditions[0]!r}, which refuses nothing, and "
+            "when that value is the carve-out the required check is filtered off every pull "
+            "request while the reading reports it reachable"
+        )
+        assert "push" in refusal, (
+            "the refusal must name the event the duplicate hides, so the author knows which "
+            f"`if:` filters the check; got {refusal!r}"
+        )
+
+    def test_a_single_job_condition_on_a_gating_job_keeps_its_reachability(
+        self, repo_root: Path
+    ) -> None:
+        """The tree's one-line carve-out must keep reading as reachable.
+
+        Refusing a job that declares ``if:`` twice must not be bought by refusing
+        every job that declares one at all. The shipped ``PR title`` job's
+        ``if: github.actor != 'dependabot[bot]'`` names no event and filters out no
+        pull request, so it must keep the reading the reachability spec judges and
+        report no refusal.
+        """
+        gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+        workflow_name = _workflow_display_name(_read(repo_root, PR_CHECKS_WORKFLOW))
+
+        declarations = _workflow_declarations(repo_root)
+
+        assert workflow_name is not None, (
+            f"{PR_CHECKS_WORKFLOW} must keep its document-root `name:`"
+        )
+        assert f"{workflow_name} / {PR_TITLE_JOB_NAME}" in gating, (
+            f"{PR_TITLE_JOB_NAME} must stay a G3 gating name, or this calibration says nothing "
+            f"about a required check; G3 lists {gating}"
+        )
+        conditions = declarations[workflow_name].conditions[PR_TITLE_JOB_NAME]
+        assert len(conditions) == 1, (
+            "the shipped `PR title` job declares its job-level `if:` once, so its job owns "
+            f"exactly one condition entry; measured {len(conditions)}: {conditions}"
+        )
+        assert conditions[0] == "github.actor != 'dependabot[bot]'", (
+            "the shipped carve-out is the single value the reader must return for this job; "
+            f"got {conditions[0]!r}"
+        )
+        refusal = _pull_request_refusal(conditions[0])
+        assert refusal is None, (
+            "the bot carve-out is not an event filter, so it must not refuse the job; "
+            f"got {refusal!r}"
+        )
 
     def test_the_check_list_is_found_when_an_example_fence_precedes_it(self) -> None:
         """A fenced example between the heading and the list is not the list."""
@@ -5917,6 +6026,79 @@ updates:
       - dependency-name: "nvidia-*"
 """
 
+#: A sibling key above ``ignore:`` whose one-item flow sequence holds a *plain*
+#: scalar carrying an apostrophe. YAML opens no quoted span at an apostrophe
+#: inside a plain scalar, so ``[dependabot's]`` is a complete sequence and the
+#: ``ignore:`` block below it keeps its two names. A scanner that opens a quoted
+#: span at any ``'`` never closes it, counts that line's ``]`` as quoted, and
+#: folds every following line into the ``labels:`` value: the ignore list then
+#: reads empty on a file that is valid.
+DEPENDABOT_PLAIN_APOSTROPHE_FLOW_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels: [dependabot's]
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+#: The same shape with the apostrophe in the sequence's first item and a second
+#: plain item after it. YAML reads two labels, ``don't`` and ``deps``.
+DEPENDABOT_PLAIN_APOSTROPHE_FLOW_MULTI_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels: [don't, deps]
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+#: The same sibling shape with an escaped ``\"`` inside a double-quoted scalar.
+#: YAML keeps that quote inside the scalar, so the `` #`` after it is text and
+#: the sequence closes on its own line. Measured: the reader before the
+#: quote-aware fix read an empty ignore list here; the current one reads both
+#: names.
+DEPENDABOT_ESCAPED_QUOTE_IN_QUOTE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels: ["note \\" # draft"]
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+#: A block-style ``ignore:`` item whose quoted value carries `` #``. YAML reads
+#: the hash as part of the quoted scalar, so the item names
+#: ``torch # not a comment``. Measured: the reader before the quote-aware fix
+#: cut the value at the hash and read ``'"torch'``; the current one reads the
+#: whole scalar.
+DEPENDABOT_QUOTED_HASH_IN_BLOCK_ITEM_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      - dependency-name: "torch # not a comment"
+      - dependency-name: "nvidia-*"
+"""
+
+#: A flow-collection ``ignore:`` wrapped over two lines whose quoted values sit
+#: on both of them, with an inline comment on the closing line.
+DEPENDABOT_QUOTED_SCALAR_ON_WRAPPED_FLOW_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore: [{dependency-name: "torch"},
+             {dependency-name: "nvidia-*"}]  # names
+"""
+
 
 @dataclass(frozen=True)
 class _DependabotUpdate:
@@ -5973,9 +6155,12 @@ def _dependabot_updates(config: str) -> list[_DependabotUpdate]:
     the GPU-ignore pin. That is a false RED to fix here, not a silent pass on a
     clean file. A quoted scalar is scalar text: a `` #`` or a flow bracket inside
     its quotes neither starts a comment nor opens a collection, so a sibling key
-    spelled that way leaves the ``ignore:`` block below it intact. Read without
-    that quote awareness both shapes swallowed the block and left the ignore
-    list empty, which reddened the GPU-ignore pin with no diagnosis. Boundaries
+    spelled that way leaves the ``ignore:`` block below it intact. A quote where
+    no scalar starts is plain-scalar text, so the apostrophe in
+    ``labels: [dependabot's]`` opens nothing and that sequence still closes on
+    its line. Read without that quote awareness both shapes swallowed the block
+    and left the ignore list empty, which reddened the GPU-ignore pin with no
+    diagnosis. Boundaries
     measured today: a flow collection that continues at column 0 under a
     zero-indented ``updates:`` (that column is where the next top-level key
     starts), an anchored or tagged collection, and a block scalar. This is not
@@ -6069,12 +6254,42 @@ def _dependabot_entry_bodies(lines: list[str], start: int) -> list[list[tuple[in
     return bodies
 
 
+def _starts_quoted_scalar(text: str, index: int) -> bool:
+    """Return whether the quote at ``index`` starts a quoted scalar.
+
+    YAML opens a quoted scalar only where a scalar can start: at the first
+    non-space character of a line, after ``[``, ``{`` or ``,``, after a ``:``
+    that a space follows, or after a ``- `` item marker. Everywhere else the
+    quote is text inside a plain scalar, as the apostrophe in
+    ``labels: [dependabot's]`` is.
+
+    Args:
+        text: One configuration line, comment and all.
+        index: Index of the quote character.
+
+    Returns:
+        Whether a quoted scalar opens at that quote.
+
+    """
+    before = text[:index]
+    head = before.rstrip()
+    if not head:
+        return True
+    if head[-1] in "[{,":
+        return True
+    if head[-1] == ":" or head.lstrip() == "-":
+        return len(head) < len(before)
+    return False
+
+
 def _outside_quotes(text: str) -> list[tuple[int, str]]:
     """Return the ``(index, character)`` pairs of ``text`` outside every quoted scalar.
 
-    A ``"…"`` or ``'…'`` span is scalar text: a ``#`` or a flow bracket written
-    inside it neither opens a comment nor a collection. A backslash escape
-    inside a double-quoted scalar is skipped, as YAML reads it.
+    A ``"…"`` or ``'…'`` span that starts where a scalar starts is scalar text: a
+    ``#`` or a flow bracket written inside it neither opens a comment nor a
+    collection. A quote elsewhere is part of a plain scalar and stays text
+    outside any span. A backslash escape inside a double-quoted scalar is
+    skipped, as YAML reads it.
 
     Args:
         text: One configuration line, comment and all.
@@ -6094,7 +6309,7 @@ def _outside_quotes(text: str) -> list[tuple[int, str]]:
                 continue
             if character == quote:
                 quote = ""
-        elif character in _QUOTE_CHARACTERS:
+        elif character in _QUOTE_CHARACTERS and _starts_quoted_scalar(text, index):
             quote = character
         else:
             outside.append((index, character))
@@ -6128,8 +6343,8 @@ def _flow_depth(text: str) -> int:
     Returns:
         The number of ``[``/``{`` characters outside a quoted scalar minus the
         number of ``]``/``}`` characters outside one. Zero means every flow
-        collection the line carries is complete, so a wrapped collection is the
-        only legal case with a positive value.
+        collection the line carries is complete; a positive value means one is
+        still open, so it continues on a later line.
 
     """
     return sum(
@@ -6589,29 +6804,111 @@ class TestDependabotUpdateEcosystems:
         )
 
     @pytest.mark.parametrize(
-        ("shape", "config"),
+        ("shape", "config", "ignored"),
         (
-            ("block", DEPENDABOT_BLOCK_STYLE_ENTRY),
-            ("zero-indent", DEPENDABOT_ZERO_INDENT_ENTRY),
-            ("flow-ignore", DEPENDABOT_FLOW_STYLE_IGNORE_ENTRY),
-            ("flow-mapping-item", DEPENDABOT_FLOW_MAPPING_ITEM_ENTRY),
-            ("key-column-ignore", DEPENDABOT_KEY_COLUMN_IGNORE_ENTRY),
-            ("zero-indent-trailing-key", DEPENDABOT_ZERO_INDENT_TRAILING_KEY_ENTRY),
-            ("multiline-flow-ignore", DEPENDABOT_MULTILINE_FLOW_IGNORE_ENTRY),
-            ("flow-item-inline-comment", DEPENDABOT_FLOW_ITEM_INLINE_COMMENT_ENTRY),
-            ("flow-item-wrapped", DEPENDABOT_FLOW_ITEM_WRAPPED_ENTRY),
-            ("multiline-flow-closing-comment", DEPENDABOT_MULTILINE_FLOW_CLOSING_COMMENT_ENTRY),
-            ("flow-ignore-on-next-line", DEPENDABOT_FLOW_IGNORE_ON_NEXT_LINE_ENTRY),
-            ("quoted-scalar-hash-in-quote", DEPENDABOT_QUOTED_SCALAR_HASH_IN_QUOTE_ENTRY),
+            ("block", DEPENDABOT_BLOCK_STYLE_ENTRY, GPU_SENSITIVE_DEPENDENCIES),
+            ("zero-indent", DEPENDABOT_ZERO_INDENT_ENTRY, GPU_SENSITIVE_DEPENDENCIES),
+            ("flow-ignore", DEPENDABOT_FLOW_STYLE_IGNORE_ENTRY, GPU_SENSITIVE_DEPENDENCIES),
+            (
+                "flow-mapping-item",
+                DEPENDABOT_FLOW_MAPPING_ITEM_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "key-column-ignore",
+                DEPENDABOT_KEY_COLUMN_IGNORE_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "zero-indent-trailing-key",
+                DEPENDABOT_ZERO_INDENT_TRAILING_KEY_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "multiline-flow-ignore",
+                DEPENDABOT_MULTILINE_FLOW_IGNORE_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "flow-item-inline-comment",
+                DEPENDABOT_FLOW_ITEM_INLINE_COMMENT_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "flow-item-wrapped",
+                DEPENDABOT_FLOW_ITEM_WRAPPED_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "multiline-flow-closing-comment",
+                DEPENDABOT_MULTILINE_FLOW_CLOSING_COMMENT_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "flow-ignore-on-next-line",
+                DEPENDABOT_FLOW_IGNORE_ON_NEXT_LINE_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "quoted-scalar-hash-in-quote",
+                DEPENDABOT_QUOTED_SCALAR_HASH_IN_QUOTE_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
             (
                 "quoted-scalar-unbalanced-bracket",
                 DEPENDABOT_QUOTED_SCALAR_UNBALANCED_BRACKET_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
             ),
-            ("three-line-wrapped-flow", DEPENDABOT_THREE_LINE_WRAPPED_FLOW_ENTRY),
-            ("next-line-plus-wrapped-flow", DEPENDABOT_NEXT_LINE_WRAPPED_FLOW_ENTRY),
-            ("comment-between-flow-items", DEPENDABOT_COMMENT_BETWEEN_FLOW_ITEMS_ENTRY),
-            ("middle-item-inline-comment", DEPENDABOT_MIDDLE_ITEM_INLINE_COMMENT_ENTRY),
-            ("wrapped-item-inline-comment", DEPENDABOT_WRAPPED_ITEM_INLINE_COMMENT_ENTRY),
+            (
+                "three-line-wrapped-flow",
+                DEPENDABOT_THREE_LINE_WRAPPED_FLOW_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "next-line-plus-wrapped-flow",
+                DEPENDABOT_NEXT_LINE_WRAPPED_FLOW_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "comment-between-flow-items",
+                DEPENDABOT_COMMENT_BETWEEN_FLOW_ITEMS_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "middle-item-inline-comment",
+                DEPENDABOT_MIDDLE_ITEM_INLINE_COMMENT_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "wrapped-item-inline-comment",
+                DEPENDABOT_WRAPPED_ITEM_INLINE_COMMENT_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "plain-apostrophe-flow",
+                DEPENDABOT_PLAIN_APOSTROPHE_FLOW_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "plain-apostrophe-flow-multi",
+                DEPENDABOT_PLAIN_APOSTROPHE_FLOW_MULTI_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "escaped-quote-in-quote",
+                DEPENDABOT_ESCAPED_QUOTE_IN_QUOTE_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "quoted-hash-in-block-ignore-item",
+                DEPENDABOT_QUOTED_HASH_IN_BLOCK_ITEM_ENTRY,
+                ("torch # not a comment", "nvidia-*"),
+            ),
+            (
+                "quoted-scalar-on-wrapped-flow",
+                DEPENDABOT_QUOTED_SCALAR_ON_WRAPPED_FLOW_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
         ),
         ids=(
             "block",
@@ -6632,10 +6929,15 @@ class TestDependabotUpdateEcosystems:
             "comment-between-flow-items",
             "middle-item-inline-comment",
             "wrapped-item-inline-comment",
+            "plain-apostrophe-flow",
+            "plain-apostrophe-flow-multi",
+            "escaped-quote-in-quote",
+            "quoted-hash-in-block-ignore-item",
+            "quoted-scalar-on-wrapped-flow",
         ),
     )
     def test_the_parser_reads_one_entry_from_each_legal_shape(
-        self, shape: str, config: str
+        self, shape: str, config: str, ignored: tuple[str, ...]
     ) -> None:
         """Every legal spelling of one entry must parse to the same record.
 
@@ -6646,16 +6948,32 @@ class TestDependabotUpdateEcosystems:
         key's own column, and a flow collection may wrap over several lines, may
         carry an inline comment, and may begin on the line after its key.
 
-        A `` #`` or a ``[`` written *inside* a quoted scalar is text, not a
-        comment opener and not a flow bracket, so a sibling key above
-        ``ignore:`` spelled that way must leave the two names below it intact:
-        the line is a complete one-item flow sequence, and nothing after it
-        belongs to it.
+        A `` #``, a ``[`` or an escaped inner quote written *inside* a quoted
+        scalar is text, not a comment opener and not a flow bracket, so a
+        sibling key above ``ignore:`` spelled that way must leave the two names
+        below it intact: the line is a complete one-item flow sequence, and
+        nothing after it belongs to it.
+
+        An apostrophe inside a *plain* scalar is scalar text too. YAML starts a
+        quoted scalar only at the first character of a scalar, so the ``'`` in
+        ``labels: [dependabot's]`` opens nothing, and that line and
+        ``labels: [don't, deps]`` are complete flow sequences. A scanner that
+        opens a quoted span at any ``'`` never closes it, counts that line's
+        ``]`` as quoted, and folds the ``ignore:`` block into the ``labels:``
+        value, which empties the ignore list on a legal file.
+
+        A quoted value is scalar text on the ``ignore:`` side as well: a `` #``
+        inside one belongs to the dependency name, and a quoted name on either
+        line of a wrapped flow collection belongs to that collection.
+
+        Every fixture in this matrix is legal YAML. ``uv run --frozen --with
+        pyyaml`` reads two ``ignore`` names from each, and reads the expected
+        tuple of every row: ``torch # not a comment`` included.
         """
         expected = _DependabotUpdate(
             package_ecosystem="uv",
             directory="/",
-            ignored_dependencies=("torch", "nvidia-*"),
+            ignored_dependencies=ignored,
         )
 
         parsed = _dependabot_updates(config)
@@ -7692,7 +8010,7 @@ _DISARMED_JOB_GUARD = "  if: ${{ false }}\n"
 
 
 class TestWorkflowMutationHelper:
-    """Pin the contract of ``_mutate_workflow`` itself (OP-153).
+    """U19 — the mutation helper refuses an ambiguous anchor, not guesses (OP-153).
 
     Every negative control in this module replaces one fragment of a shipped
     workflow and then asserts on the code the predicate must report — or, for an
@@ -7724,21 +8042,30 @@ class TestWorkflowMutationHelper:
         and leave ``build-image`` untouched, so the control proves nothing about
         the job it names. The failure must name the occurrence count, which an
         absent-anchor failure cannot, so the two repairs stay distinguishable.
+
+        ``_mutate_workflow`` lives in this pytest-rewritten module, so every
+        ``AssertionError`` it raises carries pytest's exploded expression on a
+        line of its own after the sentence (``assert 2 == 1`` plus its ``where``
+        note). That suffix holds the occurrence count and already differs from
+        the absent case, so a spec reading the raw exception text would pass on a
+        helper whose own sentence names neither. Both readings stop at pytest's
+        first rewritten line, so only the helper's own diagnosis is judged.
         """
         with pytest.raises(AssertionError) as ambiguous:
             _mutate_workflow(_TWO_JOB_WORKFLOW, _SHARED_JOB_GUARD, _DISARMED_JOB_GUARD)
         with pytest.raises(AssertionError) as absent:
             _mutate_workflow("verify:\n  if: other\n", _SHARED_JOB_GUARD, _DISARMED_JOB_GUARD)
 
-        ambiguous_message = str(ambiguous.value)
+        ambiguous_says = str(ambiguous.value).split("\nassert ")[0]
+        absent_says = str(absent.value).split("\nassert ")[0]
 
-        assert "2" in ambiguous_message, (
+        assert "2" in ambiguous_says, (
             "an ambiguous anchor must report how many times it occurs (2 here), so a "
-            f"maintainer can tell 'duplicated' from 'missing', got: {ambiguous_message!r}"
+            f"maintainer can tell 'duplicated' from 'missing', got: {ambiguous_says!r}"
         )
-        assert ambiguous_message != str(absent.value), (
+        assert ambiguous_says != absent_says, (
             "a duplicated anchor and an absent anchor need different repairs, so the "
-            f"two failures must not read the same; both said {ambiguous_message!r}"
+            f"two failures must not read the same; both said {ambiguous_says!r}"
         )
 
     def test_a_fragment_that_is_absent_is_refused(self) -> None:
@@ -7749,4 +8076,142 @@ class TestWorkflowMutationHelper:
         assert "dockerfile == 'true'" in str(excinfo.value), (
             "a missing anchor must fail the control and name the fragment it could not "
             f"find, got: {str(excinfo.value)!r}"
+        )
+
+
+# --- Spec-label discipline (ADR-0008, conventions §3)
+
+#: The label that must open a spec class docstring: the number, then an em dash.
+_SPEC_LABEL_PREFIX = re.compile(r"^U([0-9]+) — ")
+
+#: A numbered label anywhere in a docstring, which the module preamble must not carry.
+_SPEC_LABEL_ANYWHERE = re.compile(r"U[0-9]+ — ")
+
+#: The first label this module may use; the two lower numbers belong to ``test_settings.py``.
+_FIRST_SPEC_LABEL = 3
+
+
+def _own_module_tree(repo_root: Path) -> ast.Module:
+    """Parse this spec module's own source, as the running suite loaded it.
+
+    Args:
+        repo_root: Repository root the running suite was loaded from.
+
+    Returns:
+        The parsed module, so every label is read from the source rather than from a
+        hand-maintained copy of it.
+
+    """
+    return ast.parse((repo_root / __file__).read_text(encoding="utf-8"))
+
+
+def _spec_class_nodes(repo_root: Path) -> list[ast.ClassDef]:
+    """Return every top-level spec class of this module, in source order.
+
+    Args:
+        repo_root: Repository root the running suite was loaded from.
+
+    Returns:
+        The ``Test*`` class definitions, in the order the file declares them.
+
+    """
+    return [
+        node
+        for node in _own_module_tree(repo_root).body
+        if isinstance(node, ast.ClassDef) and node.name.startswith("Test")
+    ]
+
+
+def _declared_label(node: ast.ClassDef) -> int | None:
+    """Return the label number a spec class declares, or ``None`` when it declares none.
+
+    Args:
+        node: The spec class definition.
+
+    Returns:
+        The number from the label that opens its docstring, or ``None``.
+
+    """
+    match = _SPEC_LABEL_PREFIX.match(ast.get_docstring(node) or "")
+    return int(cast("str", match.group(1))) if match else None
+
+
+def _label_owners(repo_root: Path) -> dict[int, list[str]]:
+    """Group the spec classes by the label each declares.
+
+    Args:
+        repo_root: Repository root the running suite was loaded from.
+
+    Returns:
+        Every declared label mapped to the classes that declare it, so a shared number
+        keeps every claimant. A class with no label is absent: that is the presence
+        spec's failure, not this grouping's.
+
+    """
+    owners: dict[int, list[str]] = {}
+    for node in _spec_class_nodes(repo_root):
+        label = _declared_label(node)
+        if label is not None:
+            owners.setdefault(label, []).append(node.name)
+    return owners
+
+
+class TestSpecLabelDiscipline:
+    """U20 — labels are class-owned, unique, contiguous and absent from the module preamble.
+
+    ``ADR-0008`` and conventions §3 make every spec class own one label in its own
+    docstring: the module list every card used to append to is gone, so two cards that
+    add specs to different classes no longer share an append anchor. This class is a
+    spec class like any other and declares its own label.
+
+    The specs split their failures on purpose. A class that declares no label is the
+    presence spec's, a number claimed twice is the uniqueness spec's, and a gap above
+    the first usable number is the contiguity spec's. A duplicate therefore keeps the
+    distinct label set — and so contiguity — unchanged, and deleting the highest label
+    keeps contiguity unchanged too, so each break reddens only the spec that names it.
+    """
+
+    def test_every_spec_class_declares_a_u_label(self, repo_root: Path) -> None:
+        """Every ``Test*`` class opens its docstring with its own label."""
+        unlabelled = sorted(
+            node.name for node in _spec_class_nodes(repo_root) if _declared_label(node) is None
+        )
+
+        assert unlabelled == [], (
+            "a spec class must open its docstring with its own label, otherwise a card or a "
+            f"PR body cannot cite it; these classes declare none: {unlabelled}"
+        )
+
+    def test_no_two_spec_classes_share_a_label(self, repo_root: Path) -> None:
+        """One label names exactly one owning class."""
+        shared = {
+            f"U{label}": names
+            for label, names in _label_owners(repo_root).items()
+            if len(names) > 1
+        }
+
+        assert shared == {}, (
+            "a label must name exactly one spec class, otherwise every citation is "
+            f"ambiguous; these labels are claimed more than once: {shared}"
+        )
+
+    def test_the_module_docstring_carries_no_numbered_label(self, repo_root: Path) -> None:
+        """The shared numbered list stays deleted, because it is the merge hotspot."""
+        module_docstring = ast.get_docstring(_own_module_tree(repo_root)) or ""
+        numbered = _SPEC_LABEL_ANYWHERE.findall(module_docstring)
+
+        assert numbered == [], (
+            "the module docstring must carry no numbered label — ownership lives in each "
+            f"class docstring, because the shared list is the merge hotspot; found: {numbered}"
+        )
+
+    def test_the_labels_are_contiguous(self, repo_root: Path) -> None:
+        """The labels are the unbroken run from the first usable number to the highest."""
+        labels = sorted(_label_owners(repo_root))
+        highest = max(labels, default=_FIRST_SPEC_LABEL - 1)
+        expected = list(range(_FIRST_SPEC_LABEL, highest + 1))
+
+        assert labels == expected, (
+            "the spec labels must run from the first number this module may use, with no gap, "
+            f"so the citation scheme stays readable; declared {labels}, expected {expected}"
         )

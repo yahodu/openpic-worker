@@ -699,9 +699,12 @@ ADR numbers live in `docs/adr/README.md`, a single table. The rules:
   ascending order, then `Next free = max(consumed) + 1`; never pick a side,
   because a pick-a-side resolution silently drops a row.
 - **The guard** is `tests/unit/test_adr_numbering.py`: it fails on a duplicate
-  `ADR-NNNN` prefix or a malformed `ADR-*.md` name, and it runs in `pytest`.
-  It does not check lane ranges or `origin/main`; those stay review-time
-  obligations.
+  `ADR-NNNN` prefix, a malformed `ADR-*.md` name, a markdown file that is
+  neither the ledger, the template nor a numbered record, a record with no
+  ledger row or with more than one, a ledger row naming no record, a row whose
+  Status differs from the record's `| Status |`, or a malformed or not-above-max
+  `**Next free: NNNN**` cell, and it runs in `pytest`. It does not check lane
+  ranges or `origin/main`; those stay review-time obligations.
 - **Citations of the webapp's records are qualified**: `openpic-webapp ADR-0318`,
   never a bare `ADR-0318`, because both repos have a number `0318`.
 
