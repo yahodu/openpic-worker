@@ -412,18 +412,37 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
 
 - **G1** `mergeable == "MERGEABLE"` and `mergeStateStatus` ∉ {`DIRTY`, `UNKNOWN`};
   re-poll up to 5 × 3 s when `UNKNOWN`.
-- **G2** no entry in `statusCheckRollup` for the head is `FAILURE`, `PENDING` or
-  `CANCELLED`, and every gating name — the G3 set plus any branch-protection
-  required check-run — is `status: COMPLETED` with `conclusion: SUCCESS`. A
-  `SKIPPED` entry fails only on a gating name; `OpenSSF Scorecard` (push,
-  schedule and branch-protection only) and `Dependency audit (dev toolchain,
-  non-blocking)` (deliberately non-blocking, `pip-audit … || true`) are not
-  gating names, so their `SKIPPED` is not a G2 failure. A skipped gating name is
-  never a pass; see the bootstrap carve-out under G3. On a `dependabot[bot]`
-  head, the three `PR Checks` names `.github/workflows/pr-checks.yml` exempts
-  — `Branch name`, `PR title (conventional commits)`, `Env var documentation`
-  — are not gating names, so their `SKIPPED` is not a G2 failure; `Branch name`
-  is likewise exempt on any `dependabot/` or `renovate/` head.
+- **G2** reads **per check name**, not per rollup entry: collapse the head's
+  `statusCheckRollup` to one run per name — the latest by `startedAt` (a
+  `StatusContext` carries `createdAt` instead), ties broken on the greater
+  check-run id; that is the run GitHub's own required-check evaluation sees
+  when a name appears more than once. Every gating name — the G3 set plus any
+  branch-protection required check-run — must have that run `status:
+  COMPLETED` with `conclusion: SUCCESS`. A name whose latest run is `FAILURE`,
+  `PENDING` or `CANCELLED` fails G2. A `SKIPPED` entry fails only on a gating
+  name; `OpenSSF Scorecard` (push, schedule and branch-protection only)
+  and `Dependency audit (dev toolchain, non-blocking)` (deliberately
+  non-blocking, `pip-audit … || true`) are not gating names, so their `SKIPPED`
+  is not a G2 failure. A skipped gating name is never a pass; see the bootstrap
+  carve-out under G3.
+  **Superseded-run carve-out.** A `CANCELLED` entry left by a run that a later
+  run of the same name superseded is not gating, and its presence in the raw
+  rollup is not a G2 failure. `.github/workflows/pr-checks.yml` fires on both
+  `opened` and `labeled`, and a `dependabot[bot]` PR arrives carrying two
+  labels, so two `PR Checks` runs start in the same second on the same head;
+  concurrency `pr-checks-<n>` with `cancel-in-progress: true` cancels the first
+  mid-flight, leaving `PR size` and `Lockfile consistency` `CANCELLED` beside
+  the surviving run's `SUCCESS` (measured on the bot heads `c508e36` of PR #48
+  and `0dbb5b5` of PR #17: two runs per name, the later one green). The
+  carve-out is bounded by the per-name rule — a name whose *latest* run is
+  `CANCELLED` still fails G2 — so it excuses only a superseded duplicate. Do not
+  delete, re-run or hide the superseded run to clean the rollup; quote the
+  per-name evaluation and the raw entries beside it.
+  On a `dependabot[bot]` head, the three `PR Checks` names
+  `.github/workflows/pr-checks.yml` exempts — `Branch name`,
+  `PR title (conventional commits)`, `Env var documentation` — are not gating
+  names, so their `SKIPPED` is not a G2 failure; `Branch name` is likewise
+  exempt on any `dependabot/` or `renovate/` head.
 - **G3** the gating name set is present on the head:
   `CI / Detect project layout`, `CI / Lint & format`,
   `CI / Type check`, `CI / Tests`, `CI / Dependency audit (runtime)`,
@@ -464,6 +483,12 @@ N=<pr>; SHA=$(gh pr view "$N" --json headRefOid -q .headRefOid)
 gh pr view "$N" --json mergeable,mergeStateStatus
 gh pr view "$N" --json statusCheckRollup \
   -q '.statusCheckRollup[] | "\(.name)\t\(.status)\t\(.conclusion)\t\(.completedAt)"'
+# G2 reads the latest run of each name, not every rollup entry (superseded
+# duplicates stay in the raw dump above). This is the collapse G2 judges.
+gh pr view "$N" --json statusCheckRollup -q '
+  [.statusCheckRollup | group_by(.name)[]
+   | sort_by([(.startedAt // .createdAt // ""), (.id // 0)]) | last]
+  | .[] | "\(.name)\t\(.status)\t\(.conclusion)"'
 BASE=$(git merge-base "$SHA" origin/main)
 git log --format='%cI %h %s' "$BASE"..origin/main -- \
   uv.lock pyproject.toml Dockerfile .github/workflows/ci.yml
