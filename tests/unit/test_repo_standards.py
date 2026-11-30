@@ -4467,12 +4467,13 @@ class TestSecretScanClassifier:
     def test_a_blank_line_keeps_the_next_paragraph_off_the_scan_line(self) -> None:
         """A blank line ends a folded paragraph, so the line below it stays its own.
 
-        YAML joins only the consecutive lines of one paragraph.  The flag paragraph
-        after the blank line is therefore not the invocation's trailing text and the
-        arm stays refused; a fold that joined the whole body would read
-        ``--log-opts=HEAD`` as one of the scan's own flags and accept the arm.
+        YAML joins only the consecutive lines of one paragraph, so the flag below the
+        blank line is not the invocation's trailing text and the arm stays refused; a
+        fold that joined the whole body would read ``--log-opts=HEAD`` as one of the
+        scan's own flags and accept the arm.  The body carries these two paragraphs
+        alone: the download and digest rules own the rest of a runnable arm.
         """
-        arm = f"{_REFERENCE_ARM}\n--log-opts=HEAD\n"
+        arm = '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner\n\n--log-opts=HEAD\n'
 
         violations = _secret_scan_violations(_folded_scan_workflow(arm=arm))
 
