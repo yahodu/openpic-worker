@@ -8632,6 +8632,13 @@ class TestWorkflowMutationHelper:
         the absent case, so a spec reading the raw exception text would pass on a
         helper whose own sentence names neither. Both readings stop at pytest's
         first rewritten line, so only the helper's own diagnosis is judged.
+
+        The comparison then masks digits, because the count is not a diagnosis: a
+        single sentence that reports ``occurrences`` for both failures ("occurs 0
+        times, so replacing the first occurrence would mutate a different job than
+        the one this control names") is the wrong repair for an absent anchor, and
+        the two texts would differ by the number alone. Masking the digits makes
+        that merged message the failure it is.
         """
         with pytest.raises(AssertionError) as ambiguous:
             _mutate_workflow(_TWO_JOB_WORKFLOW, _SHARED_JOB_GUARD, _DISARMED_JOB_GUARD)
@@ -8645,9 +8652,10 @@ class TestWorkflowMutationHelper:
             "an ambiguous anchor must report how many times it occurs (2 here), so a "
             f"maintainer can tell 'duplicated' from 'missing', got: {ambiguous_says!r}"
         )
-        assert ambiguous_says != absent_says, (
+        assert re.sub(r"\d+", "#", ambiguous_says) != re.sub(r"\d+", "#", absent_says), (
             "a duplicated anchor and an absent anchor need different repairs, so the "
-            f"two failures must not read the same; both said {ambiguous_says!r}"
+            "two failures must not read as one sentence with only the count changed; "
+            f"both said {ambiguous_says!r}"
         )
 
     def test_a_fragment_that_is_absent_is_refused(self) -> None:
