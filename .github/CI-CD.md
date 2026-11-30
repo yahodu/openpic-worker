@@ -12,17 +12,29 @@ lands there through a PR, and `main` is what deploys.
 | `security.yml` | PR, push to `main`, weekly, branch-protection changes | yes (dependency review) | dependency review on PRs, OpenSSF Scorecard |
 | `cd.yml` | push to `main`, manual | — | image build/scan/attest, Modal deploy, smoke test |
 
-## Current state: the gates are dormant
+## Current state: the gates are live
 
-The repository is empty on purpose — the worker is being rewritten. Every
-Python job detects `pyproject.toml` and skips while it is absent, so `main`
-stays green instead of red for a missing file. Nothing needs to be edited to
-turn them on: push a `pyproject.toml` plus `uv.lock` and the lint, type,
-test, integration and audit jobs start running. The `project` detector job can
-be deleted once that happens; it becomes dead weight.
+The Python surface is on the trunk — `pyproject.toml`, `uv.lock`, `src/`,
+`tests/` and the `Dockerfile` are all present — so `Detect project layout`
+emits `python=true` and the Python jobs run instead of skipping. They are the
+merge gate, not a preview of one: `CI / Lint & format`, `CI / Type check`,
+`CI / Tests`, `CI / Integration (compose stack)`,
+`CI / Dependency audit (runtime)` and `CI / Secret scan (gitleaks)` are the
+names §10.1 G3 requires on a PR head, and the table above records `ci.yml` as
+blocking.
+
+`Detect project layout` stays. It is the switch the Python jobs hang off —
+its `python` output gates `lint`, `typecheck`, `test`, `integration`, `audit`
+and `audit-dev` in `ci.yml`, `verify` in `cd.yml`, and `analyze` in
+`codeql.yml` — and §10.1 G3's bootstrap carve-out keys off the same output:
+while it reports no Python project, those names are *not applicable* under G2
+and G3 rather than passing. Removing it would take the carve-out with it, so
+it is load-bearing, not dead weight.
 
 `pr-checks.yml`, `security.yml` and the secret scan are live **now** — they
-apply to docs, workflows and config as well as to Python.
+apply to docs, workflows and config as well as to Python. `secret-scan` sits
+outside the `project` gate, so it reports on every PR whether or not the layout
+probe finds a Python project.
 
 ## Toolchain assumptions
 
