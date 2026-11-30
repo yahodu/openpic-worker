@@ -1018,14 +1018,22 @@ def _job_condition(body: list[str]) -> str | None:
     which is the reading the reachability spec treats as reporting on a pull
     request.
 
+    A repeated job-level ``if:`` has no single condition: YAML keeps one value per
+    key and a parser keeps the last duplicate, so reading only the first match can
+    hide the event filter that actually takes effect. Every occurrence is therefore
+    folded into one conjunction instead of one value being picked, and a one-key
+    body still reads as that key's plain value.
+
     Args:
         body: Job body lines, original indentation intact.
 
     Returns:
-        The condition with its continuation lines joined and comments removed, or
-        ``None`` when the job sets no ``if:`` at job level.
+        The condition with its continuation lines joined and comments removed; a
+        repeated key joins every occurrence with ``&&``. ``None`` when the job sets
+        no ``if:`` at job level.
 
     """
+    conditions: list[str] = []
     for index, line in enumerate(body):
         if len(line) - len(line.lstrip()) != _JOB_KEY_INDENT:
             continue
@@ -1034,7 +1042,8 @@ def _job_condition(body: list[str]) -> str | None:
             continue
         value = _strip_inline_comment(match.group("value")).strip()
         if value not in _BLOCK_SCALAR_MARKERS:
-            return value
+            conditions.append(value)
+            continue
         continuation: list[str] = []
         for following in body[index + 1 :]:
             inner = following.strip()
@@ -1043,8 +1052,10 @@ def _job_condition(body: list[str]) -> str | None:
             if len(following) - len(following.lstrip()) <= _JOB_KEY_INDENT:
                 break
             continuation.append(_strip_inline_comment(inner))
-        return " ".join(continuation)
-    return None
+        conditions.append(" ".join(continuation))
+    if not conditions:
+        return None
+    return " && ".join(conditions)
 
 
 def _job_environment(body: list[str]) -> dict[str, str]:
