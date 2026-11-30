@@ -3431,10 +3431,9 @@ _PIN_DEPENDABOT_GPU_IGNORES = "dependabot-python-gpu-ignores-missing"
 _DEPENDABOT_SCALAR = re.compile(r"^(?P<key>[A-Za-z][A-Za-z0-9_-]*):(?P<value>.*)$")
 #: One item of a nested block sequence, e.g. ``- dependency-name: "torch"``.
 _DEPENDABOT_ITEM = re.compile(r"^-\s+(?P<key>[A-Za-z][A-Za-z0-9_-]*):(?P<value>.*)$")
-#: The key indentation inside an ``updates:`` entry, and the item indentation of
-#: the nested ``ignore:`` list those keys own.
-_ENTRY_KEY_INDENT = 4
-_ENTRY_ITEM_INDENT = 6
+#: One ``dependency-name`` value inside a flow-style ``ignore:`` list, e.g.
+#: ``[{dependency-name: "torch"}, {dependency-name: "nvidia-*"}]``.
+_DEPENDABOT_FLOW_ITEM = re.compile(r"""dependency-name:\s*(?P<value>"[^"]*"|'[^']*'|[^,}\]]+)""")
 
 #: A minimal configuration in the state this pin protects. The negative controls
 #: mutate this sample rather than the shipped file, so a control still proves its
@@ -3453,19 +3452,54 @@ updates:
     directory: "/"
 """
 
+#: One Python entry written three ways a maintainer may legally spell it in
+#: YAML: the block style the shipped file uses; a block sequence whose ``-``
+#: markers sit at the ``updates:`` key's own column instead of indented under
+#: it; and an ``ignore:`` list in flow style. All three describe the same entry,
+#: so ``test_the_parser_reads_one_entry_from_each_legal_shape`` holds the parser
+#: to one record rather than to one spelling.
+DEPENDABOT_BLOCK_STYLE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+DEPENDABOT_ZERO_INDENT_ENTRY = """\
+version: 2
+updates:
+- package-ecosystem: "uv"
+  directory: "/"
+  ignore:
+    - dependency-name: "torch"
+    - dependency-name: "nvidia-*"
+"""
+
+DEPENDABOT_FLOW_STYLE_IGNORE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore: [{dependency-name: "torch"}, {dependency-name: "nvidia-*"}]
+"""
+
 
 @dataclass(frozen=True)
 class _DependabotUpdate:
     """One active entry of ``updates:``, parsed from the configuration text.
 
     Only the keys these pins read are kept: the ecosystem, the directory it
-    resolves, and the ``dependency-name`` patterns of its ``ignore:`` list in
-    file order. Schedule, groups, labels and commit-message settings stay free,
-    so a legitimate retune of those is not a failure here.
+    names (``None`` when the entry states none), and the ``dependency-name``
+    patterns of its ``ignore:`` list in file order. Schedule, groups, labels and
+    commit-message settings stay free, so a legitimate retune of those is not a
+    failure here.
     """
 
     package_ecosystem: str
-    directory: str
+    directory: str | None
     ignored_dependencies: tuple[str, ...]
 
 
@@ -3486,12 +3520,20 @@ def _dependabot_updates(config: str) -> list[_DependabotUpdate]:
     """Parse the ``updates:`` sequence of a Dependabot configuration.
 
     PyYAML is not a project dependency and a guard may not add one, so this
-    reader implements the subset the Dependabot schema uses: ``version: 2`` at
-    column 0, ``updates:`` as a block sequence of mappings, and plain
-    ``key: value`` scalars. Anything outside that subset fails here instead of
-    being silently skipped, so a file Dependabot would reject cannot pass.
-    Commented lines are dropped, which is what makes a re-commented entry an
-    absent entry rather than an active one.
+    reader accepts the shapes a maintainer can legitimately write for the keys
+    these pins read: ``version: 2`` at column 0; ``updates:`` as a block
+    sequence of mappings whose ``-`` markers are either indented under the key
+    or placed at the key's own column; plain ``key: value`` scalars; and
+    ``ignore:`` as either a nested block sequence of ``- dependency-name: …``
+    items or a flow sequence of ``{dependency-name: …}`` mappings. Commented
+    lines are dropped, which is what makes a re-commented entry an absent entry
+    rather than an active one.
+
+    A shape outside that set fails here instead of being silently skipped, so no
+    entry and no ecosystem can be lost to the parse. This is not a full
+    Dependabot schema check: an entry that states no ``directory`` still parses,
+    and ``_dependabot_violations`` reports that absence instead of reading it as
+    the repository root.
 
     Args:
         config: ``.github/dependabot.yml`` as written.
@@ -3517,77 +3559,137 @@ def _dependabot_updates(config: str) -> list[_DependabotUpdate]:
         "without one the file configures no ecosystem at all"
     )
 
-    bodies: list[list[str]] = []
-    current: list[str] | None = None
-    for line in lines[start + 1 :]:
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = _indent(line)
-        if indent == 0:
-            break
-        if indent == 2:
-            assert stripped.startswith("- "), (
-                "'updates:' must be a block sequence of mappings, but this line is "
-                f"a mapping key directly under it: {line!r}"
-            )
-            # Normalise the item marker away so every entry key reads at one
-            # indentation, whichever style the file uses.
-            current = ["    " + stripped[2:]]
-            bodies.append(current)
-            continue
-        assert current is not None, (
-            f"'updates:' holds entry content before its first '- ' item: {line!r}"
-        )
-        current.append(line)
-
-    updates: list[_DependabotUpdate] = []
-    for body in bodies:
-        scalars: dict[str, str] = {}
-        ignored: list[str] = []
-        in_ignore = False
-        for line in body:
-            indent = _indent(line)
-            stripped = line.strip()
-            if indent == _ENTRY_KEY_INDENT:
-                in_ignore = stripped == "ignore:"
-                match = _DEPENDABOT_SCALAR.match(stripped)
-                if match is not None:
-                    scalars[match.group("key")] = _unquote_scalar(
-                        _strip_inline_comment(match.group("value").strip())
-                    )
-                continue
-            if not in_ignore or indent < _ENTRY_ITEM_INDENT:
-                continue
-            item = _DEPENDABOT_ITEM.match(stripped)
-            if item is not None and item.group("key") == "dependency-name":
-                ignored.append(_unquote_scalar(_strip_inline_comment(item.group("value").strip())))
-        assert "package-ecosystem" in scalars, (
-            f"every 'updates:' entry must name a package-ecosystem, got keys {sorted(scalars)}"
-        )
-        updates.append(
-            _DependabotUpdate(
-                package_ecosystem=scalars["package-ecosystem"],
-                directory=scalars.get("directory", ""),
-                ignored_dependencies=tuple(ignored),
-            )
-        )
+    updates = [_dependabot_update_record(body) for body in _dependabot_entry_bodies(lines, start)]
 
     assert updates, "'updates:' must hold at least one active entry"
     return updates
 
 
-def _resolves_root(directory: str) -> bool:
+def _dependabot_entry_bodies(lines: list[str], start: int) -> list[list[tuple[int, str]]]:
+    """Split the ``updates:`` block into its entry bodies.
+
+    Each line is stored with its indentation relative to the entry's first key,
+    so the record reader does not depend on one indentation width: ``updates:``
+    may indent its ``-`` markers or write them at the key's own column, and a
+    nested sequence may sit at any width right of its key.
+
+    Args:
+        lines: The configuration, one line per element.
+        start: Index of the ``updates:`` line.
+
+    Returns:
+        One body per ``- `` item, in file order.
+
+    """
+    bodies: list[list[tuple[int, str]]] = []
+    current: list[tuple[int, str]] | None = None
+    item_indent: int | None = None
+    key_indent = 0
+    for line in lines[start + 1 :]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = _indent(line)
+        item = _DEPENDABOT_ITEM.match(stripped)
+        if item_indent is None or indent == item_indent:
+            assert item is not None, (
+                "'updates:' must be a block sequence of mappings, but this line is "
+                f"not a '- ' item: {line!r}"
+            )
+            item_indent = indent
+            key_indent = indent + item.start("key")
+            current = [(0, f"{item.group('key')}:{item.group('value')}")]
+            bodies.append(current)
+            continue
+        if indent < item_indent:
+            # A key at or left of the sequence's own column ends ``updates:``.
+            break
+        assert current is not None, (
+            f"'updates:' holds entry content before its first '- ' item: {line!r}"
+        )
+        relative = indent - key_indent
+        assert relative >= 0, (
+            "an 'updates:' entry continuation line sits left of the entry's keys, "
+            f"which no mapping allows: {line!r}"
+        )
+        current.append((relative, stripped))
+    return bodies
+
+
+def _dependabot_update_record(body: list[tuple[int, str]]) -> _DependabotUpdate:
+    """Read one ``updates:`` entry body into the record the pins compare.
+
+    Args:
+        body: The entry's (indent-relative, stripped line) pairs.
+
+    Returns:
+        The entry's ecosystem, stated directory and ignored dependency names.
+
+    """
+    scalars: dict[str, str] = {}
+    ignored: list[str] = []
+    in_ignore = False
+    for relative, stripped in body:
+        if relative == 0:
+            in_ignore = stripped == "ignore:"
+            match = _DEPENDABOT_SCALAR.match(stripped)
+            if match is None:
+                continue
+            key = match.group("key")
+            value = _strip_inline_comment(match.group("value").strip())
+            if key == "ignore" and value.startswith("["):
+                ignored.extend(_flow_ignore_items(value))
+                continue
+            scalars[key] = _unquote_scalar(value)
+            continue
+        if not in_ignore or relative < 2:
+            continue
+        item = _DEPENDABOT_ITEM.match(stripped)
+        if item is not None and item.group("key") == "dependency-name":
+            ignored.append(_unquote_scalar(_strip_inline_comment(item.group("value").strip())))
+    assert "package-ecosystem" in scalars, (
+        f"every 'updates:' entry must name a package-ecosystem, got keys {sorted(scalars)}"
+    )
+    return _DependabotUpdate(
+        package_ecosystem=scalars["package-ecosystem"],
+        directory=scalars.get("directory"),
+        ignored_dependencies=tuple(ignored),
+    )
+
+
+def _flow_ignore_items(value: str) -> list[str]:
+    """Return the ``dependency-name`` values of a flow-style ``ignore:`` list.
+
+    Args:
+        value: The flow sequence as written, e.g.
+            ``[{dependency-name: "torch"}, {dependency-name: "nvidia-*"}]``.
+
+    Returns:
+        The ``dependency-name`` values, in file order.
+
+    """
+    assert value.startswith("[") and value.endswith("]"), (
+        f"'ignore:' must be a block sequence or a '[...]' flow sequence, got: {value!r}"
+    )
+    return [
+        _unquote_scalar(match.group("value").strip())
+        for match in _DEPENDABOT_FLOW_ITEM.finditer(value)
+    ]
+
+
+def _resolves_root(directory: str | None) -> bool:
     """Return whether a Dependabot ``directory`` points at the repository root.
 
     Args:
-        directory: The entry's ``directory`` value, e.g. ``"/"``.
+        directory: The entry's ``directory`` value, or ``None`` when the entry
+            states no such key.
 
     Returns:
-        True for the root, written either ``/`` or ``.``.
+        True for the root, written either ``/`` or ``.``; false for ``None``, so
+        an entry that says nothing cannot pass as if it named the root.
 
     """
-    return directory.strip("/") in {"", "."}
+    return directory in {"/", "."}
 
 
 def _dependabot_violations(config: str) -> list[str]:
@@ -3666,6 +3768,41 @@ def _comment_out_entry(config: str, ecosystem: str) -> str:
     return "\n".join(mutated) + "\n"
 
 
+def _drop_entry_directory(config: str, ecosystem: str) -> str:
+    """Delete the ``directory:`` key of one ``updates:`` entry, for a control.
+
+    Args:
+        config: The configuration as written.
+        ecosystem: The ``package-ecosystem`` value of the entry to strip.
+
+    Returns:
+        The text with that entry's ``directory`` line removed: an entry that
+        names no manifest location, the shape the directory pin exists to
+        reject.
+
+    """
+    lines = config.splitlines()
+    marker = f'  - package-ecosystem: "{ecosystem}"'
+
+    assert marker in lines, (
+        f"the mutation target {marker!r} is absent, so this control would pass "
+        "without proving that the pin bites"
+    )
+    start = lines.index(marker)
+    end = start + 1
+    while end < len(lines) and (not lines[end].strip() or _indent(lines[end]) > 2):
+        end += 1
+    body = lines[start:end]
+    kept = [
+        line for line in body if not (_indent(line) == 4 and line.strip().startswith("directory:"))
+    ]
+    assert len(kept) == len(body) - 1, (
+        f"the {ecosystem} entry must carry exactly one 'directory:' line to drop, "
+        f"got {len(body) - len(kept)}"
+    )
+    return "\n".join([*lines[:start], *kept, *lines[end:]]) + "\n"
+
+
 class TestDependabotUpdateEcosystems:
     """U14 — the Dependabot update ecosystems stay live, not commented out (§9).
 
@@ -3678,7 +3815,8 @@ class TestDependabotUpdateEcosystems:
     Mutation note: commenting out the Python entry reddens
     ``test_the_python_update_ecosystem_is_active``; commenting out ``docker``
     reddens ``test_the_docker_update_ecosystem_is_active``; deleting the
-    ``nvidia-*`` ignore reddens
+    ``directory:`` key from an entry reddens that entry's ecosystem spec;
+    deleting the ``nvidia-*`` ignore reddens
     ``test_the_python_update_keeps_the_gpu_safety_ignores``; restoring
     "Uncomment when … lands" to the header reddens
     ``test_the_documents_carry_no_stale_reenable_instruction`` for
@@ -3687,8 +3825,8 @@ class TestDependabotUpdateEcosystems:
     Each spec owns exactly one property, so a mutation of one of them reddens
     one spec and the reviewer can read which edit broke which rule. The
     configuration is read as text: PyYAML is not a project dependency, so
-    ``_dependabot_updates`` parses the subset the Dependabot schema uses and
-    fails loudly outside it.
+    ``_dependabot_updates`` parses the shapes a maintainer may legally write and
+    fails loudly outside them.
     """
 
     def test_the_python_update_ecosystem_is_active(self, repo_root: Path) -> None:
@@ -3774,6 +3912,78 @@ class TestDependabotUpdateEcosystems:
         assert violations == [], (
             "a configuration with an active uv entry, a root directory, the torch "
             f"and nvidia-* ignores and an active docker entry must pass; got: {violations}"
+        )
+
+    def test_the_pin_rejects_a_python_entry_that_states_no_directory(self) -> None:
+        """An entry with no ``directory`` key must report the Python pin.
+
+        Dependabot needs a directory to find the manifest; an entry that omits
+        the key ships no update PR, and reading the absence as ``""`` made the
+        pin mistake "says nothing" for "points at the root".
+        """
+        stripped = _drop_entry_directory(CONFORMING_DEPENDABOT_CONFIG, "uv")
+
+        violations = _dependabot_violations(stripped)
+
+        assert _PIN_DEPENDABOT_PYTHON_ECOSYSTEM in violations, (
+            "an entry that names no directory cannot serve the root uv.lock, so it "
+            f"must report {_PIN_DEPENDABOT_PYTHON_ECOSYSTEM}, got: {violations}"
+        )
+
+    def test_the_pin_rejects_a_docker_entry_that_states_no_directory(self) -> None:
+        """An entry with no ``directory`` key must report the ``docker`` pin."""
+        stripped = _drop_entry_directory(CONFORMING_DEPENDABOT_CONFIG, "docker")
+
+        violations = _dependabot_violations(stripped)
+
+        assert _PIN_DEPENDABOT_DOCKER_ECOSYSTEM in violations, (
+            "an entry that names no directory cannot serve the root Dockerfile, so it "
+            f"must report {_PIN_DEPENDABOT_DOCKER_ECOSYSTEM}, got: {violations}"
+        )
+
+    def test_a_root_directory_written_as_dot_still_passes(self) -> None:
+        """``directory: "."`` names the root too, so it must satisfy every pin."""
+        dotted = CONFORMING_DEPENDABOT_CONFIG.replace('directory: "/"', 'directory: "."')
+
+        parsed = _dependabot_updates(dotted)
+        violations = _dependabot_violations(dotted)
+
+        assert [entry.directory for entry in parsed] == [".", "."], (
+            "the parser must keep '.' as the entry's directory, not rewrite it"
+        )
+        assert violations == [], (
+            f"'.' is the repository root, so both entries must pass; got: {violations}"
+        )
+
+    @pytest.mark.parametrize(
+        ("shape", "config"),
+        (
+            ("block", DEPENDABOT_BLOCK_STYLE_ENTRY),
+            ("zero-indent", DEPENDABOT_ZERO_INDENT_ENTRY),
+            ("flow-ignore", DEPENDABOT_FLOW_STYLE_IGNORE_ENTRY),
+        ),
+        ids=("block", "zero-indent", "flow-ignore"),
+    )
+    def test_the_parser_reads_one_entry_from_each_legal_shape(
+        self, shape: str, config: str
+    ) -> None:
+        """Every legal spelling of one entry must parse to the same record.
+
+        A maintainer who reformats a valid ``dependabot.yml`` must not get a red
+        suite for no defect: the ``-`` markers of ``updates:`` may sit at the
+        key's own column, and ``ignore:`` may be a flow sequence.
+        """
+        expected = _DependabotUpdate(
+            package_ecosystem="uv",
+            directory="/",
+            ignored_dependencies=("torch", "nvidia-*"),
+        )
+
+        parsed = _dependabot_updates(config)
+
+        assert parsed == [expected], (
+            f"the {shape} spelling is valid YAML for the same entry, so it must parse "
+            f"to {[expected]}, got: {parsed}"
         )
 
     def test_the_pin_rejects_a_recommented_python_entry(self) -> None:
