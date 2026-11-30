@@ -5494,11 +5494,12 @@ def _merge_gate_block(text: str) -> str:
     return "\n".join(_fenced_block_after_heading(text, MERGE_GATE_HEADING))
 
 
-def _jq_call_argument(block: str, function: str) -> str:
+def _jq_call_argument(program: str, function: str) -> str:
     """Return the text between the parentheses of the first ``function(`` call.
 
     Args:
-        block: The gate command block.
+        program: The selected G2 collapse program, never the whole gate block: a
+            token found anywhere in the block may belong to an example command.
         function: The jq function whose argument is wanted, e.g. ``group_by``.
 
     Returns:
@@ -5507,18 +5508,18 @@ def _jq_call_argument(block: str, function: str) -> str:
 
     """
     marker = f"{function}("
-    start = block.find(marker)
+    start = program.find(marker)
     if start < 0:
         return ""
     depth = 0
-    for index in range(start + len(marker) - 1, len(block)):
-        character = block[index]
+    for index in range(start + len(marker) - 1, len(program)):
+        character = program[index]
         if character == "(":
             depth += 1
         elif character == ")":
             depth -= 1
             if depth == 0:
-                return block[start + len(marker) : index]
+                return program[start + len(marker) : index]
     return ""
 
 
@@ -5531,24 +5532,52 @@ def _jq_call_argument(block: str, function: str) -> str:
 # a skip would silently return the class to the token reading this spec exists to
 # replace. The three ordering pins below (`sort_by` key order, the `createdAt`
 # fallback, no `reverse` before the pick) redden that mutation without jq.
+#
+# The program is selected by uniqueness, never by first match: a block that
+# carries two programs containing `group_by(` is ambiguous, and preferring the
+# earlier one lets a verbatim-correct example absorb every pin while §10.1's real
+# G2 command keeps picking the superseded run. `_g2_collapse_program` therefore
+# asserts there is exactly one candidate and names every candidate when there is
+# not; every token pin reads that selected program, not the whole block.
 
 
-def _g2_collapse_program(block: str) -> str:
-    """Return the jq program §10.1's G2 collapse step runs.
+def _g2_collapse_programs(block: str) -> list[str]:
+    """Return every single-quoted jq program in ``block`` that groups with ``group_by(``.
 
     Args:
         block: The gate command block.
 
     Returns:
-        The single-quoted program that groups, orders and picks one run per name;
-        empty when the block keeps no such program.
+        Each candidate collapse program, in the order the block writes them.
 
     """
+    programs: list[str] = []
     for quoted in re.finditer(r"'([^']*)'", block):
         program = cast("str", quoted.group(1))
         if "group_by(" in program:
-            return program
-    return ""
+            programs.append(program)
+    return programs
+
+
+def _g2_collapse_program(block: str) -> str:
+    """Return *the* jq program §10.1's G2 collapse step runs.
+
+    Args:
+        block: The gate command block.
+
+    Returns:
+        The single-quoted program that groups, orders and picks one run per name.
+
+    """
+    programs = _g2_collapse_programs(block)
+    assert len(programs) == 1, (
+        "docs/CONVENTIONS.md §10.1 must carry exactly one jq program that "
+        "collapses statusCheckRollup with group_by(...); a second candidate makes "
+        "the gate ambiguous, and a first-match reader pins every G2 case to the "
+        "earlier program while the real gate command keeps the superseded run. "
+        f"Got {len(programs)}: {programs}"
+    )
+    return programs[0]
 
 
 def _run_jq(program: str, document: Mapping[str, object]) -> str:
@@ -5599,11 +5628,6 @@ def _collapsed_verdicts(
 
     """
     program = _g2_collapse_program(block)
-    assert program, (
-        "docs/CONVENTIONS.md §10.1 must keep the jq program that collapses "
-        "statusCheckRollup to one run per name; the G2 verdict cannot be executed "
-        f"without it. Got: {block!r}"
-    )
     output = _run_jq(program, {"statusCheckRollup": list(rollup)})
     verdicts: dict[str, tuple[str, str]] = {}
     for line in output.splitlines():
@@ -5649,26 +5673,26 @@ def _same_started_at_rollup(
     return [run.rollup_entry() for run in runs]
 
 
-def _sort_to_latest_pick(block: str) -> str:
+def _sort_to_latest_pick(program: str) -> str:
     """Return the text from ``sort_by(...)``'s closing paren to the array's end.
 
     Args:
-        block: The gate command block.
+        program: The selected G2 collapse program, never the whole gate block.
 
     Returns:
         The segment that carries the latest-run pick after the ordering step;
         empty when the call or the closing bracket is absent.
 
     """
-    start = block.find("sort_by(")
+    start = program.find("sort_by(")
     if start < 0:
         return ""
-    order = _jq_call_argument(block, "sort_by")
+    order = _jq_call_argument(program, "sort_by")
     close = start + len("sort_by(") + len(order)
-    end = block.find("]", close)
+    end = program.find("]", close)
     if end < 0:
         return ""
-    return block[close + 1 : end + 1]
+    return program[close + 1 : end + 1]
 
 
 def _g2_bullet(text: str) -> str:
@@ -5718,15 +5742,35 @@ class TestPerNameMergeGate:
     B's verdict to the superseded ``SUCCESS``. The document's own jq program is
     therefore executed over the same measured rollups — one verdict per case —
     and three ordering pins hold the same properties when ``jq`` itself is what
-    went missing.
+    went missing. The program is selected by uniqueness, never by first match: a
+    block that carries a second ``group_by(...)`` program fails instead of
+    quietly preferring the earlier one, because a verbatim-correct example placed
+    above the real command would otherwise absorb every pin while §10.1's G2
+    command kept the superseded run.
     """
+
+    def test_the_gate_block_carries_exactly_one_collapse_program(self, repo_root: Path) -> None:
+        """One G2 collapse program: a duplicate example must not steer every pin."""
+        block = _merge_gate_block(_read(repo_root, CONVENTIONS_DOCUMENT))
+
+        programs = _g2_collapse_programs(block)
+
+        assert len(programs) == 1, (
+            "§10.1's fenced block must carry exactly one jq program that groups with "
+            "group_by(...); with two candidates the selection is ambiguous, and a "
+            "reader that takes the first match pins every U17 case to the earlier "
+            "program — a verbatim-correct duplicate example absorbs them all while "
+            "the real G2 command keeps picking the superseded run of each name. "
+            f"Candidates ({len(programs)}): {programs}"
+        )
 
     def test_the_gate_block_collapses_each_run_on_its_workflow_and_check_name(
         self, repo_root: Path
     ) -> None:
         """The §10.1 block must group the rollup on the workflow-qualified name."""
         block = _merge_gate_block(_read(repo_root, CONVENTIONS_DOCUMENT))
-        group = _jq_call_argument(block, "group_by")
+        program = _g2_collapse_program(block)
+        group = _jq_call_argument(program, "group_by")
 
         assert group, (
             "docs/CONVENTIONS.md §10.1 must keep a fenced merge-gate block whose G2 "
@@ -5747,8 +5791,9 @@ class TestPerNameMergeGate:
     def test_the_gate_block_keeps_the_latest_run_of_each_name(self, repo_root: Path) -> None:
         """The §10.1 block must order a name's runs and keep the latest one."""
         block = _merge_gate_block(_read(repo_root, CONVENTIONS_DOCUMENT))
-        order = _jq_call_argument(block, "sort_by")
-        picks_latest = re.search(r"\|\s*last\b", block) is not None or "max_by(" in block
+        program = _g2_collapse_program(block)
+        order = _jq_call_argument(program, "sort_by")
+        picks_latest = re.search(r"\|\s*last\b", program) is not None or "max_by(" in program
 
         assert order and picks_latest, (
             "§10.1's G2 step must select one run per name — sort_by(...) then '| last', "
@@ -5765,7 +5810,8 @@ class TestPerNameMergeGate:
     ) -> None:
         """A tie on ``startedAt`` must resolve on the check-run id, as documented."""
         block = _merge_gate_block(_read(repo_root, CONVENTIONS_DOCUMENT))
-        order = _jq_call_argument(block, "sort_by")
+        program = _g2_collapse_program(block)
+        order = _jq_call_argument(program, "sort_by")
 
         assert ".id" in order, (
             "two runs of the same name can start in the same second — both 'PR Checks' "
@@ -5779,7 +5825,8 @@ class TestPerNameMergeGate:
     ) -> None:
         """The ordering key is one composite pair: timestamp first, id as tie-break."""
         block = _merge_gate_block(_read(repo_root, CONVENTIONS_DOCUMENT))
-        order = _jq_call_argument(block, "sort_by")
+        program = _g2_collapse_program(block)
+        order = _jq_call_argument(program, "sort_by")
 
         assert order.lstrip().startswith("["), (
             "the per-name ordering must compare one composite key, not two separate "
@@ -5799,7 +5846,8 @@ class TestPerNameMergeGate:
     ) -> None:
         """A ``StatusContext`` carries ``createdAt``, so the key must fall back to it."""
         block = _merge_gate_block(_read(repo_root, CONVENTIONS_DOCUMENT))
-        order = _jq_call_argument(block, "sort_by")
+        program = _g2_collapse_program(block)
+        order = _jq_call_argument(program, "sort_by")
 
         assert "createdAt" in order, (
             "a StatusContext rollup entry carries createdAt and no startedAt, so a key "
@@ -5813,7 +5861,8 @@ class TestPerNameMergeGate:
     ) -> None:
         """The pick must follow the ascending sort directly, never through ``reverse``."""
         block = _merge_gate_block(_read(repo_root, CONVENTIONS_DOCUMENT))
-        tail = _sort_to_latest_pick(block)
+        program = _g2_collapse_program(block)
+        tail = _sort_to_latest_pick(program)
 
         assert re.search(r"\|\s*last\b", tail), (
             "the collapse must take the last run *after* the ordering step, inside the "
