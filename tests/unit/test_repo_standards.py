@@ -4245,6 +4245,97 @@ updates:
       [{dependency-name: "torch"}, {dependency-name: "nvidia-*"}]
 """
 
+#: A sibling key above ``ignore:`` whose value is a one-item flow sequence holding
+#: a quoted scalar with `` #`` inside the quotes. YAML reads that as scalar text,
+#: not as the start of a comment, so the ``ignore:`` block below it keeps its two
+#: names. A reader that strips comments before it knows where the quotes are
+#: turns the line into ``labels: ["note`` and leaves a bracket open, which folds
+#: every line after it into that scalar and empties the ignore list in silence.
+DEPENDABOT_QUOTED_SCALAR_HASH_IN_QUOTE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels: ["note # draft"]
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+#: The same shape with a ``[`` inside the quotes. YAML counts no bracket there, so
+#: the flow sequence on that line is complete; a textual depth count sees two
+#: openers and one closer, folds the ``ignore:`` block into the scalar, and reads
+#: the same empty list.
+DEPENDABOT_QUOTED_SCALAR_UNBALANCED_BRACKET_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels: ["note [draft"]
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+#: An ``ignore:`` flow sequence wrapped over three lines: one item per line, with
+#: a nested ``update-types`` sequence on the first item.
+DEPENDABOT_THREE_LINE_WRAPPED_FLOW_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore: [{dependency-name: "torch",
+              update-types: ["version-update:semver-major"]},
+             {dependency-name: "nvidia-*"}]
+"""
+
+#: The same collection beginning on the line after its key and wrapping once more.
+DEPENDABOT_NEXT_LINE_WRAPPED_FLOW_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      [{dependency-name: "torch", update-types: ["version-update:semver-major"]},
+       {dependency-name: "nvidia-*"}]
+"""
+
+#: A comment-only line between the two block-style ``ignore:`` items.
+DEPENDABOT_COMMENT_BETWEEN_FLOW_ITEMS_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      - dependency-name: "torch"
+      # CUDA wheel, bump deliberately
+      - dependency-name: "nvidia-*"
+"""
+
+#: An inline comment on the middle line of a wrapped flow sequence, not on its
+#: closing line and not on an item's own line.
+DEPENDABOT_MIDDLE_ITEM_INLINE_COMMENT_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore: [{dependency-name: "torch"},  # CUDA wheel, bump deliberately
+             {dependency-name: "nvidia-*"}]
+"""
+
+#: A flow-mapping ``ignore:`` item that wraps after a comma and carries its own
+#: inline comment on the first of its two lines.
+DEPENDABOT_WRAPPED_ITEM_INLINE_COMMENT_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      - {dependency-name: "torch",  # CUDA wheel, bump deliberately
+         update-types: ["version-update:semver-major"]}
+      - dependency-name: "nvidia-*"
+"""
+
 
 @dataclass(frozen=True)
 class _DependabotUpdate:
@@ -4874,6 +4965,16 @@ class TestDependabotUpdateEcosystems:
             ("flow-item-wrapped", DEPENDABOT_FLOW_ITEM_WRAPPED_ENTRY),
             ("multiline-flow-closing-comment", DEPENDABOT_MULTILINE_FLOW_CLOSING_COMMENT_ENTRY),
             ("flow-ignore-on-next-line", DEPENDABOT_FLOW_IGNORE_ON_NEXT_LINE_ENTRY),
+            ("quoted-scalar-hash-in-quote", DEPENDABOT_QUOTED_SCALAR_HASH_IN_QUOTE_ENTRY),
+            (
+                "quoted-scalar-unbalanced-bracket",
+                DEPENDABOT_QUOTED_SCALAR_UNBALANCED_BRACKET_ENTRY,
+            ),
+            ("three-line-wrapped-flow", DEPENDABOT_THREE_LINE_WRAPPED_FLOW_ENTRY),
+            ("next-line-plus-wrapped-flow", DEPENDABOT_NEXT_LINE_WRAPPED_FLOW_ENTRY),
+            ("comment-between-flow-items", DEPENDABOT_COMMENT_BETWEEN_FLOW_ITEMS_ENTRY),
+            ("middle-item-inline-comment", DEPENDABOT_MIDDLE_ITEM_INLINE_COMMENT_ENTRY),
+            ("wrapped-item-inline-comment", DEPENDABOT_WRAPPED_ITEM_INLINE_COMMENT_ENTRY),
         ),
         ids=(
             "block",
@@ -4887,6 +4988,13 @@ class TestDependabotUpdateEcosystems:
             "flow-item-wrapped",
             "multiline-flow-closing-comment",
             "flow-ignore-on-next-line",
+            "quoted-scalar-hash-in-quote",
+            "quoted-scalar-unbalanced-bracket",
+            "three-line-wrapped-flow",
+            "next-line-plus-wrapped-flow",
+            "comment-between-flow-items",
+            "middle-item-inline-comment",
+            "wrapped-item-inline-comment",
         ),
     )
     def test_the_parser_reads_one_entry_from_each_legal_shape(
@@ -4900,6 +5008,12 @@ class TestDependabotUpdateEcosystems:
         ``ignore:`` item may be a flow mapping, the sequence may sit at its
         key's own column, and a flow collection may wrap over several lines, may
         carry an inline comment, and may begin on the line after its key.
+
+        A `` #`` or a ``[`` written *inside* a quoted scalar is text, not a
+        comment opener and not a flow bracket, so a sibling key above
+        ``ignore:`` spelled that way must leave the two names below it intact:
+        the line is a complete one-item flow sequence, and nothing after it
+        belongs to it.
         """
         expected = _DependabotUpdate(
             package_ecosystem="uv",
