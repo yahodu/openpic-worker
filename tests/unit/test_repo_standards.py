@@ -7028,6 +7028,21 @@ updates:
       - {dependency-name: "a\\tb"}
 """
 
+#: The same flow-mapping item with an escaped backslash instead of an escaped
+#: quote. YAML reads ``\\`` in a double-quoted scalar as one backslash, so the
+#: name it states is ``a``, one backslash and ``b``; this reader decodes that
+#: pair, so the record names the same dependency the file states. The pin holds
+#: the decoded half of the reader's subset, where the neighbouring non-quote
+#: rows hold the verbatim half.
+DEPENDABOT_FLOW_ITEM_ESCAPED_BACKSLASH_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      - {dependency-name: "a\\\\b"}
+"""
+
 #: The same doubling in the ``directory`` value, which sits outside every
 #: ``ignore:`` list. YAML reads ``/it's # 1``; the collapse of a doubled ``''``
 #: that the ignore items apply does not reach this key, so the record keeps the
@@ -8080,6 +8095,11 @@ class TestDependabotUpdateEcosystems:
                 ("a\\tb",),
             ),
             (
+                "flow-item-escaped-backslash-decoded",
+                DEPENDABOT_FLOW_ITEM_ESCAPED_BACKSLASH_ENTRY,
+                ("a\\b",),
+            ),
+            (
                 "dash-item-quoted",
                 DEPENDABOT_QUOTED_ITEM_ENTRY,
                 GPU_SENSITIVE_DEPENDENCIES,
@@ -8123,6 +8143,7 @@ class TestDependabotUpdateEcosystems:
             "flow-item-double-quote-escape",
             "block-item-double-quote-escape",
             "flow-item-non-quote-escape-verbatim",
+            "flow-item-escaped-backslash-decoded",
             "dash-item-quoted",
             "colon-no-space",
         ),
@@ -8196,6 +8217,13 @@ class TestDependabotUpdateEcosystems:
         therefore expects the literal backslash and letter, and that subset
         stays a deliberate choice: widening it or narrowing it reddens this
         row instead of passing silently.
+
+        YAML reads ``\\`` in a double-quoted scalar as one backslash, and this
+        reader decodes that pair too, so the
+        ``flow-item-escaped-backslash-decoded`` row holds the decoded half of
+        the subset while the neighbouring non-quote rows hold the verbatim
+        half. PyYAML agrees with that row's expected name, so the
+        one-exception sentence below still names the tab row alone.
 
         The other two rows pin where a quote does and does not open a scalar. A
         quoted item after a ``- `` marker is a scalar (``- "deps"``), while
