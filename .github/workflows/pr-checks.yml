@@ -139,12 +139,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
           persist-credentials: false
 
-      - name: pyproject.toml and uv.lock must move together
-        env:
-          BASE_REF: ${{ github.base_ref }}
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+
+      - name: uv.lock must match pyproject.toml
+        # `uv lock --check` fails exactly when the lock is stale. A file-name
+        # comparison cannot tell a dependency edit from a config-only one, and
+        # a config-only pyproject.toml edit can never move uv.lock.
         run: |
           set -euo pipefail
 
@@ -154,21 +159,7 @@ jobs:
             exit 0
           fi
 
-          git fetch --no-tags origin "$BASE_REF"
-          CHANGED=$(git diff --name-only "origin/$BASE_REF...HEAD")
-
-          PYPROJECT=0; LOCK=0
-          grep -qx 'pyproject.toml' <<<"$CHANGED" && PYPROJECT=1
-          grep -qx 'uv.lock' <<<"$CHANGED" && LOCK=1
-
-          if [[ "$PYPROJECT" -eq 1 && "$LOCK" -eq 0 ]]; then
-            echo "❌ pyproject.toml changed but uv.lock did not."
-            echo "   Run 'uv lock' and commit the resulting uv.lock."
-            echo "   CI installs with 'uv sync --frozen', so a stale lock fails the build anyway."
-            exit 1
-          fi
-
-          echo "✅ Lockfile state is consistent."
+          uv lock --check
         shell: bash
 
   env-docs:
