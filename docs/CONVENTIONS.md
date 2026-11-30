@@ -428,7 +428,8 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   `CI / Type check`, `CI / Tests`, `CI / Dependency audit (runtime)`,
   `CI / Integration (compose stack)`,
   `CI / Secret scan (gitleaks)`, `PR Checks / Branch name`,
-  `PR Checks / PR title (conventional commits)`, `PR Checks / Lockfile consistency`,
+  `PR Checks / PR title (conventional commits)`, `PR Checks / PR size`,
+  `PR Checks / Lockfile consistency`,
   `PR Checks / Env var documentation`, `CodeQL / Analyze (python)`,
   `Security / Dependency review`.
   **Bootstrap carve-out (G2 and G3).** Each Python name follows its own
