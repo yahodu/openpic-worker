@@ -1787,20 +1787,34 @@ def _present_trivy_ignore_files(root: Path) -> list[str]:
 
 
 def _mutate_workflow(text: str, old: str, new: str) -> str:
-    """Replace one known fragment of workflow text, for a negative control.
+    """Replace the one occurrence of a known fragment, for a negative control.
+
+    ``str.replace(old, new, 1)`` edits the *first* match, so a fragment that
+    occurs more than once silently mutates a different job than the one the
+    control names: the negative row then fails for the untouched job and the
+    acceptance calibration, which asserts a code is absent, passes vacuously.
+    The anchor must therefore be unique. A missing anchor and an ambiguous one
+    are reported with different messages so a maintainer can tell which repair
+    the control needs.
 
     Args:
         text: Workflow YAML as written.
-        old: The exact fragment the control mutates.
+        old: The exact fragment the control mutates; it must occur exactly once.
         new: The replacement that must make the predicate report a violation.
 
     Returns:
         The mutated workflow text.
 
     """
-    assert old in text, (
+    occurrences = text.count(old)
+    assert occurrences != 0, (
         f"the mutation target {old!r} is absent from the workflow, so this control "
         "would pass without proving that the predicate bites"
+    )
+    assert occurrences == 1, (
+        f"the mutation target {old!r} occurs {occurrences} times, so replacing the "
+        "first occurrence would mutate a different job than the one this control "
+        "names; anchor the control on a fragment only the tested job carries"
     )
     return text.replace(old, new, 1)
 
@@ -6617,4 +6631,86 @@ class TestPerNameMergeGate:
             "control: grouping on the bare name collapses the pair to one run, which is "
             "how a red 'CodeQL / Detect project layout' printed as the green "
             "'CI / Detect project layout' — the reason G2 keys on the qualified name"
+        )
+
+
+# --- Mutation control helper -------------------------------------------------
+
+#: Two jobs carrying the same job-level guard: the shape a later refactor of a
+#: shared condition produces, and the anchor a first-match mutation would edit
+#: in the wrong job.
+_TWO_JOB_WORKFLOW = (
+    "verify:\n"
+    "  if: needs.project.outputs.dockerfile == 'true'\n"
+    "build-image:\n"
+    "  if: needs.project.outputs.dockerfile == 'true'\n"
+)
+
+#: The one job-level guard the CD build may keep (conventions §9). The sample
+#: above repeats it verbatim, so the ambiguity there is a duplicate and not a
+#: look-alike.
+_SHARED_JOB_GUARD = "  if: needs.project.outputs.dockerfile == 'true'\n"
+
+#: What a control substitutes when it needs the named job to never run.
+_DISARMED_JOB_GUARD = "  if: ${{ false }}\n"
+
+
+class TestWorkflowMutationHelper:
+    """Pin the contract of ``_mutate_workflow`` itself (OP-153).
+
+    Every negative control in this module replaces one fragment of a shipped
+    workflow and then asserts on the code the predicate must report — or, for an
+    acceptance calibration, on the code it must not. ``str.replace(old, new, 1)``
+    edits the first match, so an anchor that occurs twice mutates an earlier job
+    than the one the control names: the negative row then reports the wrong
+    fault, and the calibration passes without the tested job ever changing. The
+    helper must refuse ambiguity instead of guessing, and must say which of the
+    two repairs — retarget the anchor, or make it the only copy — the control
+    needs.
+    """
+
+    def test_a_fragment_that_occurs_once_is_replaced(self) -> None:
+        """One occurrence: the replacement lands there and nowhere else."""
+        text = "verify:\n  if: gate\nbuild-image:\n  if: other\n"
+
+        mutated = _mutate_workflow(text, "  if: gate\n", _DISARMED_JOB_GUARD)
+
+        assert mutated == "verify:\n  if: ${{ false }}\nbuild-image:\n  if: other\n", (
+            "a unique anchor must be replaced in place and leave every other line "
+            f"alone, got:\n{mutated}"
+        )
+
+    def test_a_fragment_that_occurs_twice_is_refused_as_ambiguous(self) -> None:
+        """Two occurrences: the control fails, and not with the 'absent' diagnosis.
+
+        A duplicated job-level guard is exactly what a later refactor of the
+        Dockerfile gate produces. Replacing ``index 1`` would rewrite ``verify``
+        and leave ``build-image`` untouched, so the control proves nothing about
+        the job it names. The failure must name the occurrence count, which an
+        absent-anchor failure cannot, so the two repairs stay distinguishable.
+        """
+        with pytest.raises(AssertionError) as ambiguous:
+            _mutate_workflow(_TWO_JOB_WORKFLOW, _SHARED_JOB_GUARD, _DISARMED_JOB_GUARD)
+        with pytest.raises(AssertionError) as absent:
+            _mutate_workflow("verify:\n  if: other\n", _SHARED_JOB_GUARD, _DISARMED_JOB_GUARD)
+
+        ambiguous_message = str(ambiguous.value)
+
+        assert "2" in ambiguous_message, (
+            "an ambiguous anchor must report how many times it occurs (2 here), so a "
+            f"maintainer can tell 'duplicated' from 'missing', got: {ambiguous_message!r}"
+        )
+        assert ambiguous_message != str(absent.value), (
+            "a duplicated anchor and an absent anchor need different repairs, so the "
+            f"two failures must not read the same; both said {ambiguous_message!r}"
+        )
+
+    def test_a_fragment_that_is_absent_is_refused(self) -> None:
+        """Zero occurrences: the control still fails loudly instead of passing."""
+        with pytest.raises(AssertionError) as excinfo:
+            _mutate_workflow("verify:\n  if: other\n", _SHARED_JOB_GUARD, _DISARMED_JOB_GUARD)
+
+        assert "dockerfile == 'true'" in str(excinfo.value), (
+            "a missing anchor must fail the control and name the fragment it could not "
+            f"find, got: {str(excinfo.value)!r}"
         )
