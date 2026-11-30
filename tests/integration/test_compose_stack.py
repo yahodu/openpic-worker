@@ -14,6 +14,7 @@ import json
 import shutil
 import subprocess
 from collections.abc import Mapping
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -26,6 +27,22 @@ pytestmark = pytest.mark.integration
 BACKING_SERVICES = ("mongo", "redis", "redis-http", "minio")
 COMPOSE_TIMEOUT_SECONDS = 120
 WRITABLE_MOUNT_COUNT = 2
+# §9 names the two writable mounts, not just their number: the bounded spool and
+# the model cache. A count alone cannot tell them apart, so the pins below read
+# each resolved mount's container path. Neither directory has a `Settings` field
+# yet (OP-154 owns configuration), so the spool is matched by the basename the
+# contract names and the model cache by the spellings this repository documents
+# for it. When a `Settings` field for either path lands, replace the literal here
+# with that field's value: the pin must follow the implementation's single source
+# of truth rather than guess a second one.
+SPOOL_TARGET_BASENAME = "spool"
+# Accepted model-cache directory names: the two documented spellings
+# (`model-cache`, `model_cache`) and the Hugging Face hub layout's `models`
+# directory. A bare `cache`, `scratch` or `tmp` is rejected on purpose — §9 names
+# a *model* cache, and any other directory would make the sentence false. A new
+# spelling must be added here deliberately, together with the contract sentence
+# that introduces it.
+MODEL_CACHE_TARGET_BASENAMES = frozenset({"models", "model-cache", "model_cache"})
 
 
 def _compose_config(repo_root: Path) -> Mapping[str, object]:
@@ -147,4 +164,98 @@ def test_worker_service_is_hardened(repo_root: Path) -> None:
 
     assert isinstance(user, str) and user.split(":", 1)[0] not in {"", "0", "root"}, (
         f"the worker service must run as a non-root user, got {user!r}"
+    )
+
+
+def _built_service_name(services: Mapping[str, object]) -> str:
+    """Return the name of the single service that builds the worker image.
+
+    Args:
+        services: Resolved services table.
+
+    Returns:
+        The service key that declares ``build``.
+
+    """
+    built = [
+        name
+        for name, definition in services.items()
+        if isinstance(definition, Mapping) and "build" in definition
+    ]
+
+    assert len(built) == 1, f"exactly one service must build the worker image, found {built}"
+    return built[0]
+
+
+def _mount_targets(services: Mapping[str, object]) -> list[str]:
+    """Return the container path of every mount the worker service declares.
+
+    Args:
+        services: Resolved services table.
+
+    Returns:
+        One absolute container path per declared volume, in declaration order.
+
+    """
+    volumes = _service(services, _built_service_name(services)).get("volumes")
+
+    assert isinstance(volumes, list), "the worker service must declare its writable mounts"
+    targets: list[str] = []
+    for volume in volumes:
+        assert isinstance(volume, Mapping), f"each worker volume must be a mapping, got {volume!r}"
+        target = volume.get("target")
+
+        assert isinstance(target, str) and target.startswith("/"), (
+            f"each worker volume must resolve to an absolute container path, got {target!r}"
+        )
+        targets.append(target)
+
+    return targets
+
+
+def test_worker_mount_paths_are_distinct(repo_root: Path) -> None:
+    """The worker must not mount the same container path twice.
+
+    Two entries for one target would collapse into one mount at run time, so the
+    count of two would overstate what the container can write.
+    """
+    services = _services(_compose_config(repo_root))
+    targets = _mount_targets(services)
+
+    assert len(set(targets)) == len(targets), (
+        f"the worker mounts the same container path twice: {targets}"
+    )
+
+
+def test_worker_writable_mounts_include_the_spool(repo_root: Path) -> None:
+    """Exactly one writable mount must be the spool named by conventions §9."""
+    services = _services(_compose_config(repo_root))
+    targets = _mount_targets(services)
+    spool_targets = [
+        target for target in targets if PurePosixPath(target).name == SPOOL_TARGET_BASENAME
+    ]
+
+    assert len(spool_targets) == 1, (
+        f"exactly one worker mount must be the spool directory "
+        f"({SPOOL_TARGET_BASENAME!r}), got targets {targets}"
+    )
+
+
+def test_worker_writable_mounts_include_the_model_cache(repo_root: Path) -> None:
+    """Exactly one writable mount must be the model cache, not a second spool.
+
+    Accepted directory names are the two documented spellings plus the Hub
+    layout's ``models`` directory, listed in
+    ``MODEL_CACHE_TARGET_BASENAMES``; anything else (a scratch directory, a
+    second spool target) makes conventions §9's sentence false.
+    """
+    services = _services(_compose_config(repo_root))
+    targets = _mount_targets(services)
+    model_cache_targets = [
+        target for target in targets if PurePosixPath(target).name in MODEL_CACHE_TARGET_BASENAMES
+    ]
+
+    assert len(model_cache_targets) == 1, (
+        f"exactly one worker mount must be the model cache "
+        f"({', '.join(sorted(MODEL_CACHE_TARGET_BASENAMES))}), got targets {targets}"
     )

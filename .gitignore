@@ -14,6 +14,7 @@ venv/
 .coverage.*
 coverage.xml
 htmlcov/
+.worktrees/
 
 # Secrets and per-host configuration — never commit these.
 .env
