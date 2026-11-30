@@ -189,12 +189,47 @@ ABSENT_LOCKFILE_PATTERN = re.compile(r"(?:\[\s*!\s*-f\s+uv\.lock\s*\]|test\s+!\s
 
 #: Turning errexit back off: ``set +e`` (also ``set +eu``) and the long spelling
 #: ``set +o errexit``. Either one leaves a later command's status as the script's,
-#: so a stale lock reports green even though ``set -e`` appears above it.
-ERREXIT_DISABLE_PATTERN = re.compile(r"set\s+\+[a-z]*e|set\s+\+o\s+errexit")
+#: so a stale lock reports green even though ``set -e`` appears above it. The
+#: match is anchored to command position on a comment- and quote-free copy of the
+#: logical line (``_errexit_disablers``), so prose that merely mentions the rule —
+#: a trailing comment, a quoted ``echo`` — does not redden the guard.
+ERREXIT_DISABLE_PATTERN = re.compile(r"(?:^|[;&|({])\s*set\s+\+(?:[a-z]*e[a-z]*|o\s+errexit)\b")
+
+#: The handler statuses that turn a failing command into a green run: with ``set
+#: -e`` on, a failing command runs the ``ERR`` trap and the handler's own status
+#: becomes the script's, so a handler that reports success masks the failure.
+ERREXIT_ZERO_STATUS_HANDLER = re.compile(r"(?:exit\s+0|true|:|return\s+0)")
+
+#: ``trap`` in command position: at the start of a logical line or after one of
+#: ``;``, ``&&``, ``||``, ``|``, ``(`` or ``{``. A ``trap`` written as another
+#: command's argument (``echo trap``) installs no handler.
+TRAP_COMMAND_PATTERN = re.compile(r"(?:^|[;&|({])\s*trap\b")
+
+#: A one-line shell function definition, so a trap installed through a function
+#: name is judged by the status its body ends on.
+FUNCTION_DEFINITION_PATTERN = re.compile(
+    r"^(?:function\s+)?(?P<name>[A-Za-z_]\w*)\s*(?:\(\s*\))?\s*\{(?P<body>[^}]*)\}\s*$"
+)
 
 #: The name comparison the guard must no longer decide on: it cannot see whether
 #: a ``pyproject.toml`` edit touched a dependency.
 FILE_NAME_COMPARISON_FLAG = "--name-only"
+
+#: The shipped body of the step that decides the lock, as the matrix base.
+#: Shaped like ``.github/workflows/pr-checks.yml`` so a mutation row edits the
+#: command the job really runs: the bootstrap early exit, then the stand-alone
+#: staleness check. The rows read this text, never the file, so a mutated
+#: workflow reddens the real-tree pin alone instead of every row at once.
+_REFERENCE_LOCK_GUARD = (
+    "set -euo pipefail\n"
+    "\n"
+    "if [ ! -f uv.lock ]; then\n"
+    'echo "::notice::No uv.lock yet — skipping lockfile consistency check."\n'
+    "exit 0\n"
+    "fi\n"
+    "\n"
+    "uv lock --check"
+)
 
 #: A pyproject table no tool reads, so appending it cannot move the lock.
 #: The mirror of PR #33's lint-only edit, which `uv lock --check` accepts.
@@ -1374,6 +1409,175 @@ def _logical_command_lines(command: str) -> list[str]:
             continue
         pending = pending[:-1]
     return logical
+
+
+def _shell_quote_end(line: str, start: int) -> int:
+    r"""Return the index just past the quoted span that opens at ``start``.
+
+    A ``"…"`` span honours a backslash escape; a ``'…'`` span is literal. An
+    unterminated span runs to the end of the line, as the shell would consume it.
+
+    Args:
+        line: The logical command line.
+        start: The index of the opening quote.
+
+    Returns:
+        The index one past the closing quote, or ``len(line)`` when none closes.
+
+    """
+    quote = line[start]
+    index = start + 1
+    while index < len(line):
+        if quote == '"' and line[index] == "\\":
+            index += 2
+            continue
+        if line[index] == quote:
+            return index + 1
+        index += 1
+    return len(line)
+
+
+def _shell_code(line: str) -> str:
+    r"""Blank the comment and the quoted spans of one logical shell line.
+
+    A ``#`` that starts a word opens a comment, so the rest of the line is prose
+    the shell never runs; a quoted span is one argument, so a command word inside
+    it is never executed. Both are replaced by spaces of the same width, keeping
+    every surviving character at its original index so a caller can slice the
+    line as written at a match position.
+
+    Args:
+        line: One logical command line, comment and quotes still attached.
+
+    Returns:
+        A line of the same width, with comments and quoted spans blanked.
+
+    """
+    code = list(line)
+    index = 0
+    while index < len(line):
+        if line[index] == "\\":
+            code[index] = " "
+            if index + 1 < len(line):
+                code[index + 1] = " "
+            index += 2
+            continue
+        if line[index] in _QUOTE_CHARACTERS:
+            end = _shell_quote_end(line, index)
+            code[index:end] = " " * (end - index)
+            index = end
+            continue
+        index += 1
+    text = "".join(code)
+    for position, character in enumerate(text):
+        if character == "#" and (position == 0 or text[position - 1].isspace()):
+            return text[:position]
+    return text
+
+
+def _stale_lock_swallowers(script: str) -> list[str]:
+    r"""Return the logical lines that hand the staleness exit status to another command.
+
+    The shell runs one command per logical line, so a backslash continuation is
+    folded first: ``uv lock --check \`` on one line and ``|| echo ok`` on the next
+    are one absorbed command, which a physical-line reader reports as two
+    harmless halves.
+
+    Args:
+        script: A step's run body.
+
+    Returns:
+        The offending logical lines, as written.
+
+    """
+    return [
+        line
+        for line in _logical_command_lines(script)
+        if STALE_LOCK_CHECK_PATTERN.search(line) and STALE_LOCK_SWALLOW_PATTERN.search(line)
+    ]
+
+
+def _errexit_disablers(script: str) -> list[str]:
+    r"""Return the logical lines that turn errexit off in command position.
+
+    The rule is positional, not a spelling list: ``set +…`` only counts where the
+    shell runs it — at the start of a logical line or after ``;``, ``&&``,
+    ``||``, ``|``, ``(`` or ``{``. Comments and quoted spans are blanked first,
+    so prose that merely mentions the rule does not redden the guard, and a
+    backslash continuation is folded first, so ``set \`` followed by ``+e`` is
+    the command it becomes.
+
+    Args:
+        script: A step's run body.
+
+    Returns:
+        The offending logical lines, as written.
+
+    """
+    return [
+        line
+        for line in _logical_command_lines(script)
+        if ERREXIT_DISABLE_PATTERN.search(_shell_code(line))
+    ]
+
+
+def _zero_status_functions(logical: list[str]) -> set[str]:
+    """Return the one-line functions whose last command reports success.
+
+    Args:
+        logical: The script's logical command lines.
+
+    Returns:
+        The function names a zero-status ``ERR`` trap can name as its handler.
+
+    """
+    names: set[str] = set()
+    for line in logical:
+        definition = FUNCTION_DEFINITION_PATTERN.match(line.strip())
+        if definition is None:
+            continue
+        body = [
+            part.strip() for part in re.split(r"[;\n]", definition.group("body")) if part.strip()
+        ]
+        if body and ERREXIT_ZERO_STATUS_HANDLER.fullmatch(body[-1]):
+            names.add(definition.group("name"))
+    return names
+
+
+def _errexit_maskers(script: str) -> list[str]:
+    """Return the logical lines that install an ``ERR`` trap reporting success.
+
+    With ``set -e`` on, a failing command runs the ``ERR`` trap, and the
+    handler's own status becomes the script's. A handler that ends in ``exit 0``,
+    ``true``, ``:`` or ``return 0`` — written inline or as the name of a one-line
+    function that does the same — therefore turns a stale lock into a green run
+    without ever touching errexit.
+
+    Args:
+        script: A step's run body.
+
+    Returns:
+        The offending logical lines, as written.
+
+    """
+    logical = _logical_command_lines(script)
+    zero_status = _zero_status_functions(logical)
+    maskers: list[str] = []
+    for line in logical:
+        installation = TRAP_COMMAND_PATTERN.search(_shell_code(line))
+        if installation is None:
+            continue
+        try:
+            words = shlex.split(line[installation.end() - len("trap") :])
+        except ValueError:
+            # An unbalanced quote is not a handler this rule can judge.
+            continue
+        if "ERR" not in words[1:]:
+            continue
+        handler = next((word for word in words[1:] if word != "--"), "")
+        if ERREXIT_ZERO_STATUS_HANDLER.fullmatch(handler) or handler in zero_status:
+            maskers.append(line)
+    return maskers
 
 
 def _absorber_operator(command: str) -> str | None:
@@ -2892,6 +3096,24 @@ def _job_scripts(block: list[str]) -> list[str]:
     return _workflow_commands("\n".join(block))
 
 
+def _lockfile_guard_offenders(script: str) -> dict[str, list[str]]:
+    """Return every way a lockfile-guard body hands a stale lock a green run.
+
+    Args:
+        script: A step's run body, already parsed.
+
+    Returns:
+        The broken properties, keyed by name; empty when the body is intact.
+
+    """
+    offenders = {
+        "swallow": _stale_lock_swallowers(script),
+        "errexit-masker": _errexit_maskers(script),
+        "errexit-disable": _errexit_disablers(script),
+    }
+    return {name: lines for name, lines in offenders.items() if lines}
+
+
 def _job_accepts_failure(block: list[str]) -> bool:
     """Report whether any line of the job declares ``continue-on-error``.
 
@@ -3906,7 +4128,7 @@ class TestContinuousIntegration:
 
 
 class TestLockfileConsistencyGuard:
-    """U11 — the lockfile guard judges the lock, not the files that changed.
+    r"""U11 — the lockfile guard judges the lock, not the files that changed.
 
     ``PR Checks / Lockfile consistency`` is a G3 gating name (conventions §10.1),
     so a false positive blocks every merge. It used to redden on any
@@ -3922,6 +4144,18 @@ class TestLockfileConsistencyGuard:
     ``continue-on-error`` expression rather than the literal ``true``. The pins
     below therefore judge the job block itself — its reachability and its failure
     mode — not just the file's trigger and one swallow spelling.
+
+    Three residual shapes of the same class survived that rule. A backslash
+    continuation hides the check from a physical-line reader while the shell runs
+    one absorbed command, so every rule below reads ``_logical_command_lines``. An
+    ``ERR`` trap whose handler exits 0 replaces errexit's failing status, so a
+    masking trap is refused although ``set -e`` is still written above it. And an
+    unanchored ``set +e`` search reddened a maintainer's own comment, so the
+    disablement is read only in command position, after comments and quoted spans
+    are blanked; a backslash-split ``set \\`` / ``+e`` is folded first and is
+    therefore refused rather than left as an accepted residual. One shape stays
+    out of scope: a masking handler installed through a variable
+    (``trap "$H" ERR``) cannot be resolved without a shell, so it is not judged.
     """
 
     def test_the_guard_is_a_gating_job_on_pull_requests(self, repo_root: Path) -> None:
@@ -4057,17 +4291,13 @@ class TestLockfileConsistencyGuard:
             "(not 'true', not '${{ true }}', not an interpolated value): a dependency "
             "edit without a re-lock has to redden the gating name"
         )
-        swallowing = [
-            line
-            for script in invoking
-            for line in _command_lines(script)
-            if STALE_LOCK_CHECK_PATTERN.search(line) and STALE_LOCK_SWALLOW_PATTERN.search(line)
-        ]
+        swallowing = [line for script in invoking for line in _stale_lock_swallowers(script)]
 
         assert swallowing == [], (
             "the staleness check must stand as its own command: sharing its line with "
             "'||', '|', '&&', ';', '&' or an 'if'/'!' inversion hands the exit status to "
-            f"another command, so a stale lock reports green; offending lines: {swallowing}"
+            "another command, so a stale lock reports green; a backslash continuation is "
+            f"folded first, because the shell runs the joined line; offending lines: {swallowing}"
         )
         missing_errexit = [
             script for script in invoking if not re.search(r"set\s+-[a-z]*e", script)
@@ -4077,18 +4307,117 @@ class TestLockfileConsistencyGuard:
             "the script that runs 'uv lock --check' must stop on its failure "
             f"('set -euo pipefail'); it does not: {missing_errexit}"
         )
-        disabled_errexit = [
-            (script, line)
-            for script in invoking
-            for line in _command_lines(script)
-            if ERREXIT_DISABLE_PATTERN.search(line)
-        ]
+        disabled_errexit = [line for script in invoking for line in _errexit_disablers(script)]
 
         assert disabled_errexit == [], (
             "the script that runs 'uv lock --check' must never turn errexit off: "
             "'set +e' (or 'set +o errexit') hands the exit status to whatever command "
             "runs next, so a stale lock reports green even though 'set -e' appears "
             f"earlier in the same script; offending lines: {disabled_errexit}"
+        )
+        masking_errexit = [line for script in invoking for line in _errexit_maskers(script)]
+
+        assert masking_errexit == [], (
+            "the script that runs 'uv lock --check' must not install an 'ERR' trap whose "
+            "handler reports success ('trap \\'exit 0\\' ERR', or a function that does the "
+            "same): with 'set -e' on, a failing command runs the handler and the handler's "
+            "own status becomes the script's, so a stale lock reports green without "
+            f"errexit ever being turned off; offending lines: {masking_errexit}"
+        )
+
+    @pytest.mark.parametrize(
+        ("anchor", "mutation", "pin"),
+        [
+            ("uv lock --check", "uv lock --check || echo ok", "swallow"),
+            ("uv lock --check", "uv lock --check \\\n  || echo ok", "swallow"),
+            ("set -euo pipefail\n", "set -euo pipefail\ntrap 'exit 0' ERR\n", "errexit-masker"),
+            ("set -euo pipefail\n", 'set -euo pipefail\ntrap "exit 0" ERR\n', "errexit-masker"),
+            ("set -euo pipefail\n", "set -euo pipefail\ntrap true ERR\n", "errexit-masker"),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nhexit() { exit 0; }\ntrap hexit ERR\n",
+                "errexit-masker",
+            ),
+            ("uv lock --check", "set +e\nuv lock --check", "errexit-disable"),
+            ("uv lock --check", "set +eu\nuv lock --check", "errexit-disable"),
+            ("uv lock --check", "set +o errexit\nuv lock --check", "errexit-disable"),
+            ("uv lock --check", "( set +e; true )\nuv lock --check", "errexit-disable"),
+            ("uv lock --check", "true && set +e\nuv lock --check", "errexit-disable"),
+            ("uv lock --check", "set \\\n  +e\nuv lock --check", "errexit-disable"),
+        ],
+        ids=[
+            "swallow-physical-or",
+            "swallow-backslash-continuation",
+            "errexit-trap-single-quoted-exit-0",
+            "errexit-trap-double-quoted-exit-0",
+            "errexit-trap-bare-true",
+            "errexit-trap-function-hook",
+            "errexit-disable-set-plus-e",
+            "errexit-disable-set-plus-eu",
+            "errexit-disable-set-plus-o-errexit",
+            "errexit-disable-inside-parentheses",
+            "errexit-disable-after-and-and",
+            "errexit-disable-split-by-backslash",
+        ],
+    )
+    def test_a_mutated_guard_body_reddens_exactly_one_property(
+        self, anchor: str, mutation: str, pin: str
+    ) -> None:
+        """Each shape must redden its own pin and leave the other two green.
+
+        The base is the shipped body's shape, so a row pins the command the job
+        really runs; the anchor must occur exactly once in it, so a row cannot
+        silently edit a body it was not measured against.
+        """
+        assert _REFERENCE_LOCK_GUARD.count(anchor) == 1, (
+            f"the mutation anchor {anchor!r} must occur exactly once in the reference "
+            f"body, or the row does not measure what it names; the body is: "
+            f"{_REFERENCE_LOCK_GUARD!r}"
+        )
+
+        offenders = _lockfile_guard_offenders(_REFERENCE_LOCK_GUARD.replace(anchor, mutation))
+
+        assert sorted(offenders) == [pin], (
+            f"the mutation {mutation!r} must redden only the {pin!r} pin; "
+            f"offending properties: {offenders}"
+        )
+
+    @pytest.mark.parametrize(
+        ("anchor", "mutation"),
+        [
+            ("uv lock --check", 'uv lock --check  # errexit stays on: never "set +e"'),
+            ("uv lock --check", "# set +e is forbidden\nuv lock --check"),
+            ("uv lock --check", 'echo "never set +e"\nuv lock --check'),
+            ("uv lock --check", 'uv lock --check\necho "lock OK"'),
+        ],
+        ids=[
+            "trailing-inline-comment",
+            "comment-line-of-its-own",
+            "quoted-echo",
+            "trailing-echo-after-the-check",
+        ],
+    )
+    def test_a_mention_of_errexit_disablement_reddens_no_property(
+        self, anchor: str, mutation: str
+    ) -> None:
+        """Prose that names the rule must not be read as the rule itself.
+
+        A maintainer documents the rule in a trailing comment or a quoted
+        ``echo``; the check still stands as its own command, so every property
+        must stay green. A trailing ``echo "lock OK"`` is green too, because the
+        pin forbids requiring the staleness check to be the last command.
+        """
+        assert _REFERENCE_LOCK_GUARD.count(anchor) == 1, (
+            f"the mutation anchor {anchor!r} must occur exactly once in the reference "
+            f"body, or the row does not measure what it names; the body is: "
+            f"{_REFERENCE_LOCK_GUARD!r}"
+        )
+
+        offenders = _lockfile_guard_offenders(_REFERENCE_LOCK_GUARD.replace(anchor, mutation))
+
+        assert offenders == {}, (
+            f"the mutation {mutation!r} is a legitimate edit that mentions the rule, "
+            f"so it must redden no property; offending properties: {offenders}"
         )
 
     def test_the_guard_never_relocks_the_project(self, repo_root: Path) -> None:
