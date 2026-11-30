@@ -29,13 +29,17 @@ shape that hides a service again fails loudly instead of passing silently.
 A credential may be written in any shape compose accepts without committing a
 value: a bare mapping interpolation (``KEY: ${NAME}`` or the unbraced
 ``KEY: $NAME``), the same value in YAML quotes (quoting is a no-op, compose
-interpolates the parsed scalar), a quoted key (``"KEY": ${NAME}``), a block list
+interpolates the parsed scalar), the same value behind one YAML anchor or tag
+token (``&a "${NAME}"``, ``!!str "${NAME}"``), which decorates the node and
+leaves compose interpolating what follows it, a quoted key
+(``"KEY": ${NAME}``), a block list
 entry (``- KEY``, quoted or not), which passes the shell environment through, an
 interpolation whose ``:-`` default is empty (``${NAME:-}``, which compose
 resolves to ``""``), or a flow mapping (``environment: {KEY: value, …}``),
 whether it fits on one line, spans several, quotes its keys or carries a
 trailing comment. A shape that *does* commit a value — a ``:-`` default that
-supplies one, or a literal — is an offender. ``.env.example``
+supplies one, or a literal, with or without an anchor or tag token in front of
+it — is an offender. ``.env.example``
 is stricter than a sentinel word: its values are empty or one
 ``<angle-bracketed>`` token once compose's env parser has stripped one matching
 quote pair and an unquoted `` #…`` comment, because ``example-password-2026``
@@ -94,6 +98,13 @@ BARE_INTERPOLATION = re.compile(r"\$(?:\{[A-Z][A-Z0-9_]*\}|[A-Z][A-Z0-9_]*)")
 #: ``${NAME-}``). Compose substitutes ``""``, exactly as it does for a variable
 #: that is not set, so the shape writes no value of its own.
 EMPTY_DEFAULT_INTERPOLATION = re.compile(r"\$\{[A-Z][A-Z0-9_]*(?::?-)\}")
+
+#: One leading YAML node property on a value: an anchor (``&name``) or a tag
+#: (``!!str``, ``!foo``), followed by the value the token applies to. Compose
+#: parses the property away and interpolates the rest, so the token itself
+#: writes nothing; only the first one is recognised, because a second token is
+#: not a shape this pin claims to read.
+LEADING_NODE_PROPERTY = re.compile(r"(?P<property>[&!][^\s]*)\s+(?P<value>.*)", re.DOTALL)
 
 #: An immutable image reference: a lowercase 64-hex digest at the end of the name.
 IMMUTABLE_IMAGE_SUFFIX = re.compile(r"@sha256:[0-9a-f]{64}$")
@@ -462,6 +473,29 @@ def _is_bare_interpolation(value: str) -> bool:
     return BARE_INTERPOLATION.fullmatch(_unquote(value.strip())) is not None
 
 
+def _peel_node_property(value: str) -> str:
+    """Strip one leading YAML anchor or tag token from a written value.
+
+    ``SRH_TOKEN: &a "${NAME}"`` and ``SRH_TOKEN: !!str "${NAME}"`` are the same
+    scalar to YAML: the anchor or tag decorates the node, it is not part of its
+    content, so compose interpolates the token that follows it. Only one token
+    is peeled, because a second one is not a shape this pin reads and its
+    presence must stay visible to the caller.
+
+    Args:
+        value: The value as written after ``:`` or ``=``.
+
+    Returns:
+        The value without its leading anchor or tag token; unchanged when the
+        value carries none.
+
+    """
+    match = LEADING_NODE_PROPERTY.match(value.strip())
+    if match is None:
+        return value.strip()
+    return cast("str", match.group("value")).strip()
+
+
 def _writes_no_value(value: str) -> bool:
     """Report whether a written value commits nothing of its own.
 
@@ -470,17 +504,26 @@ def _writes_no_value(value: str) -> bool:
     as "no default", so neither shape can seed a working credential. Any other
     default, and any literal, supplies a value.
 
+    The value may carry one leading YAML anchor (``&a``) or tag (``!!str``,
+    ``!foo``) token. That token decorates the node rather than contributing to
+    its content, so compose resolves ``SRH_TOKEN: &a "${NAME}"`` to ``""``
+    exactly as it does the undecorated form. One token is peeled before the
+    value is judged, and only one: a default or a literal behind the token is
+    still an offender, because compose resolves that too.
+
     Args:
         value: The value as written after ``:`` or ``=``.
 
     Returns:
         True when the value is one bare interpolation or one interpolation whose
-        ``:-``/``-`` fallback is empty.
+        ``:-``/``-`` fallback is empty, with at most one anchor or tag token in
+        front of it.
 
     """
-    if _is_bare_interpolation(value):
+    scalar = _peel_node_property(value)
+    if _is_bare_interpolation(scalar):
         return True
-    return EMPTY_DEFAULT_INTERPOLATION.fullmatch(_unquote(value.strip())) is not None
+    return EMPTY_DEFAULT_INTERPOLATION.fullmatch(_unquote(scalar)) is not None
 
 
 def _credential_report(text: str) -> tuple[list[str], list[str]]:
@@ -906,6 +949,46 @@ CREDENTIAL_FREE_SHAPES = (
         ),
         id="multi-line-flow-mapping",
     ),
+    pytest.param(
+        _compose_document(
+            (
+                'SRH_TOKEN: &a "${UPSTASH_REDIS_REST_TOKEN}"',
+                'MINIO_ROOT_USER: &b "${MINIO_ROOT_USER}"',
+                'MINIO_ROOT_PASSWORD: &c "${MINIO_ROOT_PASSWORD}"',
+            )
+        ),
+        id="anchor-tokens-on-the-values",
+    ),
+    pytest.param(
+        _compose_document(
+            (
+                'SRH_TOKEN: !!str "${UPSTASH_REDIS_REST_TOKEN}"',
+                'MINIO_ROOT_USER: !!str "${MINIO_ROOT_USER}"',
+                'MINIO_ROOT_PASSWORD: !!str "${MINIO_ROOT_PASSWORD}"',
+            )
+        ),
+        id="tag-tokens-on-the-values",
+    ),
+    pytest.param(
+        _compose_document(
+            (
+                'SRH_TOKEN: !foo "${UPSTASH_REDIS_REST_TOKEN}"',
+                'MINIO_ROOT_USER: !foo "${MINIO_ROOT_USER}"',
+                'MINIO_ROOT_PASSWORD: !foo "${MINIO_ROOT_PASSWORD}"',
+            )
+        ),
+        id="local-tag-tokens-on-the-values",
+    ),
+    pytest.param(
+        _compose_document_with_flow_environment(
+            (
+                'SRH_TOKEN: &a "${UPSTASH_REDIS_REST_TOKEN}"',
+                'MINIO_ROOT_USER: &b "${MINIO_ROOT_USER}"',
+                'MINIO_ROOT_PASSWORD: &c "${MINIO_ROOT_PASSWORD}"',
+            )
+        ),
+        id="flow-mapping-with-anchored-values",
+    ),
 )
 
 
@@ -1039,9 +1122,10 @@ def test_a_credential_free_shape_is_accepted(document: str) -> None:
     """A shape that names every credential and writes no value is accepted.
 
     Compose reads each of these as the same empty interpolation: a quoted key, a
-    quoted value, a comment after the flow mapping's closing brace, a flow
-    mapping spread over several lines, and an empty ``:-`` default. Reporting one
-    of them as a missing credential would pin a shape the file does pass.
+    quoted value, a value behind one anchor or tag token, a comment after the
+    flow mapping's closing brace, a flow mapping spread over several lines, and
+    an empty ``:-`` default. Reporting one of them as a missing credential would
+    pin a shape the file does pass.
     """
     assert _credential_report(document) == ([], [])
 
@@ -1134,6 +1218,26 @@ def test_a_credential_free_shape_resolves_to_no_value(document: str, tmp_path: P
             'SRH_TOKEN: "${UPSTASH_REDIS_REST_TOKEN:-dev-token}"',
             ([], ['SRH_TOKEN: "${UPSTASH_REDIS_REST_TOKEN:-dev-token}"']),
             id="quoted-mapping-default",
+        ),
+        pytest.param(
+            'SRH_TOKEN: &a "${UPSTASH_REDIS_REST_TOKEN:-}"',
+            ([], []),
+            id="anchor-empty-default",
+        ),
+        pytest.param(
+            'SRH_TOKEN: &a "hunter2"',
+            ([], ['SRH_TOKEN: &a "hunter2"']),
+            id="anchor-literal",
+        ),
+        pytest.param(
+            'SRH_TOKEN: !!str "hunter2"',
+            ([], ['SRH_TOKEN: !!str "hunter2"']),
+            id="tag-literal",
+        ),
+        pytest.param(
+            'SRH_TOKEN: &a "${UPSTASH_REDIS_REST_TOKEN:-dev-token}"',
+            ([], ['SRH_TOKEN: &a "${UPSTASH_REDIS_REST_TOKEN:-dev-token}"']),
+            id="anchor-non-empty-default",
         ),
     ],
 )
