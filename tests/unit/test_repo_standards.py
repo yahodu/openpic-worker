@@ -455,6 +455,11 @@ _JOB_KEY = re.compile(
 #: The YAML markers that introduce a block scalar rather than an inline value.
 _BLOCK_SCALAR_MARKERS = frozenset({"|", "|-", "|+", ">", ">-", ">+"})
 
+#: The block scalar markers that fold their lines: a ``>`` scalar joins consecutive
+#: lines with one space, so the engine hands the shell one command, while ``|``
+#: keeps every newline.
+_FOLDED_SCALAR_MARKERS = frozenset({">", ">-", ">+"})
+
 #: One ``github.event_name`` comparison inside a job-level ``if:`` expression.
 _EVENT_NAME_COMPARISON = re.compile(
     r"github\.event_name\s*(?P<operator>==|!=)\s*['\"]?(?P<event>[A-Za-z_][A-Za-z0-9_]*)['\"]?"
@@ -1157,12 +1162,46 @@ def _job_environment(body: list[str]) -> dict[str, str]:
     return environment
 
 
+def _fold_scalar_lines(lines: list[str]) -> str:
+    r"""Join a folded ``>`` scalar's lines the way YAML folds them.
+
+    In a ``>`` block, consecutive non-empty lines are one paragraph and the engine
+    hands the shell one line with a single space between them, so a prefix written
+    on the line above an invocation still prefixes it. A blank line ends the
+    paragraph and the next one starts on a new line, so two paragraphs stay two
+    commands. The lines arrive stripped and comment-free, exactly as
+    ``_parse_step`` collected them, so the fold never sees a source comment.
+
+    Args:
+        lines: The run body's physical lines, an empty entry for a blank line.
+
+    Returns:
+        The body after folding, paragraphs separated by a newline.
+
+    """
+    paragraphs: list[str] = []
+    current: list[str] = []
+    for line in lines:
+        if line:
+            current.append(line)
+            continue
+        if current:
+            paragraphs.append(" ".join(current))
+            current = []
+    if current:
+        paragraphs.append(" ".join(current))
+    return "\n".join(paragraphs)
+
+
 def _parse_step(position: int, lines: list[str]) -> _WorkflowStep:
     """Parse one step of a ``steps:`` sequence.
 
     The first line arrives already stripped of ``- `` and every continuation line
     is dedented by the step's own indentation, so a key at relative indentation 0
     belongs to the step and anything deeper belongs to that key's block.
+
+    A ``>`` run body is folded here, because the engine joins its lines into one
+    command; a ``|`` body keeps its newlines.
 
     Args:
         position: Zero-based position of the step in the sequence.
@@ -1175,6 +1214,7 @@ def _parse_step(position: int, lines: list[str]) -> _WorkflowStep:
     scalars: dict[str, str] = {}
     blocks: dict[str, list[str]] = {"env": [], "with": []}
     command_lines: list[str] = []
+    folded = False
     mode: str | None = None
     for line in lines:
         stripped = line.strip()
@@ -1192,6 +1232,7 @@ def _parse_step(position: int, lines: list[str]) -> _WorkflowStep:
             mode = key
             if key == "run":
                 command_lines = [] if value in _BLOCK_SCALAR_MARKERS else [value]
+                folded = value in _FOLDED_SCALAR_MARKERS
             elif key in blocks:
                 blocks[key] = []
             else:
@@ -1201,12 +1242,13 @@ def _parse_step(position: int, lines: list[str]) -> _WorkflowStep:
             command_lines.append(stripped)
         elif mode in blocks:
             blocks[mode].append(stripped)
+    command = _fold_scalar_lines(command_lines) if folded else "\n".join(command_lines)
     return _WorkflowStep(
         position=position,
         name=scalars.get("name"),
         condition=scalars.get("if"),
         uses=scalars.get("uses"),
-        run="\n".join(command_lines).strip(),
+        run=command.strip(),
         continue_on_error=scalars.get("continue-on-error"),
         environment=_mapping_entries(blocks["env"]),
         identifier=scalars.get("id"),
@@ -1308,8 +1350,10 @@ def _logical_command_lines(command: str) -> list[str]:
     A trailing backslash joins its line to the next one, so ``true || \`` and the
     invocation below it are one command and a prefix before them applies to the
     scan. The join drops the backslash and keeps both halves as written, because
-    the shell removes only the backslash-newline pair. A backslash with no line
-    after it is kept, so an unterminated arm reads exactly as it is written.
+    the shell removes only the backslash-newline pair. A run of two backslashes is
+    one escaped backslash, so an even run ends the line: only an odd run continues
+    it, because the last backslash is the pair the shell removes. A backslash with
+    no line after it is kept, so an unterminated arm reads exactly as it is written.
 
     Args:
         command: The run body.
@@ -1323,7 +1367,8 @@ def _logical_command_lines(command: str) -> list[str]:
     pending = ""
     for position, line in enumerate(physical):
         pending += line
-        if not pending.endswith("\\") or position == len(physical) - 1:
+        escapes = len(line) - len(line.rstrip("\\"))
+        if escapes % 2 == 0 or position == len(physical) - 1:
             logical.append(pending)
             pending = ""
             continue
