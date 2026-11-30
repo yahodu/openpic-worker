@@ -43,7 +43,12 @@ resolves to ``""``), or a flow mapping (``environment: {KEY: value, …}``),
 whether it fits on one line, spans several, quotes its keys or carries a
 trailing comment. A shape that *does* commit a value — a ``:-`` default that
 supplies one, or a non-empty literal, with or without an anchor or tag token in
-front of it — is an offender. ``.env.example``
+front of it — is an offender. Two shapes are read past the key's own line: a
+token glued to text (``KEY: &a:hunter2``, which compose reads as the anchor
+``&a`` in front of ``:hunter2``) is that literal rather than a token-only value,
+and a value continued on a following, more-indented line is the folded scalar
+compose commits, so a literal below the key is an offender while a continuation
+that interpolates stays a pass-through. ``.env.example``
 is stricter than a sentinel word: its values are empty or one
 ``<angle-bracketed>`` token once compose's env parser has stripped one matching
 quote pair and an unquoted `` #…`` comment, because ``example-password-2026``
@@ -110,11 +115,19 @@ EMPTY_DEFAULT_INTERPOLATION = re.compile(r"\$\{[A-Z][A-Z0-9_]*(?::?-)\}")
 #: order, so the caller peels tokens until none is left rather than assuming one.
 LEADING_NODE_PROPERTY = re.compile(r"(?P<property>[&!][^\s]*)\s+(?P<value>.*)", re.DOTALL)
 
+#: One anchor (``&a``) or tag (``!!str``, ``!foo``) token on its own. An anchor
+#: name ends at whitespace or at the ``:`` indicator, exactly as compose ends it,
+#: so ``&a:hunter2`` is the token ``&a`` in front of the value ``:hunter2``. A
+#: tag suffix may carry colons and equals signs, so a tag ends at whitespace
+#: only; the verbatim ``!<…>`` tag ends at its ``>``.
+NODE_PROPERTY_PATTERN = r"(?:!<[^<>]*>|![^\s]*|&[^\s:]*)"
+
 #: A written value that is nothing but YAML node properties: one or more anchor
-#: (``&a``) or tag (``!!str``, ``!foo``) tokens with no node behind them. Compose
-#: resolves such a value to ``""`` or to null, so it writes no credential; the
-#: same fail-closed pass-through a bare ``KEY:`` gets.
-NODE_PROPERTY_ONLY = re.compile(r"[&!]\S*(?:\s+[&!]\S*)*")
+#: (``&a``) or tag (``!!str``, ``!foo``) tokens with no node behind them and no
+#: text glued to a token. Compose resolves such a value to ``""`` or to null, so
+#: it writes no credential; the same fail-closed pass-through a bare ``KEY:``
+#: gets.
+NODE_PROPERTY_ONLY = re.compile(rf"{NODE_PROPERTY_PATTERN}(?:\s+{NODE_PROPERTY_PATTERN})*")
 
 #: One anchor definition written on a single line: the ``&name`` token and the node
 #: it decorates. The name has to end at whitespace or the line end, so a token
@@ -422,6 +435,11 @@ def _compose_environment_assignments(text: str) -> list[tuple[str, str]]:
     offender exactly as that literal would be, while a value that is only those
     tokens (``SRH_TOKEN: !reset``) has no node behind it and writes nothing.
 
+    A block mapping entry's value is folded the way YAML folds it: a following
+    line indented deeper than the key, and not a mapping entry of its own,
+    continues the scalar, so ``KEY:`` with ``"literal"`` below it is read as that
+    literal, and a token-only value continues in whatever follows the tokens.
+
     Args:
         text: Contents of ``docker-compose.yml``.
 
@@ -457,6 +475,7 @@ def _compose_environment_assignments(text: str) -> list[tuple[str, str]]:
         entry = _COMPOSE_MAPPING_ENTRY.match(line)
         if entry is not None:
             value = _INLINE_COMMENT.sub("", entry.group("value") or "").strip()
+            value, index = _fold_continuation(value, lines, index, len(line) - len(line.lstrip()))
             assignments.append((_unquote(entry.group("key")), value))
             continue
         item = _COMPOSE_LIST_ITEM.match(line)
@@ -469,6 +488,41 @@ def _compose_environment_assignments(text: str) -> list[tuple[str, str]]:
         written = _INLINE_COMMENT.sub("", value).strip() if separator == "=" else ""
         assignments.append((key, written))
     return assignments
+
+
+def _fold_continuation(
+    value: str, lines: Sequence[str], index: int, indent: int
+) -> tuple[str, int]:
+    """Fold a value continued on the following, more-indented lines.
+
+    YAML folds a line indented deeper than its key into the scalar that key
+    writes, so a credential written as ``KEY:`` — or behind anchor or tag tokens
+    — with its value on the next line commits that value. The continuation runs
+    while the lines stay deeper than the key and are not mapping entries of
+    their own; a blank or comment line between the two is skipped.
+
+    Args:
+        value: The value written on the key's own line.
+        lines: The file's lines.
+        index: Position of the first line after the key's line.
+        indent: The key line's indentation.
+
+    Returns:
+        The folded value and the position of the first line not folded in.
+
+    """
+    while index < len(lines):
+        candidate = lines[index].rstrip()
+        if not candidate.strip() or candidate.lstrip().startswith("#"):
+            index += 1
+            continue
+        if len(candidate) - len(candidate.lstrip()) <= indent:
+            break
+        if _COMPOSE_MAPPING_ENTRY.match(candidate) is not None:
+            break
+        value = f"{value} {_INLINE_COMMENT.sub('', candidate.strip()).strip()}".strip()
+        index += 1
+    return value, index
 
 
 def _unquote(value: str) -> str:
@@ -546,9 +600,13 @@ def _writes_no_value(value: str) -> bool:
     rather than contributing to its content, so compose resolves
     ``SRH_TOKEN: !!str &a "${NAME}"`` to ``""`` exactly as it does the
     undecorated form. A value that is *only* such tokens — ``SRH_TOKEN: &a``,
-    ``SRH_TOKEN: !!str`` — has no node behind them and writes nothing either.
-    What is behind the tokens is still judged on its own, because compose
-    resolves a default or a literal there too.
+    ``SRH_TOKEN: !!str`` — has no node behind them and writes nothing either. A
+    token ends where compose ends it: an anchor name at whitespace or at a ``:``,
+    a tag at whitespace (the verbatim ``!<…>`` tag at its ``>``). So
+    ``SRH_TOKEN: &a:hunter2`` is the token ``&a`` in front of the value
+    ``:hunter2`` and writes a literal rather than nothing. What is behind the
+    tokens is still judged on its own, because compose resolves a default or a
+    literal there too.
 
     An alias (``KEY: *tok``) never reaches this predicate as an alias: the caller
     resolves it to the node its anchor defines, so an alias is judged exactly as
