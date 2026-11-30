@@ -73,10 +73,10 @@ probe finds a Python project.
   anything else. Re-enable default setup only if you delete `codeql.yml`;
   running both duplicates every alert.
 - **Dependabot security updates** are enabled; `dependabot.yml` adds the
-  version-update PRs on top. Its `pip` and `docker` blocks are commented out
-  because an ecosystem with no manifest is a *scheduled error* on the
-  Dependabot page, not a no-op. Uncomment them when `pyproject.toml` and the
-  `Dockerfile` land — Dependabot will not add them back by itself.
+  version-update PRs on top. All three update ecosystems are active — `uv`
+  (root `uv.lock`), `docker` (root `Dockerfile`) and `github-actions` —
+  because each names a manifest that exists, so the "no files found"
+  *scheduled error* cannot fire.
 
 
 ## GitHub-hosted runners have no GPU

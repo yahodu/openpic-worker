@@ -14,6 +14,8 @@ so the standard can be specified before ``src/openpic_worker`` exists:
 * U11 — the lockfile guard tells a dependency edit from a config edit (§10.1 G3).
 * U11 — the secret scan runs on every head, licensed or not (§9, §10.1 G2/G3);
 * U12 — the agent-worktree directory stays untracked (conventions §10.2);
+* U13 — the CD image-scan gate keeps its inputs, its digest target and its
+  no-allow-list rule (§9);
 * U14 — the recommended check list equals §10.1 G3, and every gating name is a
   real workflow and job (§10.1 G3).
 
@@ -115,6 +117,38 @@ FOREIGN_ANALYSIS_TOOLS = ("mypy", "pyright", "flake8", "pylint", "black", "isort
 
 #: The workflow that carries the pull-request hygiene guards (conventions §10.1).
 PR_CHECKS_WORKFLOW = ".github/workflows/pr-checks.yml"
+
+#: The workflow that publishes the deployable image on every push to main.
+CD_WORKFLOW = ".github/workflows/cd.yml"
+
+#: The job key and the check-run name of the CD image build.
+CD_IMAGE_SCAN_JOB_ID = "build-image"
+CD_IMAGE_SCAN_JOB_NAME = "Build & publish image"
+
+#: The scanner action, which must be pinned to a commit and never to a tag.
+CD_IMAGE_SCAN_ACTION = "aquasecurity/trivy-action"
+_CD_IMAGE_SCAN_ACTION_SHA = re.compile(r"aquasecurity/trivy-action@[0-9a-f]{40}")
+
+#: The severities the gate must fail on. Compared as a set, so order is free and
+#: any added or removed severity fails.
+CD_IMAGE_SCAN_SEVERITIES = frozenset({"CRITICAL", "HIGH"})
+
+#: The vulnerability types the gate must cover, compared as a set for the same reason.
+CD_IMAGE_SCAN_VULN_TYPES = frozenset({"os", "library"})
+
+#: The inputs whose value the gate must keep, compared after one layer of quotes.
+CD_IMAGE_SCAN_FIXED_INPUTS = {
+    "scan-type": "image",
+    "ignore-unfixed": "true",
+    "exit-code": "1",
+}
+
+#: Inputs that would let the scan skip a finding instead of failing on it.
+CD_IMAGE_SCAN_ALLOW_LIST_INPUTS = ("trivyignores", "ignorefile")
+
+#: Ignore files the scanner reads from the working directory. Any of them silences
+#: the gate without touching a workflow input, so the root must carry none.
+TRIVY_IGNORE_FILES = (".trivyignore", ".trivyignore.yaml")
 
 #: The document that names the merge-gate conditions and the G3 gating set.
 CONVENTIONS_DOCUMENT = "docs/CONVENTIONS.md"
@@ -341,6 +375,20 @@ _PIN_FORCED_SUCCESS = "gitleaks-arm-forced-success"
 _PIN_EXIT_CODE = "gitleaks-arm-exit-code"
 _PIN_ABSORBER_TRAILER = "gitleaks-arm-absorber-trailer"
 _PIN_UNLICENSED_ARM_REDACT_PARTIAL = "gitleaks-unlicensed-arm-redact-partial"
+
+#: Violation codes reported by ``_cd_image_scan_violations``. Each spec names the
+#: codes the contract item it pins owns, so a failure states the broken property.
+_PIN_CD_SCAN_JOB_MISSING = "cd-image-scan-job-missing"
+_PIN_CD_SCAN_STEP_COUNT = "cd-image-scan-step-count"
+_PIN_CD_SCAN_ACTION_NOT_SHA_PINNED = "cd-image-scan-action-not-sha-pinned"
+_PIN_CD_SCAN_SEVERITY = "cd-image-scan-severity"
+_PIN_CD_SCAN_VULN_TYPE = "cd-image-scan-vuln-type"
+_PIN_CD_SCAN_TYPE = "cd-image-scan-scan-type"
+_PIN_CD_SCAN_IGNORE_UNFIXED = "cd-image-scan-ignore-unfixed"
+_PIN_CD_SCAN_EXIT_CODE = "cd-image-scan-exit-code"
+_PIN_CD_SCAN_IMAGE_REF = "cd-image-scan-image-ref-digest"
+_PIN_CD_SCAN_BUILD_DIGEST_STEP = "cd-image-scan-build-digest-step"
+_PIN_CD_SCAN_ALLOW_LIST_INPUT = "cd-image-scan-allow-list-input"
 
 #: A workflow scalar or mapping key: ``name: value``, at whatever indentation.
 _WORKFLOW_KEY = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_-]*):(?P<value>.*)$")
@@ -593,8 +641,9 @@ def _workflow_commands(text: str) -> list[str]:
 class _WorkflowStep:
     """One entry of a job's ``steps:`` sequence, parsed from the YAML text.
 
-    Only the keys the secret-scan contract pins are kept. Step names, ``with:``
-    inputs and any other key stay free, so a renamed step is not a failure here.
+    Only the keys the pinned contracts read are kept: the condition, the action,
+    the command, the failure mode, the step id and its ``with:`` inputs. Step
+    names and any other key stay free, so a renamed step is not a failure here.
     """
 
     position: int
@@ -603,6 +652,8 @@ class _WorkflowStep:
     run: str
     continue_on_error: str | None
     environment: Mapping[str, str]
+    identifier: str | None
+    with_inputs: Mapping[str, str]
 
 
 def _strip_inline_comment(value: str) -> str:
@@ -617,6 +668,24 @@ def _strip_inline_comment(value: str) -> str:
     """
     marker = value.find(" #")
     return value if marker < 0 else value[:marker].rstrip()
+
+
+def _unquote_scalar(value: str) -> str:
+    """Remove one matching pair of surrounding quotes from a workflow scalar.
+
+    A workflow writes ``exit-code: "1"`` because YAML would otherwise read the
+    value as a number, so the pin compares the scalar, not its quoting style.
+
+    Args:
+        value: Scalar text, already stripped of any inline comment.
+
+    Returns:
+        The scalar without one layer of surrounding quotes.
+
+    """
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in _QUOTE_CHARACTERS:
+        return value[1:-1]
+    return value
 
 
 def _workflow_job_body(text: str, job_id: str) -> list[str] | None:
@@ -717,7 +786,7 @@ def _parse_step(position: int, lines: list[str]) -> _WorkflowStep:
 
     """
     scalars: dict[str, str] = {}
-    environment: dict[str, str] = {}
+    blocks: dict[str, list[str]] = {"env": [], "with": []}
     command_lines: list[str] = []
     mode: str | None = None
     for line in lines:
@@ -736,27 +805,43 @@ def _parse_step(position: int, lines: list[str]) -> _WorkflowStep:
             mode = key
             if key == "run":
                 command_lines = [] if value in _BLOCK_SCALAR_MARKERS else [value]
-            elif key == "env":
-                environment = {}
+            elif key in blocks:
+                blocks[key] = []
             else:
                 scalars[key] = value
             continue
         if mode == "run":
             command_lines.append(stripped)
-        elif mode == "env":
-            entry = _WORKFLOW_KEY.match(stripped)
-            if entry is not None:
-                environment[entry.group("key")] = _strip_inline_comment(
-                    entry.group("value").strip()
-                )
+        elif mode in blocks:
+            blocks[mode].append(stripped)
     return _WorkflowStep(
         position=position,
         condition=scalars.get("if"),
         uses=scalars.get("uses"),
         run="\n".join(command_lines).strip(),
         continue_on_error=scalars.get("continue-on-error"),
-        environment=environment,
+        environment=_mapping_entries(blocks["env"]),
+        identifier=scalars.get("id"),
+        with_inputs=_mapping_entries(blocks["with"]),
     )
+
+
+def _mapping_entries(lines: list[str]) -> dict[str, str]:
+    """Collect the ``key: value`` entries of a step-level mapping block.
+
+    Args:
+        lines: Stripped lines of the block, one entry per line.
+
+    Returns:
+        The block's entries, with any inline comment removed from each value.
+
+    """
+    entries: dict[str, str] = {}
+    for line in lines:
+        match = _WORKFLOW_KEY.match(line)
+        if match is not None:
+            entries[match.group("key")] = _strip_inline_comment(match.group("value").strip())
+    return entries
 
 
 def _workflow_steps(body: list[str]) -> list[_WorkflowStep] | None:
@@ -1121,6 +1206,144 @@ def _secret_scan_violations(text: str) -> dict[str, str]:
     violations.update(_arm_violations(steps))
     violations.update(_strictness_violations(steps))
     return violations
+
+
+def _cd_image_scan_violations(text: str) -> dict[str, str]:
+    """Report every way a workflow disarms or blinds the CD image scan.
+
+    ``CD`` is the workflow that publishes the deployable image, and this step is
+    the only thing in it that fails on a fixable vulnerability. A gate that exits
+    zero, ignores fixed findings too, scans only part of the image, reads the tag
+    instead of the pushed digest or consults an allow-list is not the gate the
+    workflow claims to run.
+
+    Args:
+        text: Workflow YAML as written, so a mutated copy can be checked too.
+
+    Returns:
+        Violation code to detail; empty when every pin holds.
+
+    """
+    body = _workflow_job_body(text, CD_IMAGE_SCAN_JOB_ID)
+    if body is None:
+        return {
+            _PIN_CD_SCAN_JOB_MISSING: (
+                f"the workflow must declare the {CD_IMAGE_SCAN_JOB_ID} job that builds "
+                "and publishes the deployable image"
+            )
+        }
+    steps = _workflow_steps(body)
+    if steps is None:
+        return {
+            _PIN_CD_SCAN_STEP_COUNT: (
+                f"the {CD_IMAGE_SCAN_JOB_ID} job must declare a steps: sequence with "
+                f"exactly one {CD_IMAGE_SCAN_ACTION} scan"
+            )
+        }
+    scans = [step for step in steps if (step.uses or "").startswith(f"{CD_IMAGE_SCAN_ACTION}@")]
+    if len(scans) != 1:
+        return {
+            _PIN_CD_SCAN_STEP_COUNT: (
+                f"the job must run exactly one {CD_IMAGE_SCAN_ACTION} step, found "
+                f"{len(scans)}: {[step.uses for step in scans]}"
+            )
+        }
+    scan = scans[0]
+    inputs = scan.with_inputs
+    violations: dict[str, str] = {}
+    uses = scan.uses or ""
+    if _CD_IMAGE_SCAN_ACTION_SHA.fullmatch(uses) is None:
+        violations[_PIN_CD_SCAN_ACTION_NOT_SHA_PINNED] = (
+            "the scan action must be pinned to a 40-hex commit SHA, never a moving "
+            f"tag or branch; got {uses!r}"
+        )
+    severities = {token.strip() for token in inputs.get("severity", "").split(",") if token.strip()}
+    if severities != CD_IMAGE_SCAN_SEVERITIES:
+        violations[_PIN_CD_SCAN_SEVERITY] = (
+            f"severity must be exactly {sorted(CD_IMAGE_SCAN_SEVERITIES)}, so the gate "
+            f"fails on a fixable finding of either; got {sorted(severities)}"
+        )
+    vuln_types = {
+        token.strip() for token in inputs.get("vuln-type", "").split(",") if token.strip()
+    }
+    if vuln_types != CD_IMAGE_SCAN_VULN_TYPES:
+        violations[_PIN_CD_SCAN_VULN_TYPE] = (
+            f"vuln-type must be exactly {sorted(CD_IMAGE_SCAN_VULN_TYPES)}, so a library "
+            f"finding fails the gate as a base-image finding does; got {sorted(vuln_types)}"
+        )
+    fixed_codes = {
+        "scan-type": _PIN_CD_SCAN_TYPE,
+        "ignore-unfixed": _PIN_CD_SCAN_IGNORE_UNFIXED,
+        "exit-code": _PIN_CD_SCAN_EXIT_CODE,
+    }
+    for input_name, expected in CD_IMAGE_SCAN_FIXED_INPUTS.items():
+        actual = _unquote_scalar(inputs.get(input_name, ""))
+        if actual != expected:
+            violations[fixed_codes[input_name]] = (
+                f"the scan step must set {input_name}: {expected!r}, so a fixable "
+                f"finding fails the workflow; it sets {actual!r}"
+            )
+    image_ref = inputs.get("image-ref", "")
+    missing = [token for token in ("@", "steps.build.outputs.digest") if token not in image_ref]
+    if missing:
+        violations[_PIN_CD_SCAN_IMAGE_REF] = (
+            "image-ref must scan the digest that was just pushed "
+            f"(`${{{{ env.IMAGE_NAME }}}}@${{{{ steps.build.outputs.digest }}}}`); it is "
+            f"missing {missing}, got {image_ref!r} — scanning the tag scans whatever "
+            "the tag points at, not the artifact this run attested"
+        )
+    if not any(step.identifier == "build" for step in steps):
+        violations[_PIN_CD_SCAN_BUILD_DIGEST_STEP] = (
+            "some step in the job must declare `id: build`, because the scan reads "
+            "steps.build.outputs.digest and an absent id resolves to an empty digest"
+        )
+    allow_list = sorted(set(inputs) & set(CD_IMAGE_SCAN_ALLOW_LIST_INPUTS))
+    if allow_list:
+        violations[_PIN_CD_SCAN_ALLOW_LIST_INPUT] = (
+            "the scan step must declare no allow-list input "
+            f"({sorted(CD_IMAGE_SCAN_ALLOW_LIST_INPUTS)}): it would skip the CVE the "
+            f"gate exists to fail on; the step sets {allow_list}"
+        )
+    return violations
+
+
+def _mutate_workflow(text: str, old: str, new: str) -> str:
+    """Replace one known fragment of workflow text, for a negative control.
+
+    Args:
+        text: Workflow YAML as written.
+        old: The exact fragment the control mutates.
+        new: The replacement that must make the predicate report a violation.
+
+    Returns:
+        The mutated workflow text.
+
+    """
+    assert old in text, (
+        f"the mutation target {old!r} is absent from the workflow, so this control "
+        "would pass without proving that the predicate bites"
+    )
+    return text.replace(old, new, 1)
+
+
+def _assert_cd_scan_pins(repo_root: Path, *codes: str) -> None:
+    """Fail when one of the owned CD image-scan pins is broken.
+
+    The structural codes travel with every spec: a workflow that dropped the job
+    or the scan step would otherwise let an input pin pass by never being reached.
+
+    Args:
+        repo_root: Checkout to read the workflow from.
+        *codes: The violation codes the calling spec owns.
+
+    """
+    violations = _cd_image_scan_violations(_read(repo_root, CD_WORKFLOW))
+    _assert_no_violations(
+        violations,
+        _PIN_CD_SCAN_JOB_MISSING,
+        _PIN_CD_SCAN_STEP_COUNT,
+        *codes,
+    )
 
 
 def _template_value(value: str) -> str:
@@ -2532,4 +2755,200 @@ class TestRequiredCheckFence:
         assert unresolved == [], (
             "a G3 name no workflow job produces is a required check that can never "
             f"report and would block every merge forever; unresolved: {unresolved}"
+        )
+
+
+class TestCdImageScan:
+    """U13 — the CD image scan stays armed, scoped and traceable to the digest.
+
+    ``CD`` publishes the deployable image on every push to ``main``, and the scan
+    step is the only thing in that workflow that fails on a fixable vulnerability.
+    Nothing else in the suite reads ``.github/workflows/cd.yml``, so a later pull
+    request could set ``exit-code: "0"``, drop ``ignore-unfixed``, widen
+    ``severity``, scan the tag instead of the pushed digest or add a
+    ``trivyignores`` allow-list and only a human reviewer would notice.
+
+    Every pin therefore has a negative control that mutates the shipped text and
+    asserts the predicate reports the owned violation, so a predicate that stopped
+    biting reddens its own spec instead of staying quietly green.
+    """
+
+    def test_the_cd_workflow_declares_the_image_build_job(self, repo_root: Path) -> None:
+        """The job that builds and scans the image must exist under its key."""
+        body = _workflow_job_body(_read(repo_root, CD_WORKFLOW), CD_IMAGE_SCAN_JOB_ID)
+
+        assert body is not None, (
+            f"{CD_WORKFLOW} must declare the '{CD_IMAGE_SCAN_JOB_ID}' job; without it "
+            "nothing builds, scans or publishes the deployable image"
+        )
+
+    def test_the_image_build_job_keeps_its_name(self, repo_root: Path) -> None:
+        """The job must stay ``Build & publish image``, the name operators read."""
+        body = _workflow_job_body(_read(repo_root, CD_WORKFLOW), CD_IMAGE_SCAN_JOB_ID)
+
+        assert body is not None, f"{CD_WORKFLOW} must declare the '{CD_IMAGE_SCAN_JOB_ID}' job"
+        name = _job_scalar(body, "name")
+        assert name == CD_IMAGE_SCAN_JOB_NAME, (
+            f"the '{CD_IMAGE_SCAN_JOB_ID}' job name must stay "
+            f"{CD_IMAGE_SCAN_JOB_NAME!r}; got {name!r}"
+        )
+
+    def test_the_scan_action_is_pinned_to_a_commit_sha(self, repo_root: Path) -> None:
+        """A tag is mutable; the scanner must be pinned to 40 hex characters."""
+        _assert_cd_scan_pins(repo_root, _PIN_CD_SCAN_ACTION_NOT_SHA_PINNED)
+
+    def test_the_gate_fails_on_critical_and_high_severities(self, repo_root: Path) -> None:
+        """``severity`` must be exactly ``CRITICAL,HIGH``, compared as a set."""
+        _assert_cd_scan_pins(repo_root, _PIN_CD_SCAN_SEVERITY)
+
+    def test_the_gate_scans_operating_system_and_library_findings(self, repo_root: Path) -> None:
+        """``vuln-type`` must be exactly ``os,library``, compared as a set."""
+        _assert_cd_scan_pins(repo_root, _PIN_CD_SCAN_VULN_TYPE)
+
+    def test_the_gate_scans_the_image_type(self, repo_root: Path) -> None:
+        """``scan-type`` must stay ``image``, not a filesystem or repository scan."""
+        _assert_cd_scan_pins(repo_root, _PIN_CD_SCAN_TYPE)
+
+    def test_the_gate_ignores_unfixed_findings(self, repo_root: Path) -> None:
+        """``ignore-unfixed: true`` must stay: an unfixed base CVE blocks forever."""
+        _assert_cd_scan_pins(repo_root, _PIN_CD_SCAN_IGNORE_UNFIXED)
+
+    def test_the_gate_exits_non_zero_on_a_finding(self, repo_root: Path) -> None:
+        """``exit-code: "1"`` must stay, or a finding is reported and the job passes."""
+        _assert_cd_scan_pins(repo_root, _PIN_CD_SCAN_EXIT_CODE)
+
+    def test_the_gate_scans_the_pushed_digest(self, repo_root: Path) -> None:
+        """``image-ref`` must name the digest the build step just pushed."""
+        _assert_cd_scan_pins(repo_root, _PIN_CD_SCAN_IMAGE_REF)
+
+    def test_the_build_step_exposes_the_digest_the_scan_reads(self, repo_root: Path) -> None:
+        """Some step must declare ``id: build``, or the digest expression is empty."""
+        _assert_cd_scan_pins(repo_root, _PIN_CD_SCAN_BUILD_DIGEST_STEP)
+
+    def test_the_scan_step_declares_no_allow_list_input(self, repo_root: Path) -> None:
+        """No ``trivyignores``/``ignorefile`` input may skip the CVE the gate fails on."""
+        _assert_cd_scan_pins(repo_root, _PIN_CD_SCAN_ALLOW_LIST_INPUT)
+
+    def test_the_repository_ships_no_trivy_ignore_file(self, repo_root: Path) -> None:
+        """An ignore file in the working directory silences the scan without a diff."""
+        present = [name for name in TRIVY_IGNORE_FILES if (repo_root / name).exists()]
+
+        assert present == [], (
+            f"a root ignore file {present} lets the scan skip the CVE it exists to fail "
+            "on; fix the image or record the risk in review, never silence the gate"
+        )
+
+    def test_the_gate_rejects_a_disarmed_exit_code(self, repo_root: Path) -> None:
+        """Mutating ``exit-code: "1"`` to ``"0"`` must report the exit-code pin."""
+        disarmed = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW), 'exit-code: "1"', 'exit-code: "0"'
+        )
+
+        violations = _cd_image_scan_violations(disarmed)
+
+        assert _PIN_CD_SCAN_EXIT_CODE in violations, (
+            "a scan that exits 0 still prints the finding but never fails the workflow, "
+            f'so exit-code "0" must report {_PIN_CD_SCAN_EXIT_CODE}, got: {violations}'
+        )
+
+    def test_the_gate_rejects_ignoring_fixed_findings(self, repo_root: Path) -> None:
+        """Mutating ``ignore-unfixed: true`` to ``false`` must report its pin."""
+        inverted = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW), "ignore-unfixed: true", "ignore-unfixed: false"
+        )
+
+        violations = _cd_image_scan_violations(inverted)
+
+        assert _PIN_CD_SCAN_IGNORE_UNFIXED in violations, (
+            "dropping the fix filter makes every base-image CVE fail the build, so "
+            f"`ignore-unfixed: false` must report {_PIN_CD_SCAN_IGNORE_UNFIXED}, "
+            f"got: {violations}"
+        )
+
+    def test_the_gate_rejects_a_widened_severity(self, repo_root: Path) -> None:
+        """Adding a severity must report the severity pin, not pass as a superset."""
+        widened = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW),
+            "severity: CRITICAL,HIGH",
+            "severity: CRITICAL,HIGH,MEDIUM",
+        )
+
+        violations = _cd_image_scan_violations(widened)
+
+        assert _PIN_CD_SCAN_SEVERITY in violations, (
+            "severity is pinned as a set, not a minimum: widening it changes what the "
+            f"gate fails on and must report {_PIN_CD_SCAN_SEVERITY}, got: {violations}"
+        )
+
+    def test_the_gate_rejects_a_narrowed_vulnerability_type(self, repo_root: Path) -> None:
+        """Removing ``library`` must report the vuln-type pin."""
+        narrowed = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW), "vuln-type: os,library", "vuln-type: os"
+        )
+
+        violations = _cd_image_scan_violations(narrowed)
+
+        assert _PIN_CD_SCAN_VULN_TYPE in violations, (
+            "a library finding is the class the scan exists to fail on, so "
+            f"`vuln-type: os` must report {_PIN_CD_SCAN_VULN_TYPE}, got: {violations}"
+        )
+
+    def test_the_gate_rejects_a_tag_instead_of_a_commit(self, repo_root: Path) -> None:
+        """A moving tag for the scanner must report the SHA pin."""
+        moved = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW),
+            "aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25",
+            "aquasecurity/trivy-action@v0.36.0",
+        )
+
+        violations = _cd_image_scan_violations(moved)
+
+        assert _PIN_CD_SCAN_ACTION_NOT_SHA_PINNED in violations, (
+            "a tag can be repointed after review, so it must report "
+            f"{_PIN_CD_SCAN_ACTION_NOT_SHA_PINNED}, got: {violations}"
+        )
+
+    def test_the_gate_rejects_an_allow_list_input(self, repo_root: Path) -> None:
+        """Adding ``trivyignores`` must report the allow-list pin."""
+        allowed = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW),
+            "          vuln-type: os,library",
+            "          vuln-type: os,library\n          trivyignores: .trivyignore",
+        )
+
+        violations = _cd_image_scan_violations(allowed)
+
+        assert _PIN_CD_SCAN_ALLOW_LIST_INPUT in violations, (
+            "an allow-list input is exactly the silent exemption this pin exists to "
+            f"forbid, so it must report {_PIN_CD_SCAN_ALLOW_LIST_INPUT}, got: {violations}"
+        )
+
+    def test_the_gate_rejects_a_tag_reference_instead_of_the_digest(self, repo_root: Path) -> None:
+        """Scanning the tag instead of the pushed digest must report the image-ref pin."""
+        tagged = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW),
+            "${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}",
+            "${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.version }}",
+        )
+
+        violations = _cd_image_scan_violations(tagged)
+
+        assert _PIN_CD_SCAN_IMAGE_REF in violations, (
+            "a tag can move between the push and the scan, so scanning it is not "
+            f"scanning the attested artifact; it must report {_PIN_CD_SCAN_IMAGE_REF}, "
+            f"got: {violations}"
+        )
+
+    def test_the_gate_rejects_a_renamed_build_step_id(self, repo_root: Path) -> None:
+        """Renaming ``id: build`` must report the digest-step pin."""
+        renamed = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW), "        id: build", "        id: published"
+        )
+
+        violations = _cd_image_scan_violations(renamed)
+
+        assert _PIN_CD_SCAN_BUILD_DIGEST_STEP in violations, (
+            "steps.build.outputs.digest resolves to an empty string once the id is "
+            f"renamed, so it must report {_PIN_CD_SCAN_BUILD_DIGEST_STEP}, "
+            f"got: {violations}"
         )
