@@ -421,6 +421,14 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   `PR Checks / PR title (conventional commits)`, `PR Checks / Lockfile consistency`,
   `PR Checks / Env var documentation`, `CodeQL / Analyze (python)`,
   `Security / Dependency review`.
+  **Bootstrap carve-out (G2 and G3).** While the head's `Detect project layout`
+  reports no Python project (`pyproject.toml` absent), the five Python names —
+  `CI / Lint & format`, `CI / Type check`, `CI / Tests`,
+  `CI / Dependency audit (runtime)`, `CodeQL / Analyze (python)` — report
+  `SKIPPED` and are neither a G2 failure nor required by G3: *not applicable*,
+  never passing. Every other gating name, and `CI / Detect project layout`
+  itself, must still be `SUCCESS`. A head that adds `pyproject.toml` re-enables
+  the five and is evaluated under the full set.
 - **G4 (audit freshness)** No commit on `origin/main` in
   `<merge-base>..origin/main` may touch the audit input surface — `uv.lock`,
   `pyproject.toml`, `Dockerfile`, `.github/workflows/ci.yml` — with a commit date
