@@ -16,7 +16,8 @@ so the standard can be specified before ``src/openpic_worker`` exists:
 * U11 — the secret scan runs on every head, licensed or not (§9, §10.1 G2/G3);
 * U12 — the agent-worktree directory stays untracked (conventions §10.2);
 * U13 — the CD image-scan gate keeps its inputs, its digest target and its
-  no-allow-list rule (§9).
+  no-allow-list rule (§9);
+* U14 — the Dependabot update ecosystems stay switched on (§9).
 
 Every guard is hermetic: it reads a file or runs a fixed command in the checkout,
 never the network, a container daemon or the wall clock beyond a duration budget.
@@ -3154,4 +3155,435 @@ class TestCdImageScan:
             "steps.build.outputs.digest resolves to an empty string once the id is "
             f"renamed, so it must report {_PIN_CD_SCAN_BUILD_DIGEST_STEP}, "
             f"got: {violations}"
+        )
+
+
+# --- Dependabot update ecosystems ---------------------------------------------
+
+#: The Dependabot configuration, and the document that restates its live state.
+DEPENDABOT_CONFIG = ".github/dependabot.yml"
+DEPENDABOT_DOCUMENTED_STATE = ".github/CI-CD.md"
+
+#: The ecosystems that serve the repository's Python manifest. Dependabot's
+#: supported-ecosystems table lists ``uv`` for a uv lockfile; ``pip`` is the
+#: alternative the contract accepts, so either one satisfies the pin.
+PYTHON_UPDATE_ECOSYSTEMS = frozenset({"uv", "pip"})
+
+#: The dependencies no bot may bump unattended. A CUDA-linked wheel has to match
+#: the GPU host's driver, so a bot-chosen version is a broken host waiting to
+#: happen, which is the reason the Python block was hand-written.
+GPU_SENSITIVE_DEPENDENCIES = ("torch", "nvidia-*")
+
+#: A note that tells a maintainer to switch on an ecosystem that is already on.
+#: The original drift: the condition in the note was met, nobody acted on it, no
+#: dependency-update PR arrived, and nothing in this suite failed.
+STALE_REENABLE_INSTRUCTION = re.compile(
+    r"uncomment when|until the worker|re-add an ecosystem",
+    re.IGNORECASE,
+)
+
+#: Violation codes reported by ``_dependabot_violations``. Each spec names the
+#: code the contract item it pins owns, so a failure states the broken property.
+_PIN_DEPENDABOT_PYTHON_ECOSYSTEM = "dependabot-python-ecosystem-not-active"
+_PIN_DEPENDABOT_DOCKER_ECOSYSTEM = "dependabot-docker-ecosystem-not-active"
+_PIN_DEPENDABOT_GPU_IGNORES = "dependabot-python-gpu-ignores-missing"
+
+#: A ``key: value`` scalar at an ``updates:`` entry's key indentation.
+_DEPENDABOT_SCALAR = re.compile(r"^(?P<key>[A-Za-z][A-Za-z0-9_-]*):(?P<value>.*)$")
+#: One item of a nested block sequence, e.g. ``- dependency-name: "torch"``.
+_DEPENDABOT_ITEM = re.compile(r"^-\s+(?P<key>[A-Za-z][A-Za-z0-9_-]*):(?P<value>.*)$")
+#: The key indentation inside an ``updates:`` entry, and the item indentation of
+#: the nested ``ignore:`` list those keys own.
+_ENTRY_KEY_INDENT = 4
+_ENTRY_ITEM_INDENT = 6
+
+#: A minimal configuration in the state this pin protects. The negative controls
+#: mutate this sample rather than the shipped file, so a control still proves its
+#: predicate bites when the repository itself is the thing that is broken; and
+#: ``test_the_pin_accepts_a_conforming_configuration`` proves the predicate is
+#: not vacuous without depending on the file either.
+CONFORMING_DEPENDABOT_CONFIG = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+  - package-ecosystem: "docker"
+    directory: "/"
+"""
+
+
+@dataclass(frozen=True)
+class _DependabotUpdate:
+    """One active entry of ``updates:``, parsed from the configuration text.
+
+    Only the keys these pins read are kept: the ecosystem, the directory it
+    resolves, and the ``dependency-name`` patterns of its ``ignore:`` list in
+    file order. Schedule, groups, labels and commit-message settings stay free,
+    so a legitimate retune of those is not a failure here.
+    """
+
+    package_ecosystem: str
+    directory: str
+    ignored_dependencies: tuple[str, ...]
+
+
+def _indent(line: str) -> int:
+    """Return the leading whitespace width of a configuration line.
+
+    Args:
+        line: One line of the configuration, as written.
+
+    Returns:
+        The number of leading space characters.
+
+    """
+    return len(line) - len(line.lstrip())
+
+
+def _dependabot_updates(config: str) -> list[_DependabotUpdate]:
+    """Parse the ``updates:`` sequence of a Dependabot configuration.
+
+    PyYAML is not a project dependency and a guard may not add one, so this
+    reader implements the subset the Dependabot schema uses: ``version: 2`` at
+    column 0, ``updates:`` as a block sequence of mappings, and plain
+    ``key: value`` scalars. Anything outside that subset fails here instead of
+    being silently skipped, so a file Dependabot would reject cannot pass.
+    Commented lines are dropped, which is what makes a re-commented entry an
+    absent entry rather than an active one.
+
+    Args:
+        config: ``.github/dependabot.yml`` as written.
+
+    Returns:
+        One record per active entry, in file order.
+
+    """
+    lines = config.splitlines()
+    assert any(line.strip() == "version: 2" and _indent(line) == 0 for line in lines), (
+        f"{DEPENDABOT_CONFIG} must declare 'version: 2' at column 0; Dependabot "
+        "rejects a file without it, so no update would ever run"
+    )
+
+    start: int | None = None
+    for index, line in enumerate(lines):
+        if line.strip() == "updates:" and _indent(line) == 0:
+            start = index
+            break
+
+    assert start is not None, (
+        f"{DEPENDABOT_CONFIG} must declare a top-level 'updates:' sequence; "
+        "without one the file configures no ecosystem at all"
+    )
+
+    bodies: list[list[str]] = []
+    current: list[str] | None = None
+    for line in lines[start + 1 :]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = _indent(line)
+        if indent == 0:
+            break
+        if indent == 2:
+            assert stripped.startswith("- "), (
+                "'updates:' must be a block sequence of mappings, but this line is "
+                f"a mapping key directly under it: {line!r}"
+            )
+            # Normalise the item marker away so every entry key reads at one
+            # indentation, whichever style the file uses.
+            current = ["    " + stripped[2:]]
+            bodies.append(current)
+            continue
+        assert current is not None, (
+            f"'updates:' holds entry content before its first '- ' item: {line!r}"
+        )
+        current.append(line)
+
+    updates: list[_DependabotUpdate] = []
+    for body in bodies:
+        scalars: dict[str, str] = {}
+        ignored: list[str] = []
+        in_ignore = False
+        for line in body:
+            indent = _indent(line)
+            stripped = line.strip()
+            if indent == _ENTRY_KEY_INDENT:
+                in_ignore = stripped == "ignore:"
+                match = _DEPENDABOT_SCALAR.match(stripped)
+                if match is not None:
+                    scalars[match.group("key")] = _unquote_scalar(
+                        _strip_inline_comment(match.group("value").strip())
+                    )
+                continue
+            if not in_ignore or indent < _ENTRY_ITEM_INDENT:
+                continue
+            item = _DEPENDABOT_ITEM.match(stripped)
+            if item is not None and item.group("key") == "dependency-name":
+                ignored.append(_unquote_scalar(_strip_inline_comment(item.group("value").strip())))
+        assert "package-ecosystem" in scalars, (
+            f"every 'updates:' entry must name a package-ecosystem, got keys {sorted(scalars)}"
+        )
+        updates.append(
+            _DependabotUpdate(
+                package_ecosystem=scalars["package-ecosystem"],
+                directory=scalars.get("directory", ""),
+                ignored_dependencies=tuple(ignored),
+            )
+        )
+
+    assert updates, "'updates:' must hold at least one active entry"
+    return updates
+
+
+def _resolves_root(directory: str) -> bool:
+    """Return whether a Dependabot ``directory`` points at the repository root.
+
+    Args:
+        directory: The entry's ``directory`` value, e.g. ``"/"``.
+
+    Returns:
+        True for the root, written either ``/`` or ``.``.
+
+    """
+    return directory.strip("/") in {"", "."}
+
+
+def _dependabot_violations(config: str) -> list[str]:
+    """Return the violation codes the Dependabot configuration text carries.
+
+    Args:
+        config: ``.github/dependabot.yml`` as written.
+
+    Returns:
+        One code per broken pin, empty when every pin holds.
+
+    """
+    updates = _dependabot_updates(config)
+    python_entries = [
+        entry for entry in updates if entry.package_ecosystem in PYTHON_UPDATE_ECOSYSTEMS
+    ]
+    docker_entries = [entry for entry in updates if entry.package_ecosystem == "docker"]
+
+    violations: list[str] = []
+    if not any(_resolves_root(entry.directory) for entry in python_entries):
+        violations.append(_PIN_DEPENDABOT_PYTHON_ECOSYSTEM)
+    if not any(_resolves_root(entry.directory) for entry in docker_entries):
+        violations.append(_PIN_DEPENDABOT_DOCKER_ECOSYSTEM)
+    # A configuration with no active Python entry is the first pin's failure, not
+    # this one's, so the ignore pin owns the ignore list alone.
+    if python_entries and not any(
+        all(name in entry.ignored_dependencies for name in GPU_SENSITIVE_DEPENDENCIES)
+        for entry in python_entries
+    ):
+        violations.append(_PIN_DEPENDABOT_GPU_IGNORES)
+    return violations
+
+
+def _stale_reenable_violations(name: str, text: str) -> list[str]:
+    """Return the stale re-enable instructions a document carries.
+
+    Args:
+        name: File name, so a report points at the file that carries the note.
+        text: The document as written.
+
+    Returns:
+        One ``file:line: text`` entry per offending line, empty when clean.
+
+    """
+    return [
+        f"{name}:{number}: {line.strip()}"
+        for number, line in enumerate(text.splitlines(), start=1)
+        if STALE_REENABLE_INSTRUCTION.search(line)
+    ]
+
+
+def _comment_out_entry(config: str, ecosystem: str) -> str:
+    """Comment out one ``updates:`` entry, for a negative control.
+
+    Args:
+        config: The configuration as written.
+        ecosystem: The ``package-ecosystem`` value of the entry to disable.
+
+    Returns:
+        The text with that entry's lines prefixed by ``#``, the state the pin
+        exists to forbid.
+
+    """
+    lines = config.splitlines()
+    marker = f'  - package-ecosystem: "{ecosystem}"'
+
+    assert marker in lines, (
+        f"the mutation target {marker!r} is absent, so this control would pass "
+        "without proving that the pin bites"
+    )
+    start = lines.index(marker)
+    end = start + 1
+    while end < len(lines) and (not lines[end].strip() or _indent(lines[end]) > 2):
+        end += 1
+    mutated = [*lines[:start], *(f"#{line}" for line in lines[start:end]), *lines[end:]]
+    return "\n".join(mutated) + "\n"
+
+
+class TestDependabotUpdateEcosystems:
+    """U14 — the Dependabot update ecosystems stay live, not commented out (§9).
+
+    ``dependabot.yml`` shipped its Python and ``docker`` blocks commented out
+    behind a note that named a manifest-exists condition. The condition was met
+    and the note was never acted on, so no dependency-update PR arrived for
+    weeks and nothing in this suite failed. These pins turn the next re-comment,
+    dropped ignore or restored instruction into a red run.
+
+    Mutation note: commenting out the Python entry reddens
+    ``test_the_python_update_ecosystem_is_active``; commenting out ``docker``
+    reddens ``test_the_docker_update_ecosystem_is_active``; deleting the
+    ``nvidia-*`` ignore reddens
+    ``test_the_python_update_keeps_the_gpu_safety_ignores``; restoring
+    "Uncomment when … lands" to the header reddens
+    ``test_the_documents_carry_no_stale_reenable_instruction`` for
+    ``.github/dependabot.yml``.
+
+    Each spec owns exactly one property, so a mutation of one of them reddens
+    one spec and the reviewer can read which edit broke which rule. The
+    configuration is read as text: PyYAML is not a project dependency, so
+    ``_dependabot_updates`` parses the subset the Dependabot schema uses and
+    fails loudly outside it.
+    """
+
+    def test_the_python_update_ecosystem_is_active(self, repo_root: Path) -> None:
+        """An active ``uv``/``pip`` entry must serve the root ``uv.lock``.
+
+        The re-enable note named these two manifests as its condition, so the
+        pin also proves the condition it waited for is still true.
+        """
+        for manifest in ("uv.lock", "pyproject.toml"):
+            assert (repo_root / manifest).is_file(), (
+                f"the Python ecosystem exists to update {manifest}, which is missing "
+                "from the repository root"
+            )
+
+        violations = _dependabot_violations(_read(repo_root, DEPENDABOT_CONFIG))
+
+        assert _PIN_DEPENDABOT_PYTHON_ECOSYSTEM not in violations, (
+            f"{DEPENDABOT_CONFIG} must carry an active package-ecosystem of 'uv' or "
+            "'pip' with directory resolving the root uv.lock/pyproject.toml. A "
+            "commented-out block ships no update PRs and the regression is silent "
+            f"for weeks; violations: {violations}"
+        )
+
+    def test_the_docker_update_ecosystem_is_active(self, repo_root: Path) -> None:
+        """An active ``docker`` entry must resolve the root ``Dockerfile``."""
+        assert (repo_root / "Dockerfile").is_file(), (
+            "the docker ecosystem exists to update the root Dockerfile, which is missing"
+        )
+
+        violations = _dependabot_violations(_read(repo_root, DEPENDABOT_CONFIG))
+
+        assert _PIN_DEPENDABOT_DOCKER_ECOSYSTEM not in violations, (
+            f"{DEPENDABOT_CONFIG} must carry an active package-ecosystem of 'docker' "
+            "with directory '/'. Without it the CUDA runtime and python-slim base "
+            f"images stop receiving updates; violations: {violations}"
+        )
+
+    def test_the_python_update_keeps_the_gpu_safety_ignores(self, repo_root: Path) -> None:
+        """The Python entry must ignore ``torch`` and ``nvidia-*``.
+
+        The ignore list is the reason the block was hand-written: an unattended
+        torch or CUDA-wheel bump has to match the GPU host's driver, and a bot
+        that groups patch/minor bumps would otherwise carry one in.
+        """
+        violations = _dependabot_violations(_read(repo_root, DEPENDABOT_CONFIG))
+
+        assert _PIN_DEPENDABOT_GPU_IGNORES not in violations, (
+            "the active Python entry must keep an ignore: list carrying "
+            f"{list(GPU_SENSITIVE_DEPENDENCIES)}; without it Dependabot can bump a "
+            "CUDA-linked wheel past the GPU host's driver and break that host; "
+            f"violations: {violations}"
+        )
+
+    @pytest.mark.parametrize(
+        "document",
+        (DEPENDABOT_CONFIG, DEPENDABOT_DOCUMENTED_STATE),
+    )
+    def test_the_documents_carry_no_stale_reenable_instruction(
+        self, repo_root: Path, document: str
+    ) -> None:
+        """No note may tell a maintainer to switch on what is already on.
+
+        The drift was not a wrong setting, it was a note whose condition was met
+        and never acted on. A surviving "Uncomment when …" turns the next reader
+        into the person who re-does the decision, so the note itself is banned.
+        """
+        found = _stale_reenable_violations(document, _read(repo_root, document))
+
+        assert found == [], (
+            f"{document} still carries a stale re-enable instruction: {found}. Every "
+            "ecosystem named there is already active, so the note only invites a "
+            "maintainer to re-comment a live block"
+        )
+
+    def test_the_pin_accepts_a_conforming_configuration(self) -> None:
+        """The predicate must accept a minimal configuration in the pinned state.
+
+        Without this the negative controls could be passing because the predicate
+        rejects everything, which would make every mutation look like a success.
+        """
+        violations = _dependabot_violations(CONFORMING_DEPENDABOT_CONFIG)
+
+        assert violations == [], (
+            "a configuration with an active uv entry, a root directory, the torch "
+            f"and nvidia-* ignores and an active docker entry must pass; got: {violations}"
+        )
+
+    def test_the_pin_rejects_a_recommented_python_entry(self) -> None:
+        """Commenting the Python block out must report the Python pin."""
+        commented = _comment_out_entry(CONFORMING_DEPENDABOT_CONFIG, "uv")
+
+        violations = _dependabot_violations(commented)
+
+        assert _PIN_DEPENDABOT_PYTHON_ECOSYSTEM in violations, (
+            "a commented-out Python block is the exact regression this pin exists "
+            f"for, so it must report {_PIN_DEPENDABOT_PYTHON_ECOSYSTEM}, "
+            f"got: {violations}"
+        )
+
+    def test_the_pin_rejects_a_recommented_docker_entry(self) -> None:
+        """Commenting the ``docker`` block out must report the ``docker`` pin."""
+        commented = _comment_out_entry(CONFORMING_DEPENDABOT_CONFIG, "docker")
+
+        violations = _dependabot_violations(commented)
+
+        assert _PIN_DEPENDABOT_DOCKER_ECOSYSTEM in violations, (
+            "base-image bumps are the reason this entry exists, so a commented-out "
+            f"docker block must report {_PIN_DEPENDABOT_DOCKER_ECOSYSTEM}, "
+            f"got: {violations}"
+        )
+
+    def test_the_pin_rejects_a_dropped_gpu_ignore(self) -> None:
+        """Deleting the ``nvidia-*`` ignore must report the GPU-ignore pin."""
+        stripped = "\n".join(
+            line for line in CONFORMING_DEPENDABOT_CONFIG.splitlines() if "nvidia-*" not in line
+        )
+
+        violations = _dependabot_violations(stripped + "\n")
+
+        assert _PIN_DEPENDABOT_GPU_IGNORES in violations, (
+            "an ignore list without nvidia-* lets the bot bump a CUDA wheel, so the "
+            f"deletion must report {_PIN_DEPENDABOT_GPU_IGNORES}, got: {violations}"
+        )
+
+    def test_the_pin_rejects_a_restored_uncomment_instruction(self) -> None:
+        """A restored "Uncomment when …" line must be reported by the ban."""
+        restored = (
+            "# Uncomment when the worker has a lockfile worth updating.\n"
+            f"{CONFORMING_DEPENDABOT_CONFIG}"
+        )
+
+        found = _stale_reenable_violations(DEPENDABOT_CONFIG, restored)
+
+        assert found, (
+            "a note that tells the next maintainer to re-enable an ecosystem must be "
+            "reported, else the ban is vacuous and the drift can return"
         )
