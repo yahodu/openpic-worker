@@ -10,7 +10,8 @@ so the standard can be specified before ``src/openpic_worker`` exists:
 * U7 — the environment template (conventions §7, §9);
 * U8 — the type-checker strictness and the no-``Any`` rule (conventions §8);
 * U9 — the CI merge gate runs the same four commands as I2 (conventions §10.1);
-* U10 — every test module declares the layer marker of its directory (§3).
+* U10 — every test module declares the layer marker of its directory (§3);
+* U11 — the lockfile guard tells a dependency edit from a config edit (§10.1 G3).
 
 Every guard is hermetic: it reads a file or runs a fixed command in the checkout,
 never the network, a container daemon or the wall clock beyond a duration budget.
@@ -22,6 +23,7 @@ import ast
 import json
 import re
 import shlex
+import shutil
 import subprocess
 import tomllib
 from collections.abc import Mapping
@@ -103,6 +105,44 @@ PINNED_CI_COMMANDS = (
 
 #: Tools the gate must not substitute for the pinned ones (conventions §8).
 FOREIGN_ANALYSIS_TOOLS = ("mypy", "pyright", "flake8", "pylint", "black", "isort")
+
+#: The workflow that carries the pull-request hygiene guards (conventions §10.1).
+PR_CHECKS_WORKFLOW = ".github/workflows/pr-checks.yml"
+
+#: The document that names the merge-gate conditions and the G3 gating set.
+CONVENTIONS_DOCUMENT = "docs/CONVENTIONS.md"
+
+#: The workflow job, and its check-run name, whose lock judgement is pinned (G3).
+LOCKFILE_JOB_NAME = "Lockfile consistency"
+LOCKFILE_GATING_NAME = f"PR Checks / {LOCKFILE_JOB_NAME}"
+
+#: The tool's own staleness test: it fails exactly when ``uv.lock`` is stale and
+#: never rewrites the lock. ``--locked`` is the documented equivalent.
+STALE_LOCK_CHECK_PATTERN = re.compile(r"uv\s+lock\s+--(?:check|locked)\b")
+
+#: The early exit the guard must keep while the project has no lock (bootstrap).
+ABSENT_LOCKFILE_PATTERN = re.compile(r"(?:\[\s*!\s*-f\s+uv\.lock\s*\]|test\s+!\s*-f\s+uv\.lock)")
+
+#: The name comparison the guard must no longer decide on: it cannot see whether
+#: a ``pyproject.toml`` edit touched a dependency.
+FILE_NAME_COMPARISON_FLAG = "--name-only"
+
+#: A pyproject table no tool reads, so appending it cannot move the lock.
+#: The mirror of PR #33's lint-only edit, which `uv lock --check` accepts.
+DEPENDENCY_NEUTRAL_EDIT = '\n[tool.probe]\nnote = "a dependency-neutral pyproject edit"\n'
+
+#: Timeout for one ``uv lock --check`` probe run.
+_PROBE_TIMEOUT_SECONDS = 180
+
+#: Paths a probe copy must not inherit: VCS state, the venv and tool caches.
+_PROBE_IGNORED_PATHS = (
+    ".git",
+    ".venv",
+    ".worktrees",
+    ".pytest_cache",
+    ".ruff_cache",
+    "__pycache__",
+)
 
 _COVERAGE_FLOOR_PERCENT = 90
 _LINE_LENGTH_LIMIT = 100
@@ -439,6 +479,256 @@ def _declared_markers(module: str, text: str) -> list[str]:
     return []
 
 
+def _workflow_job_blocks(text: str) -> dict[str, list[str]]:
+    """Group a workflow file into ``job id -> its raw lines``.
+
+    Only the indentation YAML guarantees is used: ``jobs:`` at column 0 and each
+    job id at column 2. That is enough to scope a guard to one job without a YAML
+    parser, and it keeps the pinned text readable when a reviewer compares it by
+    hand.
+
+    Args:
+        text: Workflow YAML as written.
+
+    Returns:
+        One entry per job, in file order, each including its id line.
+
+    """
+    blocks: dict[str, list[str]] = {}
+    job_id: str | None = None
+    buffer: list[str] = []
+    collecting = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(" "))
+        if not collecting:
+            collecting = stripped == "jobs:" and indent == 0
+            continue
+        if stripped and not stripped.startswith("#") and indent == 0:
+            break
+        if stripped and not stripped.startswith("#") and indent == 2 and stripped.endswith(":"):
+            if job_id is not None:
+                blocks[job_id] = buffer
+            job_id = stripped[:-1]
+            buffer = [line]
+            continue
+        if job_id is not None:
+            buffer.append(line)
+    if job_id is not None:
+        blocks[job_id] = buffer
+    return blocks
+
+
+def _workflow_job_name(block: list[str]) -> str | None:
+    """Return the ``name:`` a job block declares, if any.
+
+    Args:
+        block: Raw lines of one job, as ``_workflow_job_blocks`` returns them.
+
+    Returns:
+        The job's check-run name, or ``None`` when it declares none.
+
+    """
+    for line in block[1:]:
+        stripped = line.strip()
+        if stripped.startswith("name:") and len(line) - len(line.lstrip(" ")) == 4:
+            return stripped[len("name:") :].strip().strip("\"'")
+    return None
+
+
+def _job_block_by_name(text: str, name: str) -> list[str]:
+    """Return the job block whose check-run name is ``name``.
+
+    Args:
+        text: Workflow YAML as written.
+        name: The check-run name the job must declare.
+
+    Returns:
+        The job's raw lines.
+
+    """
+    blocks = _workflow_job_blocks(text)
+    declared: list[str] = []
+    for block in blocks.values():
+        job_name = _workflow_job_name(block)
+        if job_name == name:
+            return block
+        if job_name is not None:
+            declared.append(job_name)
+    message = (
+        f"{PR_CHECKS_WORKFLOW} must declare a job named '{name}'; it declares {sorted(declared)}"
+    )
+    raise AssertionError(message)
+
+
+def _job_scripts(block: list[str]) -> list[str]:
+    """Return the shell script of every ``run:`` step inside one job.
+
+    Args:
+        block: Raw lines of one job.
+
+    Returns:
+        One entry per ``run:`` step, with comment lines removed.
+
+    """
+    return _workflow_commands("\n".join(block))
+
+
+def _job_accepts_failure(block: list[str]) -> bool:
+    """Report whether any step of the job swallows a failure.
+
+    Args:
+        block: Raw lines of one job.
+
+    Returns:
+        True when a step sets ``continue-on-error: true``.
+
+    """
+    return re.search(r"continue-on-error:\s*true", "\n".join(block)) is not None
+
+
+def _gating_names(text: str) -> list[str]:
+    """Return the check-run names the G3 bullet of conventions §10.1 lists.
+
+    Args:
+        text: ``docs/CONVENTIONS.md`` as written.
+
+    Returns:
+        The names written as ``<workflow> / <job>`` inside the G3 bullet; empty
+        when the bullet is missing.
+
+    """
+    names: list[str] = []
+    collecting = False
+    for line in text.splitlines():
+        if line.startswith("- **G3**"):
+            collecting = True
+        elif collecting and (line.startswith("- **G") or line.strip().startswith("**Bootstrap")):
+            break
+        if collecting:
+            names.extend(re.findall(r"`([^`]* / [^`]*)`", line))
+    return names
+
+
+def _copy_checkout(repo_root: Path, destination: Path) -> Path:
+    """Copy the checkout into ``destination`` without VCS or tool state.
+
+    The probes edit and lock a throw-away tree, so neither the checkout nor its
+    ``uv.lock`` is at risk, and one probe cannot leak into the next.
+
+    Args:
+        repo_root: Checkout to copy.
+        destination: Directory to create, which must not exist yet.
+
+    Returns:
+        The copied project root.
+
+    """
+    shutil.copytree(
+        repo_root,
+        destination,
+        ignore=shutil.ignore_patterns(*_PROBE_IGNORED_PATHS),
+    )
+    return destination
+
+
+def _run_uv_lock_check(
+    project: Path, environment: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    """Ask ``uv`` whether a probe project's lock is stale, without the network.
+
+    ``--offline`` keeps the probe hermetic; every package the probe needs is in
+    the lock and therefore in the cache the gate's ``uv sync --frozen`` warmed.
+
+    Args:
+        project: Probe project root holding ``pyproject.toml`` and ``uv.lock``.
+        environment: Scrubbed environment from the ``tool_environment`` fixture.
+
+    Returns:
+        The completed process, with stdout and stderr captured as text.
+
+    """
+    uv = shutil.which("uv")
+
+    assert uv is not None, "uv must be installed to probe the lockfile guard"
+    return subprocess.run(
+        [uv, "lock", "--check", "--offline"],
+        cwd=project,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=_PROBE_TIMEOUT_SECONDS,
+        check=False,
+    )
+
+
+def _assert_probe_project_is_lockable(project: Path, environment: dict[str, str]) -> None:
+    """Fail loudly when the probe copy itself cannot be locked.
+
+    An unedited copy must pass, so a later failure can only come from the edit the
+    probe applies, never from a broken copy or a cold cache.
+
+    Args:
+        project: Probe project root.
+        environment: Scrubbed environment from the ``tool_environment`` fixture.
+
+    """
+    result = _run_uv_lock_check(project, environment)
+
+    assert result.returncode == 0, (
+        "the unedited probe copy must pass 'uv lock --check --offline' before an edit "
+        f"is applied, so the probe cannot be blamed on a broken copy; exit={result.returncode}\n"
+        f"STDOUT:\n{_tail(result.stdout)}\nSTDERR:\n{_tail(result.stderr)}"
+    )
+
+
+def _promote_first_dev_dependency_to_runtime(project: Path) -> str:
+    """Move a dev dependency into ``[project].dependencies`` of a probe copy.
+
+    The requirement is already in ``uv.lock``, so the probe needs no network: the
+    lock goes stale only because the project's own runtime metadata changed, which
+    is exactly the edit the guard exists to catch.
+
+    Args:
+        project: Probe project root.
+
+    Returns:
+        The requirement that was promoted to a runtime dependency.
+
+    """
+    path = project / "pyproject.toml"
+    text = path.read_text(encoding="utf-8")
+    groups = tomllib.loads(text).get("dependency-groups")
+
+    assert isinstance(groups, dict), (
+        "pyproject.toml must declare [dependency-groups] so the probe can promote a "
+        "locked package to a runtime dependency"
+    )
+    dev = groups.get("dev")
+
+    assert isinstance(dev, list) and dev and isinstance(dev[0], str), (
+        f"pyproject.toml must pin at least one dev dependency, got {dev!r}"
+    )
+    requirement = dev[0]
+
+    lines = text.splitlines(keepends=True)
+    in_project = False
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_project = stripped == "[project]"
+            continue
+        if in_project and stripped.startswith("dependencies ="):
+            assert stripped.startswith("dependencies = [") and stripped.endswith("]"), (
+                f"the probe needs [project].dependencies on a single line; found {stripped!r}"
+            )
+            lines[index] = f'dependencies = ["{requirement}"]\n'
+            path.write_text("".join(lines), encoding="utf-8")
+            return requirement
+    message = "pyproject.toml has no [project].dependencies line for the probe to edit"
+    raise AssertionError(message)
+
+
 class TestPytestConfiguration:
     """U3 — the registered markers and the default selection."""
 
@@ -765,4 +1055,172 @@ class TestContinuousIntegration:
             f"{CI_WORKFLOW} runs a tool the standard does not pin "
             f"(conventions §8 pins ruff and ty): {offenders}; the local gates would pass "
             "while the pull request check fails"
+        )
+
+
+class TestLockfileConsistencyGuard:
+    """U11 — the lockfile guard judges the lock, not the files that changed.
+
+    ``PR Checks / Lockfile consistency`` is a G3 gating name (conventions §10.1),
+    so a false positive blocks every merge. It used to redden on any
+    ``pyproject.toml`` change without a matching ``uv.lock`` change, which a
+    config-only edit can never produce because the lock carries no hash of the
+    project file (measured on PR #33, head ``d58ee22``). The pins below keep the
+    job, its gating name and its bootstrap skip, and require it to ask the tool
+    which owns the invariant — ``uv lock --check`` — instead.
+    """
+
+    def test_the_guard_is_a_gating_job_on_pull_requests(self, repo_root: Path) -> None:
+        """The job must keep its name, run on PRs, and stay a G3 gating name."""
+        workflow = _read(repo_root, PR_CHECKS_WORKFLOW)
+        gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+
+        _job_block_by_name(workflow, LOCKFILE_JOB_NAME)
+        assert "pull_request:" in workflow, (
+            f"{PR_CHECKS_WORKFLOW} must run the lockfile guard on pull_request; "
+            "a push-only guard cannot gate a merge"
+        )
+        assert gating, "docs/CONVENTIONS.md §10.1 must keep its G3 gating-name list"
+        assert LOCKFILE_GATING_NAME in gating, (
+            f"'{LOCKFILE_GATING_NAME}' must stay a G3 gating name (conventions §10.1); "
+            f"G3 lists: {gating}"
+        )
+
+    def test_the_guard_skips_cleanly_while_the_lockfile_is_absent(self, repo_root: Path) -> None:
+        """A checkout with no ``uv.lock`` must still pass, not fail."""
+        block = _job_block_by_name(_read(repo_root, PR_CHECKS_WORKFLOW), LOCKFILE_JOB_NAME)
+        guarding = [
+            script for script in _job_scripts(block) if ABSENT_LOCKFILE_PATTERN.search(script)
+        ]
+
+        assert guarding, (
+            f"the '{LOCKFILE_JOB_NAME}' job must keep an early exit keyed on a missing "
+            "uv.lock ([ ! -f uv.lock ]); a lock cannot be enforced before one exists"
+        )
+        assert any(re.search(r"^\s*exit 0\s*$", script, re.MULTILINE) for script in guarding), (
+            f"the missing-lock branch of '{LOCKFILE_JOB_NAME}' must exit 0, not fail the PR"
+        )
+
+    def test_the_guard_asks_uv_whether_the_lock_is_stale(self, repo_root: Path) -> None:
+        """The guard must delegate the decision to ``uv lock --check``."""
+        block = _job_block_by_name(_read(repo_root, PR_CHECKS_WORKFLOW), LOCKFILE_JOB_NAME)
+        scripts = _job_scripts(block)
+        invoking = [script for script in scripts if STALE_LOCK_CHECK_PATTERN.search(script)]
+
+        assert invoking, (
+            f"the '{LOCKFILE_JOB_NAME}' job must judge the lock with 'uv lock --check' "
+            "(or its documented equivalent 'uv lock --locked'): that command fails "
+            "exactly when uv.lock is stale and passes on a dependency-neutral "
+            f"pyproject.toml edit; the job runs: {scripts}"
+        )
+
+    def test_the_guard_does_not_decide_from_changed_file_names(self, repo_root: Path) -> None:
+        """A name comparison cannot tell a dependency edit from a config edit."""
+        block = _job_block_by_name(_read(repo_root, PR_CHECKS_WORKFLOW), LOCKFILE_JOB_NAME)
+        offenders = [
+            script for script in _job_scripts(block) if FILE_NAME_COMPARISON_FLAG in script
+        ]
+
+        assert offenders == [], (
+            f"'{FILE_NAME_COMPARISON_FLAG}' only reports that pyproject.toml changed, not "
+            "whether a dependency did, so it reddens every lint/config-only PR (PR #33); "
+            f"the job must judge the lock instead, it still runs: {offenders}"
+        )
+
+    def test_a_stale_lock_fails_the_guard_job(self, repo_root: Path) -> None:
+        """The staleness check must not be swallowed: a stale lock has to be red."""
+        block = _job_block_by_name(_read(repo_root, PR_CHECKS_WORKFLOW), LOCKFILE_JOB_NAME)
+        invoking = [
+            script for script in _job_scripts(block) if STALE_LOCK_CHECK_PATTERN.search(script)
+        ]
+
+        assert invoking, (
+            f"the '{LOCKFILE_JOB_NAME}' job must invoke 'uv lock --check' before its "
+            "failure mode can be pinned"
+        )
+        assert not _job_accepts_failure(block), (
+            f"'{LOCKFILE_JOB_NAME}' must not set 'continue-on-error: true': a dependency "
+            "edit without a re-lock has to redden the gating name"
+        )
+        swallowing = [script for script in invoking if "|| true" in script or "|| :" in script]
+
+        assert swallowing == [], (
+            "the staleness check must not be followed by '|| true': a swallowed failure "
+            f"reports a stale lock as green; offending scripts: {swallowing}"
+        )
+        missing_errexit = [
+            script for script in invoking if not re.search(r"set\s+-[a-z]*e", script)
+        ]
+
+        assert missing_errexit == [], (
+            "the script that runs 'uv lock --check' must stop on its failure "
+            f"('set -euo pipefail'); it does not: {missing_errexit}"
+        )
+
+    def test_the_guard_never_relocks_the_project(self, repo_root: Path) -> None:
+        """A guard that rewrites the lock would pass by hiding the staleness."""
+        block = _job_block_by_name(_read(repo_root, PR_CHECKS_WORKFLOW), LOCKFILE_JOB_NAME)
+        offenders = [
+            script
+            for script in _job_scripts(block)
+            if re.search(r"^\s*uv\s+lock(?![^\n]*--(?:check|locked))", script, re.MULTILINE)
+        ]
+
+        assert offenders == [], (
+            f"'{LOCKFILE_JOB_NAME}' must not run a bare 'uv lock': it rewrites the lock, "
+            "so the check would pass by hiding exactly the staleness it exists to report; "
+            f"offending scripts: {offenders}"
+        )
+
+    def test_a_dependency_neutral_pyproject_edit_keeps_the_lock_valid(
+        self,
+        repo_root: Path,
+        tmp_path: Path,
+        tool_environment: dict[str, str],
+    ) -> None:
+        """The lint-only edit that reddened PR #33 must leave the lock valid."""
+        project = _copy_checkout(repo_root, tmp_path / "neutral")
+        _assert_probe_project_is_lockable(project, tool_environment)
+        pyproject = project / "pyproject.toml"
+        lock_before = (project / "uv.lock").read_bytes()
+        pyproject.write_text(
+            pyproject.read_text(encoding="utf-8") + DEPENDENCY_NEUTRAL_EDIT,
+            encoding="utf-8",
+        )
+
+        result = _run_uv_lock_check(project, tool_environment)
+
+        assert result.returncode == 0, (
+            "a pyproject.toml edit that moves no dependency must leave the lock valid, "
+            "or the guard reddens every config-only PR (PR #33, head d58ee22, where "
+            f"'uv lock --check' passed); exit={result.returncode}\n"
+            f"STDOUT:\n{_tail(result.stdout)}\nSTDERR:\n{_tail(result.stderr)}"
+        )
+        assert (project / "uv.lock").read_bytes() == lock_before, (
+            "checking the lock must never rewrite it: a rewritten lock makes the working "
+            "tree dirty and the check meaningless"
+        )
+
+    def test_a_dependency_edit_without_a_relock_keeps_the_guard_red(
+        self,
+        repo_root: Path,
+        tmp_path: Path,
+        tool_environment: dict[str, str],
+    ) -> None:
+        """The invariant the guard exists for: a dependency edit needs a re-lock."""
+        project = _copy_checkout(repo_root, tmp_path / "dependency")
+        _assert_probe_project_is_lockable(project, tool_environment)
+        requirement = _promote_first_dev_dependency_to_runtime(project)
+
+        result = _run_uv_lock_check(project, tool_environment)
+        output = f"{result.stdout}{result.stderr}"
+
+        assert result.returncode == 1, (
+            f"adding '{requirement}' to [project].dependencies without re-locking must "
+            "fail the check; "
+            f"exit={result.returncode}\nSTDOUT:\n{_tail(result.stdout)}\nSTDERR:\n{_tail(result.stderr)}"
+        )
+        assert "needs to be updated" in output, (
+            "the failure must be uv's own stale-lock verdict, not an unrelated error "
+            f"(a broken probe tree or a cold offline cache); got:\n{_tail(output)}"
         )
