@@ -284,6 +284,11 @@ jobs:
 %(arm)s
 """
 
+#: The literal ``run:`` marker the template writes, and the folded one a spec swaps
+#: in to pin YAML's folding of a ``>`` scalar.
+_SYNTHETIC_RUN_MARKER = "        run: |"
+_FOLDED_RUN_MARKER = "        run: >-"
+
 #: The reference licence-free arm, as the shipped workflow writes it: check the
 #: archive against an inline digest, extract it, scan with full redaction, and end
 #: on the scan so its exit code is the step's exit code.
@@ -1994,6 +1999,31 @@ def _synthetic_scan_workflow(arm: str | None = None) -> str:
         "version": PINNED_GITLEAKS_VERSION,
         "arm": indented,
     }
+
+
+def _folded_scan_workflow(arm: str | None = None) -> str:
+    r"""Return the synthetic workflow with a folded ``run: >-`` licence-free arm.
+
+    ``_SYNTHETIC_WORKFLOW`` writes the arm as a literal ``|`` block, so the folded
+    variant swaps that one marker: YAML then joins the arm's consecutive lines with
+    a space, which is the reading the shipped ``ci.yml`` relies on at its own
+    ``run: >-`` step. Swapping the marker in the template keeps the product text out
+    of the spec.
+
+    Args:
+        arm: The licence-free arm's run body; the reference body when omitted.
+
+    Returns:
+        Workflow YAML as text whose licence-free arm is a folded scalar.
+
+    """
+    text = _synthetic_scan_workflow(arm)
+    occurrences = text.count(_SYNTHETIC_RUN_MARKER)
+    assert occurrences == 1, (
+        "the template must carry exactly one literal run marker for the folded variant "
+        f"to swap, got {occurrences} in {text!r}"
+    )
+    return text.replace(_SYNTHETIC_RUN_MARKER, _FOLDED_RUN_MARKER)
 
 
 def _is_placeholder(value: str) -> bool:
@@ -4335,6 +4365,104 @@ class TestSecretScanClassifier:
         assert "|| true" in violations[_PIN_ABSORBER_TRAILER], (
             "the detail must name the trailer it refused, '|| true', got: "
             f"{violations[_PIN_ABSORBER_TRAILER]!r}"
+        )
+
+    @pytest.mark.parametrize("prefix", ["true ||", "if true; then"])
+    def test_a_folded_scalar_does_not_hide_a_prefix_short_circuit(self, prefix: str) -> None:
+        r"""YAML folds a ``>`` scalar onto one line, so the prefix still short-circuits.
+
+        ``run: >-`` joins the scalar's consecutive lines with a space, so the engine
+        hands the shell ``true || "$RUNNER_TEMP/gitleaks" git . …`` as one command: the
+        scan runs only when the left command fails, the step still exits 0, and a leak
+        goes unscanned.  A reader that keeps the physical lines sees the invocation
+        alone on its line and accepts it — the same fail-open the single-line and
+        backslash-continuation forms had.
+        """
+        arm = _REFERENCE_ARM.replace(
+            '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner',
+            f'{prefix}\n"$RUNNER_TEMP/gitleaks" git . --redact --no-banner',
+        )
+
+        violations = _secret_scan_violations(_folded_scan_workflow(arm=arm))
+
+        assert _PIN_ABSORBER_TRAILER in violations, (
+            f"a folded scalar whose scan is joined to {prefix!r} by the fold must report "
+            f"{_PIN_ABSORBER_TRAILER} (the scan never runs while the step exits 0), "
+            f"got: {violations}"
+        )
+        assert prefix in violations[_PIN_ABSORBER_TRAILER], (
+            f"the detail must name the control operator it refused, {prefix!r}, got: "
+            f"{violations[_PIN_ABSORBER_TRAILER]!r}"
+        )
+
+    def test_a_folded_scalar_keeps_a_trailer_on_the_next_line_refused(self) -> None:
+        """The folded trailer row stays refused: the control for the prefix direction.
+
+        The invocation is the scalar's second-to-last physical line and its last folded
+        half, so the fold leaves ``|| true`` behind the scan on one logical line.  The
+        refusal must survive the fold, which is what keeps the prefix row's RED
+        attributable to the prefix alone.
+        """
+        arm = _REFERENCE_ARM.replace(
+            '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner',
+            '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner\n|| true',
+        )
+
+        violations = _secret_scan_violations(_folded_scan_workflow(arm=arm))
+
+        assert _PIN_ABSORBER_TRAILER in violations, (
+            "a folded scalar whose scan is followed by `|| true` on the next line must "
+            f"report {_PIN_ABSORBER_TRAILER} (a leak would be absorbed), got: {violations}"
+        )
+        assert "|| true" in violations[_PIN_ABSORBER_TRAILER], (
+            "the detail must name the trailer it refused, '|| true', got: "
+            f"{violations[_PIN_ABSORBER_TRAILER]!r}"
+        )
+
+    def test_a_blank_line_keeps_the_next_paragraph_off_the_scan_line(self) -> None:
+        """A blank line ends a folded paragraph, so the line below it stays its own.
+
+        YAML joins only the consecutive lines of one paragraph.  The flag paragraph
+        after the blank line is therefore not the invocation's trailing text and the
+        arm stays refused; a fold that joined the whole body would read
+        ``--log-opts=HEAD`` as one of the scan's own flags and accept the arm.
+        """
+        arm = f"{_REFERENCE_ARM}\n--log-opts=HEAD\n"
+
+        violations = _secret_scan_violations(_folded_scan_workflow(arm=arm))
+
+        assert _PIN_ABSORBER_TRAILER in violations, (
+            "a blank line ends the folded paragraph, so the flag line below it is a line "
+            f"of its own and must stay refused; got: {violations}"
+        )
+        assert "--log-opts=HEAD" in violations[_PIN_ABSORBER_TRAILER], (
+            "the detail must name the line the fold kept off the scan's line, "
+            f"'--log-opts=HEAD', got: {violations[_PIN_ABSORBER_TRAILER]!r}"
+        )
+
+    def test_an_escaped_backslash_does_not_continue_the_line(self) -> None:
+        r"""An even run of backslashes is one escaped backslash, not a continuation.
+
+        ``echo done\\`` ends the shell's line: the second backslash quotes the first,
+        so the invocation below it is a command of its own and the arm is legal.
+        Folding any trailing backslash joins the scan onto ``echo done\`` and refuses a
+        legal arm, so only an odd run may continue the line.
+        """
+        escaped = "echo done" + "\\\\"
+        arm = _REFERENCE_ARM.replace(
+            '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner',
+            f'{escaped}\n"$RUNNER_TEMP/gitleaks" git . --redact --no-banner',
+        )
+
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=arm))
+
+        assert _PIN_ABSORBER_TRAILER not in violations, (
+            "an escaped backslash ends the shell's line, so the scan below it is a "
+            "command of its own and the arm is legal; got: "
+            f"{violations.get(_PIN_ABSORBER_TRAILER)!r}"
+        )
+        assert violations == {}, (
+            f"the escaped-backslash arm is legal in every direction, got: {violations}"
         )
 
     @pytest.mark.parametrize(
