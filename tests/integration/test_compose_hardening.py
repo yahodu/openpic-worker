@@ -1891,6 +1891,43 @@ def test_an_alias_is_judged_by_the_definition_in_force(extra: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "definitions",
+    [
+        pytest.param(
+            ('x-a: &tok ""', 'x-b: whatever  # &tok "hunter2"'),
+            id="a-mention-on-an-unrelated-line",
+        ),
+        pytest.param(
+            ('x-a: &tok ""', 'x-b: &tok2 ""  # &tok "hunter2"'),
+            id="a-mention-on-a-line-that-defines-another-anchor",
+        ),
+    ],
+)
+def test_an_anchor_mentioned_only_in_a_later_inline_comment_defines_nothing(
+    definitions: tuple[str, ...],
+) -> None:
+    """An anchor named only after a ``#`` is comment text, not a definition.
+
+    The definition in force writes no value, so the entry that aliases it writes
+    nothing and must pass. A later line that mentions the same ``&name`` only
+    inside an inline comment defines nothing: reading it as a second definition
+    would make the name ambiguous and report a legitimate entry as an offender.
+    The second row mentions the name in the comment of a line that also defines a
+    different anchor, so the comment text may not leak into that definition
+    either, as a node or as a name. Both documents are accepted, so the comment
+    alone decides them.
+    """
+    document = _compose_document_with_anchors(definitions, LITERAL_ANCHOR_ENTRIES)
+
+    missing, offenders = _credential_report(document)
+
+    assert missing == [], f"the document must declare every credential: {missing}"
+    assert offenders == [], (
+        f"a comment mention defines nothing, so no entry writes a value: {offenders}"
+    )
+
+
+@pytest.mark.parametrize(
     ("definitions", "entry", "resolved"),
     [
         pytest.param(
