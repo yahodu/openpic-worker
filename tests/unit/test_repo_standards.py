@@ -334,6 +334,11 @@ _SUBPROCESS_TIMEOUT_SECONDS = 180
 #: The per-file table holds ignores too, so conventions §8 reaches its codes.
 PER_FILE_IGNORES_HEADER = "[tool.ruff.lint.per-file-ignores]"
 
+#: The table that holds the global ``ignore`` array, and the key it is written
+#: under. The table also holds ``select``, whose members need no reason.
+RUFF_LINT_HEADER = "[tool.ruff.lint]"
+RUFF_IGNORE_KEY = "ignore"
+
 #: The two phrases ruff prints when it drops one member of a conflicting pair.
 #: A run that prints either has narrowed the pinned ``select`` set unreasoned.
 RUFF_CONFLICT_MARKERS = ("incompatible", "Ignoring")
@@ -364,7 +369,8 @@ _ENV_NAME_PATTERN = re.compile(r"[A-Z][A-Z0-9_]*")
 _PLACEHOLDER_SEGMENT = re.compile(r"<[^<>]+>")
 #: An inline comment after a value; whitespace-separated so a `#` in a value stays.
 _INLINE_COMMENT = re.compile(r"\s+#.*$")
-#: The characters YAML and dotenv use to quote a scalar; one matching pair may wrap it.
+#: The characters YAML, dotenv and TOML use to quote a scalar; one matching pair
+#: may wrap it.
 _QUOTE_CHARACTERS = frozenset({'"', "'"})
 #: The values the two placeholder definitions must agree on: the shapes compose's
 #: env parser normalises, the placeholders, and the working values it must reject.
@@ -598,18 +604,95 @@ def _toml_table_lines(text: str, header: str) -> list[str]:
     return body
 
 
-def _unreasoned_per_file_lines(lines: list[str]) -> list[str]:
-    """Return the per-file ignore lines that carry a rule code and no reason.
+def _toml_array_lines(text: str, header: str, key: str) -> list[str]:
+    """Return the written lines of one multi-line array inside a TOML table.
 
-    Conventions §8 reaches every ignore, and an ignore is a ``(glob, code)``
-    pair, so the reason is a property of the *line*: a code declared under a
-    second glob needs its own reason even when the same code is reasoned
-    elsewhere in the table. A line that carries no quoted rule code (a glob
-    opening its array) is not judged here, and a line that carries several
-    codes is left to the own-line rule, so each property has one owner.
+    A reason lives in a trailing comment, which TOML parsing discards, so the
+    caller needs the lines. Only the array named by ``key`` is returned: a
+    sibling array of the same table (``select``) carries codes too, and so does
+    an array of another table (``[tool.ruff.lint.per-file-ignores]``), but
+    neither declares this array's members.
+
+    A one-line array (``ignore = ["D203", "D213"]``) returns no lines: its codes
+    share one line, so a single trailing comment would reason all of them.
+    Returning nothing makes the caller's "every code was seen" assertion fail,
+    which is fail-closed rather than a silent pass.
 
     Args:
-        lines: Table body lines, as returned by :func:`_toml_table_lines`.
+        text: TOML document as written.
+        header: Exact table header the array belongs to.
+        key: Array key inside that table.
+
+    Returns:
+        The array body lines in file order, stripped, without the brackets.
+
+    """
+    members: list[str] = []
+    opening = False
+    for line in _toml_table_lines(text, header):
+        if not opening:
+            name, separator, value = line.partition("=")
+            if not separator or name.strip() != key or not value.strip().startswith("["):
+                continue
+            opening = True
+            if "]" in value.strip()[1:]:
+                return []
+            continue
+        if line.startswith("]"):
+            break
+        members.append(line)
+    return members
+
+
+def _trailing_comment(line: str) -> str | None:
+    """Return the comment text after the first ``#`` outside a quoted span.
+
+    A key and its string values are quoted, and a glob may hold a ``#`` of its
+    own (``"src/#gen/**"``). Splitting on the first ``#`` cuts inside the glob
+    and reads the rest of the declaration as a reason, which already holds more
+    than :data:`_MINIMUM_REASON_WORDS` words, so a reasonless declaration under
+    such a glob would be accepted. Only a ``#`` outside the quoted spans starts
+    the comment.
+
+    Args:
+        line: One stripped table-body line.
+
+    Returns:
+        The comment text without its ``#``, stripped, or ``None`` when the line
+        carries no trailing comment.
+
+    """
+    quote = ""
+    index = 0
+    while index < len(line):
+        character = line[index]
+        if quote:
+            if character == "\\" and quote == '"':
+                index += 2
+                continue
+            if character == quote:
+                quote = ""
+        elif character in _QUOTE_CHARACTERS:
+            quote = character
+        elif character == "#":
+            return line[index + 1 :].strip()
+        index += 1
+    return None
+
+
+def _unreasoned_code_lines(lines: list[str]) -> list[str]:
+    """Return the ignore lines that carry a rule code and no reason of their own.
+
+    Conventions §8 reaches every ignore, and a reason is a property of the
+    *declaration line*: the same code may be ignored under a per-file glob or in
+    another array, and a reason written there is not this declaration's reason.
+    A line that carries no quoted rule code (an array opener) is not judged
+    here, and a line that carries several codes is left to the caller's own-line
+    rule, so each property has one owner.
+
+    Args:
+        lines: Array body lines, as returned by :func:`_toml_array_lines` or
+            :func:`_toml_table_lines`.
 
     Returns:
         The offending lines in file order, each one either without a trailing
@@ -621,13 +704,32 @@ def _unreasoned_per_file_lines(lines: list[str]) -> list[str]:
     for line in lines:
         if _RUFF_RULE_CODE.search(line) is None:
             continue
-        if "#" not in line:
-            unreasoned.append(line)
-            continue
-        reason = line.split("#", 1)[1].strip()
-        if len(reason.split()) < _MINIMUM_REASON_WORDS:
+        reason = _trailing_comment(line)
+        if reason is None or len(reason.split()) < _MINIMUM_REASON_WORDS:
             unreasoned.append(line)
     return unreasoned
+
+
+def _unreasoned_per_file_lines(lines: list[str]) -> list[str]:
+    """Return the per-file ignore lines that carry a rule code and no reason.
+
+    Conventions §8 reaches every ignore, and an ignore is a ``(glob, code)``
+    pair, so the reason is a property of the *line*: a code declared under a
+    second glob needs its own reason even when the same code is reasoned
+    elsewhere in the table. :func:`_unreasoned_code_lines` owns that decision,
+    so the global ``ignore`` array and this table cannot drift apart, and its
+    quoted-span scan keeps a ``#`` inside a glob from being read as the comment.
+
+    Args:
+        lines: Table body lines, as returned by :func:`_toml_table_lines`.
+
+    Returns:
+        The offending lines in file order, each one either without a trailing
+        ``# ...`` comment or with a reason shorter than
+        :data:`_MINIMUM_REASON_WORDS` words.
+
+    """
+    return _unreasoned_code_lines(lines)
 
 
 def _option_tokens(mapping: Mapping[str, object], key: str, *, where: str) -> list[str]:
@@ -2447,26 +2549,114 @@ class TestRuffConfiguration:
         )
 
     def test_every_ignored_rule_carries_a_reason(self, repo_root: Path) -> None:
-        """Each ignored rule must be written on a line that carries a reason comment."""
+        """Each ignored rule must carry a reason on the line that declares it.
+
+        Conventions §8: "every ``ignore`` has a one-line reason in
+        ``pyproject.toml``". The reason belongs to the declaration: it must be a
+        trailing ``# ...`` on the line inside ``[tool.ruff.lint]``'s ``ignore``
+        array that writes the code. ``select`` needs no reason, and a reason in
+        ``[tool.ruff.lint.per-file-ignores]`` is not the global entry's reason —
+        ``S101`` is ignored for ``tests/**`` with a reason, so a scan over the
+        whole file let a reasonless global ``"S101",`` borrow that line and stay
+        green. :func:`_unreasoned_code_lines` owns the per-line decision so the
+        synthetic cases below drive the real rule instead of a copy of it.
+        """
+        text = _read(repo_root, "pyproject.toml")
         lint = _table(_load_toml(repo_root / "pyproject.toml"), "tool", "ruff", "lint")
-        ignored = lint.get("ignore", [])
+        ignored = lint.get(RUFF_IGNORE_KEY, [])
         assert isinstance(ignored, list), "[tool.ruff.lint].ignore must be a TOML array"
         codes = [item for item in ignored if isinstance(item, str)]
-        lines = (repo_root / "pyproject.toml").read_text(encoding="utf-8").splitlines()
+        lines = _toml_array_lines(text, RUFF_LINT_HEADER, RUFF_IGNORE_KEY)
 
-        reasons: list[str] = []
-        for code in codes:
-            matching = [line for line in lines if f'"{code}"' in line and "#" in line]
-            assert matching, (
-                f"ignored rule {code} must sit on a line with a trailing reason comment"
-            )
-            reasons.append(matching[0].split("#", 1)[1].strip())
+        unseen = [code for code in codes if not any(f'"{code}"' in line for line in lines)]
+        assert unseen == [], (
+            "every [tool.ruff.lint].ignore code must be declared on a line of the "
+            "ignore array this guard reads, or its reason cannot be judged; "
+            f"these were not seen: {unseen}"
+        )
 
-        assert len(reasons) == len(codes)
-        for code, reason in zip(codes, reasons, strict=True):
-            assert len(reason.split()) >= _MINIMUM_REASON_WORDS, (
-                f"ignored rule {code} needs a one-line reason, got {reason!r}"
-            )
+        unreasoned = _unreasoned_code_lines(lines)
+        assert unreasoned == [], (
+            "every [tool.ruff.lint].ignore line that writes a code must carry its "
+            "own trailing '# reason' comment of at least "
+            f"{_MINIMUM_REASON_WORDS} words, inside the ignore array itself; a "
+            "reason in [tool.ruff.lint].select or [tool.ruff.lint.per-file-ignores] "
+            f"is not this entry's reason (conventions §8); these carry none or too "
+            f"few: {unreasoned}"
+        )
+
+    def test_a_global_ignore_reasonless_in_its_array_cannot_borrow_a_per_file_reason(self) -> None:
+        """A reason written for another table is not this declaration's reason.
+
+        ``S101`` is ignored for ``tests/**`` with a reason and ignored globally
+        without one, so the global entry is an unreasoned ignore of its own
+        (conventions §8). A scan over the whole document reads the reasoned
+        per-file line and stays green; the array-scoped line scan reports the
+        reasonless global line.
+        """
+        text = f"""
+{RUFF_LINT_HEADER}
+ignore = [
+    "S101",
+]
+
+{PER_FILE_IGNORES_HEADER}
+"tests/**" = [
+    "S101",  # specs assert with a bare assert
+]
+"""
+
+        lines = _toml_array_lines(text, RUFF_LINT_HEADER, RUFF_IGNORE_KEY)
+
+        assert _unreasoned_code_lines(lines) == ['"S101",']
+
+    def test_a_reasoned_global_ignore_declaration_is_not_reported(self) -> None:
+        """A global entry with its own reason is accepted, so the rule is not vacuous."""
+        text = f"""
+{RUFF_LINT_HEADER}
+ignore = [
+    "D203",  # conflicting pair: D211 is the chosen shape
+]
+"""
+
+        lines = _toml_array_lines(text, RUFF_LINT_HEADER, RUFF_IGNORE_KEY)
+
+        assert _unreasoned_code_lines(lines) == []
+
+    def test_a_global_ignore_reason_below_the_minimum_word_count_is_reported(self) -> None:
+        """A one-word reason is not a reason; the minimum word count still bites."""
+        text = f"""
+{RUFF_LINT_HEADER}
+ignore = [
+    "D203",  # conflict
+]
+"""
+
+        lines = _toml_array_lines(text, RUFF_LINT_HEADER, RUFF_IGNORE_KEY)
+
+        assert _unreasoned_code_lines(lines) == ['"D203",  # conflict']
+
+    def test_a_select_member_is_not_judged_by_the_ignore_guard(self) -> None:
+        """Only the ignore array is judged: a selected rule family needs no reason.
+
+        ``T20`` looks like an ignore code to the rule-code pattern, so a guard
+        that reads the whole ``[tool.ruff.lint]`` table demands a reason for a
+        member of ``select`` and refuses the documented rule set.
+        """
+        text = f"""
+{RUFF_LINT_HEADER}
+select = [
+    "T20",
+]
+ignore = [
+    "D203",  # conflicting pair: D211 is the chosen shape
+]
+"""
+
+        lines = _toml_array_lines(text, RUFF_LINT_HEADER, RUFF_IGNORE_KEY)
+
+        assert lines == ['"D203",  # conflicting pair: D211 is the chosen shape']
+        assert _unreasoned_code_lines(lines) == []
 
     def test_every_per_file_ignored_rule_carries_a_reason(self, repo_root: Path) -> None:
         """Each per-file ignore must be written on a line that carries a reason.
@@ -2578,6 +2768,35 @@ class TestRuffConfiguration:
         lines = _toml_table_lines(text, PER_FILE_IGNORES_HEADER)
 
         assert _unreasoned_per_file_lines(lines) == ['"S101",  # todo']
+
+    def test_a_per_file_glob_holding_a_hash_is_still_judged_by_its_own_reason(self) -> None:
+        """A ``#`` inside the quoted glob is not the comment delimiter.
+
+        ``"src/#gen/**" = ["S101"]`` carries no reason. Splitting on the first
+        ``#`` cuts inside the glob and reads ``gen/**" = ["S101"],`` as the
+        reason, which already holds more than the minimum word count, so a
+        reasonless declaration under such a glob was accepted. The delimiter is
+        the first ``#`` outside the quoted key and the quoted codes.
+        """
+        text = f"""
+{PER_FILE_IGNORES_HEADER}
+"src/#gen/**" = ["S101"]
+"""
+
+        lines = _toml_table_lines(text, PER_FILE_IGNORES_HEADER)
+
+        assert _unreasoned_per_file_lines(lines) == ['"src/#gen/**" = ["S101"]']
+
+    def test_a_reasoned_per_file_glob_holding_a_hash_is_not_reported(self) -> None:
+        """The same glob with a trailing reason of its own is accepted."""
+        text = f"""
+{PER_FILE_IGNORES_HEADER}
+"src/#gen/**" = ["S101"],  # generated specs keep bare asserts
+"""
+
+        lines = _toml_table_lines(text, PER_FILE_IGNORES_HEADER)
+
+        assert _unreasoned_per_file_lines(lines) == []
 
     @pytest.mark.parametrize(
         ("gate", "command"),
