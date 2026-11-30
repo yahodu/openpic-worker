@@ -426,16 +426,18 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   is likewise exempt on any `dependabot/` or `renovate/` head.
 - **G3** the gating name set is present on the head: `CI / Lint & format`,
   `CI / Type check`, `CI / Tests`, `CI / Dependency audit (runtime)`,
+  `CI / Integration (compose stack)`,
   `CI / Secret scan (gitleaks)`, `PR Checks / Branch name`,
   `PR Checks / PR title (conventional commits)`, `PR Checks / Lockfile consistency`,
   `PR Checks / Env var documentation`, `CodeQL / Analyze (python)`,
   `Security / Dependency review`.
   **Bootstrap carve-out (G2 and G3).** Each Python name follows its own
   detector. While `CI / Detect project layout` reports no Python project
-  (`pyproject.toml` absent), the four `CI / …` names — `CI / Lint & format`,
-  `CI / Type check`, `CI / Tests`, `CI / Dependency audit (runtime)` — report
-  `SKIPPED` and are neither a G2 failure nor required by G3: *not applicable*,
-  never passing. `CodeQL / Analyze (python)` follows `CodeQL / Detect project
+  (`pyproject.toml` absent), the five `CI / …` names — `CI / Lint & format`,
+  `CI / Type check`, `CI / Tests`, `CI / Dependency audit (runtime)`,
+  `CI / Integration (compose stack)` — report `SKIPPED` and are neither a G2
+  failure nor required by G3: *not applicable*, never passing.
+  `CodeQL / Analyze (python)` follows `CodeQL / Detect project
   layout`, which also requires at least one `.py` source, so it is exempt on
   the same terms while that detector reports no Python project — no
   `pyproject.toml` or no `.py` file on the head. Every other gating name, and
