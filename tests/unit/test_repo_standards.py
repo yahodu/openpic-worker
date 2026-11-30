@@ -7043,6 +7043,22 @@ updates:
       - {dependency-name: "a\\\\b"}
 """
 
+#: The same doubling in a *single*-quoted value. YAML has no backslash escape
+#: inside a single-quoted scalar, so ``\\`` there is the two characters it is
+#: written as and the name it states is ``a``, two backslashes and ``b``; this
+#: reader decodes only a double-quoted value, so the record names the same
+#: dependency the file states. The row holds the verbatim half of the writer's
+#: two quoting styles, where the neighbouring escaped-backslash row holds the
+#: decoded half.
+DEPENDABOT_FLOW_ITEM_SINGLE_QUOTED_BACKSLASH_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      - {dependency-name: 'a\\\\b'}
+"""
+
 #: The same doubling in the ``directory`` value, which sits outside every
 #: ``ignore:`` list. YAML reads ``/it's # 1``; the collapse of a doubled ``''``
 #: that the ignore items apply does not reach this key, so the record keeps the
@@ -8100,6 +8116,11 @@ class TestDependabotUpdateEcosystems:
                 ("a\\b",),
             ),
             (
+                "flow-item-single-quoted-backslash-verbatim",
+                DEPENDABOT_FLOW_ITEM_SINGLE_QUOTED_BACKSLASH_ENTRY,
+                ("a\\\\b",),
+            ),
+            (
                 "dash-item-quoted",
                 DEPENDABOT_QUOTED_ITEM_ENTRY,
                 GPU_SENSITIVE_DEPENDENCIES,
@@ -8144,6 +8165,7 @@ class TestDependabotUpdateEcosystems:
             "block-item-double-quote-escape",
             "flow-item-non-quote-escape-verbatim",
             "flow-item-escaped-backslash-decoded",
+            "flow-item-single-quoted-backslash-verbatim",
             "dash-item-quoted",
             "colon-no-space",
         ),
@@ -8224,6 +8246,15 @@ class TestDependabotUpdateEcosystems:
         the subset while the neighbouring non-quote rows hold the verbatim
         half. PyYAML agrees with that row's expected name, so the
         one-exception sentence below still names the tab row alone.
+
+        A backslash is not an escape in a single-quoted scalar: ``\\`` there
+        stays the two characters it is written as, and the
+        ``flow-item-single-quoted-backslash-verbatim`` row holds that verbatim
+        read. The double-quoted decode above applies to the double-quoted
+        branch only, so a reader that applied it to a single-quoted value would
+        name a dependency the file does not state. PyYAML reads the same two
+        backslashes from that row, so the one-exception sentence below still
+        names the tab row alone here too.
 
         The other two rows pin where a quote does and does not open a scalar. A
         quoted item after a ``- `` marker is a scalar (``- "deps"``), while
