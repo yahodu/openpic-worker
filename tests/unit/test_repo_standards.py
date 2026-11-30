@@ -284,6 +284,11 @@ jobs:
 %(arm)s
 """
 
+#: The literal ``run:`` marker the template writes, and the folded one a spec swaps
+#: in to pin YAML's folding of a ``>`` scalar.
+_SYNTHETIC_RUN_MARKER = "        run: |"
+_FOLDED_RUN_MARKER = "        run: >-"
+
 #: The reference licence-free arm, as the shipped workflow writes it: check the
 #: archive against an inline digest, extract it, scan with full redaction, and end
 #: on the scan so its exit code is the step's exit code.
@@ -449,6 +454,11 @@ _JOB_KEY = re.compile(
 
 #: The YAML markers that introduce a block scalar rather than an inline value.
 _BLOCK_SCALAR_MARKERS = frozenset({"|", "|-", "|+", ">", ">-", ">+"})
+
+#: The block scalar markers that fold their lines: a ``>`` scalar joins consecutive
+#: lines with one space, so the engine hands the shell one command, while ``|``
+#: keeps every newline.
+_FOLDED_SCALAR_MARKERS = frozenset({">", ">-", ">+"})
 
 #: One ``github.event_name`` comparison inside a job-level ``if:`` expression.
 _EVENT_NAME_COMPARISON = re.compile(
@@ -1152,12 +1162,46 @@ def _job_environment(body: list[str]) -> dict[str, str]:
     return environment
 
 
+def _fold_scalar_lines(lines: list[str]) -> str:
+    r"""Join a folded ``>`` scalar's lines the way YAML folds them.
+
+    In a ``>`` block, consecutive non-empty lines are one paragraph and the engine
+    hands the shell one line with a single space between them, so a prefix written
+    on the line above an invocation still prefixes it. A blank line ends the
+    paragraph and the next one starts on a new line, so two paragraphs stay two
+    commands. The lines arrive stripped and comment-free, exactly as
+    ``_parse_step`` collected them, so the fold never sees a source comment.
+
+    Args:
+        lines: The run body's physical lines, an empty entry for a blank line.
+
+    Returns:
+        The body after folding, paragraphs separated by a newline.
+
+    """
+    paragraphs: list[str] = []
+    current: list[str] = []
+    for line in lines:
+        if line:
+            current.append(line)
+            continue
+        if current:
+            paragraphs.append(" ".join(current))
+            current = []
+    if current:
+        paragraphs.append(" ".join(current))
+    return "\n".join(paragraphs)
+
+
 def _parse_step(position: int, lines: list[str]) -> _WorkflowStep:
     """Parse one step of a ``steps:`` sequence.
 
     The first line arrives already stripped of ``- `` and every continuation line
     is dedented by the step's own indentation, so a key at relative indentation 0
     belongs to the step and anything deeper belongs to that key's block.
+
+    A ``>`` run body is folded here, because the engine joins its lines into one
+    command; a ``|`` body keeps its newlines.
 
     Args:
         position: Zero-based position of the step in the sequence.
@@ -1170,6 +1214,7 @@ def _parse_step(position: int, lines: list[str]) -> _WorkflowStep:
     scalars: dict[str, str] = {}
     blocks: dict[str, list[str]] = {"env": [], "with": []}
     command_lines: list[str] = []
+    folded = False
     mode: str | None = None
     for line in lines:
         stripped = line.strip()
@@ -1187,6 +1232,7 @@ def _parse_step(position: int, lines: list[str]) -> _WorkflowStep:
             mode = key
             if key == "run":
                 command_lines = [] if value in _BLOCK_SCALAR_MARKERS else [value]
+                folded = value in _FOLDED_SCALAR_MARKERS
             elif key in blocks:
                 blocks[key] = []
             else:
@@ -1196,12 +1242,13 @@ def _parse_step(position: int, lines: list[str]) -> _WorkflowStep:
             command_lines.append(stripped)
         elif mode in blocks:
             blocks[mode].append(stripped)
+    command = _fold_scalar_lines(command_lines) if folded else "\n".join(command_lines)
     return _WorkflowStep(
         position=position,
         name=scalars.get("name"),
         condition=scalars.get("if"),
         uses=scalars.get("uses"),
-        run="\n".join(command_lines).strip(),
+        run=command.strip(),
         continue_on_error=scalars.get("continue-on-error"),
         environment=_mapping_entries(blocks["env"]),
         identifier=scalars.get("id"),
@@ -1303,8 +1350,10 @@ def _logical_command_lines(command: str) -> list[str]:
     A trailing backslash joins its line to the next one, so ``true || \`` and the
     invocation below it are one command and a prefix before them applies to the
     scan. The join drops the backslash and keeps both halves as written, because
-    the shell removes only the backslash-newline pair. A backslash with no line
-    after it is kept, so an unterminated arm reads exactly as it is written.
+    the shell removes only the backslash-newline pair. A run of two backslashes is
+    one escaped backslash, so an even run ends the line: only an odd run continues
+    it, because the last backslash is the pair the shell removes. A backslash with
+    no line after it is kept, so an unterminated arm reads exactly as it is written.
 
     Args:
         command: The run body.
@@ -1318,7 +1367,8 @@ def _logical_command_lines(command: str) -> list[str]:
     pending = ""
     for position, line in enumerate(physical):
         pending += line
-        if not pending.endswith("\\") or position == len(physical) - 1:
+        escapes = len(line) - len(line.rstrip("\\"))
+        if escapes % 2 == 0 or position == len(physical) - 1:
             logical.append(pending)
             pending = ""
             continue
@@ -1994,6 +2044,31 @@ def _synthetic_scan_workflow(arm: str | None = None) -> str:
         "version": PINNED_GITLEAKS_VERSION,
         "arm": indented,
     }
+
+
+def _folded_scan_workflow(arm: str | None = None) -> str:
+    r"""Return the synthetic workflow with a folded ``run: >-`` licence-free arm.
+
+    ``_SYNTHETIC_WORKFLOW`` writes the arm as a literal ``|`` block, so the folded
+    variant swaps that one marker: YAML then joins the arm's consecutive lines with
+    a space, which is the reading the shipped ``ci.yml`` relies on at its own
+    ``run: >-`` step. Swapping the marker in the template keeps the product text out
+    of the spec.
+
+    Args:
+        arm: The licence-free arm's run body; the reference body when omitted.
+
+    Returns:
+        Workflow YAML as text whose licence-free arm is a folded scalar.
+
+    """
+    text = _synthetic_scan_workflow(arm)
+    occurrences = text.count(_SYNTHETIC_RUN_MARKER)
+    assert occurrences == 1, (
+        "the template must carry exactly one literal run marker for the folded variant "
+        f"to swap, got {occurrences} in {text!r}"
+    )
+    return text.replace(_SYNTHETIC_RUN_MARKER, _FOLDED_RUN_MARKER)
 
 
 def _is_placeholder(value: str) -> bool:
@@ -4335,6 +4410,105 @@ class TestSecretScanClassifier:
         assert "|| true" in violations[_PIN_ABSORBER_TRAILER], (
             "the detail must name the trailer it refused, '|| true', got: "
             f"{violations[_PIN_ABSORBER_TRAILER]!r}"
+        )
+
+    @pytest.mark.parametrize("prefix", ["true ||", "if true; then"])
+    def test_a_folded_scalar_does_not_hide_a_prefix_short_circuit(self, prefix: str) -> None:
+        r"""YAML folds a ``>`` scalar onto one line, so the prefix still short-circuits.
+
+        ``run: >-`` joins the scalar's consecutive lines with a space, so the engine
+        hands the shell ``true || "$RUNNER_TEMP/gitleaks" git . …`` as one command: the
+        scan runs only when the left command fails, the step still exits 0, and a leak
+        goes unscanned.  A reader that keeps the physical lines sees the invocation
+        alone on its line and accepts it — the same fail-open the single-line and
+        backslash-continuation forms had.
+        """
+        arm = _REFERENCE_ARM.replace(
+            '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner',
+            f'{prefix}\n"$RUNNER_TEMP/gitleaks" git . --redact --no-banner',
+        )
+
+        violations = _secret_scan_violations(_folded_scan_workflow(arm=arm))
+
+        assert _PIN_ABSORBER_TRAILER in violations, (
+            f"a folded scalar whose scan is joined to {prefix!r} by the fold must report "
+            f"{_PIN_ABSORBER_TRAILER} (the scan never runs while the step exits 0), "
+            f"got: {violations}"
+        )
+        assert prefix in violations[_PIN_ABSORBER_TRAILER], (
+            f"the detail must name the control operator it refused, {prefix!r}, got: "
+            f"{violations[_PIN_ABSORBER_TRAILER]!r}"
+        )
+
+    def test_a_folded_scalar_keeps_a_trailer_on_the_next_line_refused(self) -> None:
+        """The folded trailer row stays refused: the control for the prefix direction.
+
+        The invocation is the scalar's second-to-last physical line and its last folded
+        half, so the fold leaves ``|| true`` behind the scan on one logical line.  The
+        refusal must survive the fold, which is what keeps the prefix row's RED
+        attributable to the prefix alone.
+        """
+        arm = _REFERENCE_ARM.replace(
+            '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner',
+            '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner\n|| true',
+        )
+
+        violations = _secret_scan_violations(_folded_scan_workflow(arm=arm))
+
+        assert _PIN_ABSORBER_TRAILER in violations, (
+            "a folded scalar whose scan is followed by `|| true` on the next line must "
+            f"report {_PIN_ABSORBER_TRAILER} (a leak would be absorbed), got: {violations}"
+        )
+        assert "|| true" in violations[_PIN_ABSORBER_TRAILER], (
+            "the detail must name the trailer it refused, '|| true', got: "
+            f"{violations[_PIN_ABSORBER_TRAILER]!r}"
+        )
+
+    def test_a_blank_line_keeps_the_next_paragraph_off_the_scan_line(self) -> None:
+        """A blank line ends a folded paragraph, so the line below it stays its own.
+
+        YAML joins only the consecutive lines of one paragraph, so the flag below the
+        blank line is not the invocation's trailing text and the arm stays refused; a
+        fold that joined the whole body would read ``--log-opts=HEAD`` as one of the
+        scan's own flags and accept the arm.  The body carries these two paragraphs
+        alone: the download and digest rules own the rest of a runnable arm.
+        """
+        arm = '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner\n\n--log-opts=HEAD\n'
+
+        violations = _secret_scan_violations(_folded_scan_workflow(arm=arm))
+
+        assert _PIN_ABSORBER_TRAILER in violations, (
+            "a blank line ends the folded paragraph, so the flag line below it is a line "
+            f"of its own and must stay refused; got: {violations}"
+        )
+        assert "--log-opts=HEAD" in violations[_PIN_ABSORBER_TRAILER], (
+            "the detail must name the line the fold kept off the scan's line, "
+            f"'--log-opts=HEAD', got: {violations[_PIN_ABSORBER_TRAILER]!r}"
+        )
+
+    def test_an_escaped_backslash_does_not_continue_the_line(self) -> None:
+        r"""An even run of backslashes is one escaped backslash, not a continuation.
+
+        ``echo done\\`` ends the shell's line: the second backslash quotes the first,
+        so the invocation below it is a command of its own and the arm is legal.
+        Folding any trailing backslash joins the scan onto ``echo done\`` and refuses a
+        legal arm, so only an odd run may continue the line.
+        """
+        escaped = "echo done" + "\\\\"
+        arm = _REFERENCE_ARM.replace(
+            '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner',
+            f'{escaped}\n"$RUNNER_TEMP/gitleaks" git . --redact --no-banner',
+        )
+
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=arm))
+
+        assert _PIN_ABSORBER_TRAILER not in violations, (
+            "an escaped backslash ends the shell's line, so the scan below it is a "
+            "command of its own and the arm is legal; got: "
+            f"{violations.get(_PIN_ABSORBER_TRAILER)!r}"
+        )
+        assert violations == {}, (
+            f"the escaped-backslash arm is legal in every direction, got: {violations}"
         )
 
     @pytest.mark.parametrize(
