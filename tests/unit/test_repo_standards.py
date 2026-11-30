@@ -431,7 +431,8 @@ _REDACT_PERCENTAGE = re.compile(r"(?<![\w-])--redact(?:=|\s+)(?P<percent>\d+)(?!
 
 #: What may follow the gitleaks invocation on its own line: flags and their
 #: values. A shell control operator there (``;``, ``|``, ``&``, ``||``, ``&&``)
-#: links a second command, and that command is what absorbs the exit code.
+#: links a second command, which can take over the step's exit status, so
+#: anything that is not a flag is refused — fail-closed, not a spellings list.
 _INVOCATION_TRAILER = re.compile(r"(?:\s*--[A-Za-z0-9][A-Za-z0-9-]*(?:=\S+)?(?:\s+[^\s;|&]+)?)*\s*")
 
 
@@ -947,20 +948,23 @@ def _command_lines(command: str) -> list[str]:
     return [line.strip() for line in command.splitlines() if line.strip()]
 
 
-def _absorber_trailer(command: str) -> str | None:
-    """Return the exit-code absorber appended after a gitleaks invocation.
+def _absorber_operator(command: str) -> str | None:
+    """Return the text that links another command to the gitleaks invocation.
 
-    The arm must end on the gitleaks invocation: a shell control operator after it
-    (``;``, ``||``, ``&&``, ``|``, ``&``) links a second command whose status
-    replaces the scan's, so a real leak would publish a passing check-run. ``true``,
-    ``:``, ``exit 0`` and ``/bin/true`` are only the spellings seen in review; the
-    rule is positional, so any spelling is caught.
+    The rule is positional, not a spellings list: the invocation must be the whole
+    of its own line, flags aside. A control operator before it (``true || …``,
+    ``… && …``, ``cmd; …``, ``if …; then …``) short-circuits the scan, which then
+    never runs while the step still exits 0; a control operator after it (``;``,
+    ``||``, ``&&``, ``|``, ``&``) links a second command whose status replaces the
+    scan's. ``true``, ``:``, ``exit 0`` and ``/bin/true`` are only the spellings
+    seen in review.
 
     Args:
         command: The step's run body.
 
     Returns:
-        The offending text, or ``None`` when the invocation is the last command.
+        The offending text, or ``None`` when the invocation ends the arm and only
+        its own flags follow it on its line.
 
     """
     lines = _command_lines(command)
@@ -972,6 +976,9 @@ def _absorber_trailer(command: str) -> str | None:
         return "\n".join(lines[last + 1 :])
     invocation = _GITLEAKS_GIT.search(lines[last])
     assert invocation is not None, f"the gitleaks invocation vanished from {lines[last]!r}"
+    prefix = lines[last][: invocation.start()].strip()
+    if prefix:
+        return prefix
     trailing = lines[last][invocation.end() :].strip()
     return None if _INVOCATION_TRAILER.fullmatch(trailing) is not None else trailing
 
@@ -1044,12 +1051,15 @@ def _unlicensed_arm_violations(step: _WorkflowStep) -> dict[str, str]:
             "in clear, so pass bare `--redact` (100 %) or `--redact=100`; got "
             f"{partial[0]!r} in {command!r}"
         )
-    absorber = _absorber_trailer(command)
-    if absorber is not None:
+    operator = _absorber_operator(command)
+    if operator is not None:
         violations[_PIN_ABSORBER_TRAILER] = (
-            "the licence-free arm must end on the gitleaks invocation: anything "
-            "appended after it absorbs the scan's exit code and turns a leak into a "
-            f"passing check-run; found {absorber!r} in {command!r}"
+            "the licence-free arm must keep the gitleaks invocation alone on its line: "
+            "no command may precede it, because a control operator there (`true || …`) "
+            "skips the scan while the step still exits 0, and nothing but its own flags "
+            "may follow it, because a trailing command takes the step's exit status. The "
+            "rule is positional and fail-closed, so a redirection, a pipe or a re-raising "
+            f"handler after it is refused too; found {operator!r} in {command!r}"
         )
     if _SOURCE_FLAG.search(command):
         violations[_PIN_UNLICENSED_ARM_SOURCE] = (
@@ -2618,7 +2628,7 @@ class TestSecretScanWorkflow:
         _assert_no_violations(violations, _PIN_EXIT_CODE)
 
     def test_the_licence_free_arm_ends_with_the_gitleaks_invocation(self, repo_root: Path) -> None:
-        """Nothing may follow the scan, because anything appended absorbs its status."""
+        """Nothing may precede or follow the scan: the rule is positional, not a spelling list."""
         violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
 
         _assert_no_violations(violations, _PIN_ABSORBER_TRAILER)
@@ -2673,6 +2683,64 @@ class TestSecretScanClassifier:
         assert _PIN_ABSORBER_TRAILER in violations, (
             f"a command on the line after the scan must report {_PIN_ABSORBER_TRAILER}, "
             f"got: {violations}"
+        )
+
+    @pytest.mark.parametrize("operator", ["true ||", "true &&", "true;", "if true; then"])
+    def test_a_control_operator_before_the_scan_is_a_violation(self, operator: str) -> None:
+        """A prefix short-circuits the scan, so the invocation must lead its own line.
+
+        ``true || gitleaks git .`` never runs the scan and still exits 0 when the
+        left command succeeds, so a real leak would publish a passing check-run
+        exactly as a trailing absorber does.  The rule is positional, so the
+        operator is refused whether it sits before or after the invocation.
+        """
+        arm = _REFERENCE_ARM.replace(
+            '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner',
+            f'{operator} "$RUNNER_TEMP/gitleaks" git . --redact --no-banner',
+        )
+
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=arm))
+
+        assert _PIN_ABSORBER_TRAILER in violations, (
+            f"an arm whose scan is prefixed with {operator!r} must report "
+            f"{_PIN_ABSORBER_TRAILER} (the scan may never run), got: {violations}"
+        )
+        assert operator in violations[_PIN_ABSORBER_TRAILER], (
+            f"the detail must name the operator it refused, {operator!r}, got: "
+            f"{violations[_PIN_ABSORBER_TRAILER]!r}"
+        )
+
+    @pytest.mark.parametrize(
+        "trailer",
+        ["2>&1", '| tee "$RUNNER_TEMP/scan.log"', "|| { echo failed; exit 1; }"],
+    )
+    def test_the_absorber_detail_states_the_positional_rule(self, trailer: str) -> None:
+        """A harmless trailer is still refused, but the detail must state the real rule.
+
+        ``2>&1`` only redirects, the arm sets ``pipefail`` and the ``|| { …; exit 1; }``
+        handler re-raises, so none of these absorbs the exit code.  The refusal stays
+        fail-closed, and its detail must name the positional rule — nothing before the
+        invocation and nothing after it — instead of claiming every trailer absorbs.
+        """
+        arm = _REFERENCE_ARM.replace(
+            '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner',
+            f'"$RUNNER_TEMP/gitleaks" git . --redact --no-banner {trailer}',
+        )
+
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=arm))
+
+        assert _PIN_ABSORBER_TRAILER in violations, (
+            f"the fail-closed rule refuses {trailer!r} too, so it must report "
+            f"{_PIN_ABSORBER_TRAILER}, got: {violations}"
+        )
+        detail = violations[_PIN_ABSORBER_TRAILER]
+        assert "precede" in detail and "follow" in detail, (
+            "the detail must state the positional rule: no command may precede the "
+            f"invocation and nothing but its flags may follow it; got: {detail!r}"
+        )
+        assert "absorbs the scan's exit code" not in detail, (
+            f"{trailer!r} does not absorb the exit code, so the detail must not claim "
+            f"it does; got: {detail!r}"
         )
 
     @pytest.mark.parametrize("flags", ["--redact 0", "--redact=0", "--redact 50", "--redact=99"])
