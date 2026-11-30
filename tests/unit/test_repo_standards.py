@@ -2181,30 +2181,105 @@ def _workflow_events(text: str) -> frozenset[str]:
     return frozenset()
 
 
-def _indented_entries(lines: Sequence[str], start: int) -> list[tuple[int, str, str]]:
-    """Return ``(indent, key, value)`` for each keyed line of one indented block.
+def _document_on_block(lines: Sequence[str]) -> list[tuple[int, str]]:
+    """Return the document-root ``on:`` block's lines with their indent.
 
     Args:
         lines: Workflow lines, original indentation intact.
-        start: Index of the first line after the block's own opening key.
 
     Returns:
-        Every ``key: value`` line until the block ends at a column-0 line.
+        Every non-empty, non-comment line between the column-0 ``on:`` key and
+        the next column-0 line.
 
     """
-    entries: list[tuple[int, str, str]] = []
-    for line in lines[start:]:
+    on_index = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if not line.startswith((" ", "\t", "#"))
+            and (match := _WORKFLOW_KEY.match(line)) is not None
+            and match.group("key") == "on"
+        ),
+        None,
+    )
+    if on_index is None:
+        return []
+    block: list[tuple[int, str]] = []
+    for line in lines[on_index + 1 :]:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
         indent = len(line) - len(line.lstrip())
         if indent == 0:
             break
-        match = _WORKFLOW_KEY.match(stripped)
-        if match is not None:
-            value = _strip_inline_comment(match.group("value")).strip()
-            entries.append((indent, match.group("key"), value))
-    return entries
+        block.append((indent, stripped))
+    return block
+
+
+def _event_option_lines(block: Sequence[tuple[int, str]], event: str) -> list[tuple[int, str]]:
+    """Return one event's own lines inside an ``on:`` block, options included.
+
+    The block's first indentation is the event keys' depth, and an event's lines
+    run until the next key at that depth, so an option under a sibling event is
+    never read as this event's.
+
+    Args:
+        block: The ``on:`` block's lines, as ``_document_on_block`` returns them.
+        event: The event key to read, for example ``pull_request``.
+
+    Returns:
+        The event's own lines; empty when it is not declared or has no options.
+
+    """
+    if not block:
+        return []
+    event_indent = block[0][0]
+    position = next(
+        (
+            offset
+            for offset, (indent, line) in enumerate(block)
+            if indent == event_indent
+            and (match := _WORKFLOW_KEY.match(line)) is not None
+            and match.group("key") == event
+        ),
+        None,
+    )
+    if position is None:
+        return []
+    end = next(
+        (offset for offset in range(position + 1, len(block)) if block[offset][0] <= event_indent),
+        len(block),
+    )
+    return list(block[position + 1 : end])
+
+
+def _option_value(
+    lines: Sequence[tuple[int, str]], offset: int, option_indent: int, inline: str
+) -> str:
+    """Return an option's value, reading a block sequence as its joined items.
+
+    Args:
+        lines: The event's own lines.
+        offset: Position of the option's key among them.
+        option_indent: The depth the event's options share.
+        inline: The key's inline value, empty for a block sequence.
+
+    Returns:
+        The inline value, or the comma-joined items of the block sequence below
+        the key.
+
+    """
+    if inline:
+        return inline
+    items: list[str] = []
+    for deeper, line in lines[offset + 1 :]:
+        if deeper < option_indent:
+            break
+        if line.startswith("- "):
+            items.append(line[2:].strip())
+        elif deeper == option_indent:
+            break
+    return ", ".join(item for item in items if item)
 
 
 def _trigger_options(text: str, event: str) -> dict[str, str]:
@@ -2212,10 +2287,12 @@ def _trigger_options(text: str, event: str) -> dict[str, str]:
 
     A trigger's own keys decide *when* the workflow runs: ``paths:`` and
     ``paths-ignore:`` decide which file changes a run sees and ``types:`` replaces
-    GitHub's default activity set. Only the option's inline spelling is read, so a
-    block-sequence value (``types:`` above ``- opened`` lines) yields an empty
-    value, which fails closed: an empty ``paths:`` is still a filter and an empty
-    ``types:`` lists no ``opened``.
+    GitHub's default activity set. YAML bounds an option's indentation only to
+    "deeper than its event key", so the options are read at the block's first
+    depth below the event key, whatever step width the block uses. A block
+    sequence (``types:`` above ``- opened`` lines) is read as its comma-joined
+    items, so a list that keeps ``opened`` stays reachable and one that drops it
+    is refused with the list it declares.
 
     Args:
         text: Workflow YAML as written.
@@ -2227,35 +2304,17 @@ def _trigger_options(text: str, event: str) -> dict[str, str]:
         declares no such event.
 
     """
-    lines = text.splitlines()
-    on_index: int | None = None
-    for index, line in enumerate(lines):
-        if line.startswith((" ", "\t", "#")):
-            continue
-        match = _WORKFLOW_KEY.match(line)
-        if match is not None and match.group("key") == "on":
-            on_index = index
-            break
-    if on_index is None:
+    own = _event_option_lines(_document_on_block(text.splitlines()), event)
+    if not own:
         return {}
-    entries = _indented_entries(lines, on_index + 1)
-    event_indent = entries[0][0] if entries else 0
-    position = next(
-        (
-            index
-            for index, (indent, key, _) in enumerate(entries)
-            if indent == event_indent and key == event
-        ),
-        None,
-    )
-    if position is None:
-        return {}
+    option_indent = min(indent for indent, _ in own)
     options: dict[str, str] = {}
-    for indent, key, value in entries[position + 1 :]:
-        if indent <= event_indent:
-            break
-        if indent == event_indent + 2:
-            options[key] = value
+    for offset, (indent, line) in enumerate(own):
+        match = _WORKFLOW_KEY.match(line)
+        if indent != option_indent or match is None:
+            continue
+        inline = _strip_inline_comment(match.group("value")).strip()
+        options[match.group("key")] = _option_value(own, offset, option_indent, inline)
     return options
 
 
@@ -2416,25 +2475,56 @@ def _split_top_level(expression: str, operator: str) -> list[str]:
     return parts
 
 
+def _atom_value(atom: str) -> bool | None:
+    """Return a condition atom's constant truth value, or ``None`` when it has none.
+
+    GitHub's expression language accepts a ``${{ }}`` wrapper around a value, a
+    parenthesis around an atom and either case for a boolean literal, so ``FALSE``,
+    ``(false)``, ``${{ false }}`` and ``!true`` all normalise to a constant before
+    the disarm rule judges them. An atom that is not a literal yields ``None``: the
+    rule refuses only what is provably false, never a shape it cannot read.
+
+    Args:
+        atom: One top-level ``&&`` conjunct of a job-level ``if:``.
+
+    Returns:
+        The atom's constant value, or ``None`` when it is not a literal.
+
+    """
+    text = atom.strip()
+    while text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2].strip()
+    while text.startswith("(") and text.endswith(")"):
+        text = text[1:-1].strip()
+    lowered = text.lower()
+    if lowered in {"true", "false"}:
+        return lowered == "true"
+    if text.startswith("!"):
+        inner = _atom_value(text[1:])
+        if inner is not None:
+            return not inner
+    return None
+
+
 def _constant_false(condition: str) -> bool:
     """Report whether a job-level ``if:`` normalises to a literal false.
 
     A job-level ``if:`` that never evaluates true reports the gating check as
     ``SKIPPED`` on every head, which conventions §10.1 G2 never accepts as a pass.
-    ``false``, ``${{ false }}`` and a conjunction that starts from false are the
-    same disarm, and none of them names ``github.event_name``, so an event-filter
-    reader cannot see any of them.
+    ``false``, ``${{ false }}``, ``(false)``, ``FALSE``, ``!true`` and a conjunction
+    that starts from false are the same disarm, and none of them names
+    ``github.event_name``, so an event-filter reader cannot see any of them.
 
     Args:
         condition: A job-level ``if:`` expression.
 
     Returns:
-        True when every ``||`` branch contains a literal ``false`` conjunct.
+        True when every ``||`` branch contains a literal false conjunct.
 
     """
     expression = _condition_expression(condition)
     return bool(expression) and all(
-        any(atom.strip() == "false" for atom in _split_top_level(disjunct, "&&"))
+        any(_atom_value(atom) is False for atom in _split_top_level(disjunct, "&&"))
         for disjunct in _split_top_level(expression, "||")
     )
 
