@@ -19,9 +19,9 @@ The Python surface is on the trunk — `pyproject.toml`, `uv.lock`, `src/`,
 emits `python=true` and the Python jobs run instead of skipping. They are the
 merge gate, not a preview of one: `CI / Lint & format`, `CI / Type check`,
 `CI / Tests`, `CI / Integration (compose stack)`,
-`CI / Dependency audit (runtime)` and `CI / Secret scan (gitleaks)` are the
-names §10.1 G3 requires on a PR head, and the table above records `ci.yml` as
-blocking.
+`CI / Dependency audit (runtime)` and `CI / Secret scan (gitleaks)` are
+among the names §10.1 G3 requires on a PR head, and the table above records
+`ci.yml` as blocking.
 
 `Detect project layout` stays. It is the switch the Python jobs hang off —
 its `python` output gates `lint`, `typecheck`, `test`, `integration`, `audit`
