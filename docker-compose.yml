@@ -1,0 +1,121 @@
+# The local backing services and the worker image (docs/CONVENTIONS.md §3, §9).
+#
+# `docker compose up -d` starts the four backing services and the replica-set
+# init step; every one of them reports healthy. The worker image is built and
+# validated but scaled to zero until a runnable entry point lands.
+#
+# The values below are local-development defaults, not credentials: none of them
+# is valid outside this compose network, and every real secret arrives as an
+# environment variable at run time.
+name: openpic-worker
+
+services:
+  mongo:
+    image: mongo:7
+    command: ["--replSet", "rs0", "--bind_ip_all"]
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  # Transactions need a replica set, so the stack initiates one once mongo is up.
+  mongo-init:
+    image: mongo:7
+    depends_on:
+      mongo:
+        condition: service_healthy
+    entrypoint:
+      - mongosh
+      - --host
+      - mongo:27017
+      - --quiet
+      - --eval
+      - 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "mongo:27017"}]})'
+    restart: "no"
+
+  redis:
+    image: redis:7
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # The Upstash-compatible REST shim the worker's client speaks to (contract §10.4).
+  redis-http:
+    image: hiett/serverless-redis-http:0.0.10
+    environment:
+      SRH_MODE: env
+      SRH_TOKEN: ${UPSTASH_REDIS_REST_TOKEN:-local-development-token}
+      SRH_CONNECTION_STRING: redis://redis:6379
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      - "8079:80"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "80"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  minio:
+    # Upstream publishes MinIO only on quay.io since it left Docker Hub; this is
+    # the community mirror of the same release, pinned to one RELEASE tag.
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-openpic}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-openpic-local-development}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  worker:
+    build:
+      context: .
+    # The image is built and validated here, but scaled to zero until a
+    # `openpic_worker.__main__` entry point lands: `docker compose up -d` starts
+    # the backing services, not a worker that has no queue loop yet.
+    deploy:
+      replicas: 0
+    # The hardened runtime contract of conventions §9: non-root, read-only root
+    # filesystem, exactly two writable mounts (spool and model cache).
+    read_only: true
+    user: "10001:10001"
+    env_file:
+      - path: .env
+        required: false
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redis-http:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    volumes:
+      - worker-spool:/var/lib/openpic/spool
+      - worker-model-cache:/var/lib/openpic/model-cache
+    stop_grace_period: 30s
+
+volumes:
+  mongo-data:
+  minio-data:
+  worker-spool:
+  worker-model-cache:
