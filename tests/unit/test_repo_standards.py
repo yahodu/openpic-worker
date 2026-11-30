@@ -13,7 +13,9 @@ so the standard can be specified before ``src/openpic_worker`` exists:
 * U10 — every test module declares the layer marker of its directory (§3);
 * U11 — the lockfile guard tells a dependency edit from a config edit (§10.1 G3).
 * U11 — the secret scan runs on every head, licensed or not (§9, §10.1 G2/G3);
-* U12 — the agent-worktree directory stays untracked (conventions §10.2).
+* U12 — the agent-worktree directory stays untracked (conventions §10.2);
+* U14 — the recommended check list equals §10.1 G3, and every gating name is a
+  real workflow and job (§10.1 G3).
 
 Every guard is hermetic: it reads a file or runs a fixed command in the checkout,
 never the network, a container daemon or the wall clock beyond a duration budget.
@@ -116,6 +118,15 @@ PR_CHECKS_WORKFLOW = ".github/workflows/pr-checks.yml"
 
 #: The document that names the merge-gate conditions and the G3 gating set.
 CONVENTIONS_DOCUMENT = "docs/CONVENTIONS.md"
+
+#: The document that recommends the required-status-check list to the operator.
+CI_CD_DOCUMENT = ".github/CI-CD.md"
+
+#: The heading whose first fenced block is that recommended list.
+REQUIRED_CHECK_HEADING = "### Branch protection"
+
+#: The directory whose files must declare every workflow and job a name mentions.
+WORKFLOWS_DIRECTORY = ".github/workflows"
 
 #: The workflow job, and its check-run name, whose lock judgement is pinned (G3).
 LOCKFILE_JOB_NAME = "Lockfile consistency"
@@ -1327,6 +1338,31 @@ def _workflow_job_name(block: list[str]) -> str | None:
     return None
 
 
+def _workflow_display_name(text: str) -> str | None:
+    """Return the workflow-level ``name:`` a workflow file declares, if any.
+
+    Every check-run a workflow reports is prefixed with this name, so it is the
+    workflow half of a ``<workflow> / <job>`` gating name. Only a document-root
+    key sits at column 0 and every block scalar's content is indented, so the
+    first column-0 ``name:`` is the workflow name and no YAML parser is needed.
+
+    Args:
+        text: Workflow YAML as written.
+
+    Returns:
+        The workflow name, or ``None`` when the file declares none.
+
+    """
+    for line in text.splitlines():
+        if not line.strip() or line.startswith((" ", "\t", "#")):
+            continue
+        entry = _WORKFLOW_KEY.match(line)
+        if entry is not None and entry.group("key") == "name":
+            value = entry.group("value")
+            return cast("str", value).strip().strip("\"'")
+    return None
+
+
 def _job_block_by_name(text: str, name: str) -> list[str]:
     """Return the job block whose check-run name is ``name``.
 
@@ -1350,6 +1386,37 @@ def _job_block_by_name(text: str, name: str) -> list[str]:
         f"{PR_CHECKS_WORKFLOW} must declare a job named '{name}'; it declares {sorted(declared)}"
     )
     raise AssertionError(message)
+
+
+def _workflow_job_names_by_workflow(repo_root: Path) -> dict[str, set[str]]:
+    """Map each workflow's display name to the check-run names its jobs declare.
+
+    A check-run is addressed as ``<workflow> / <job>`` and two workflows may
+    declare the same job name, so the workflow half has to come from the file's
+    own ``name:``; matching the job name alone would accept the wrong file.
+
+    Args:
+        repo_root: Repository root.
+
+    Returns:
+        One entry per workflow file that declares a name, mapped to the ``name:``
+        of each of its jobs.
+
+    """
+    directory = repo_root / WORKFLOWS_DIRECTORY
+    declarations: dict[str, set[str]] = {}
+    for workflow_path in sorted([*directory.glob("*.yml"), *directory.glob("*.yaml")]):
+        text = workflow_path.read_text(encoding="utf-8")
+        workflow_name = _workflow_display_name(text)
+        if workflow_name is None:
+            continue
+        job_names: set[str] = set()
+        for block in _workflow_job_blocks(text).values():
+            job_name = _workflow_job_name(block)
+            if job_name is not None:
+                job_names.add(job_name)
+        declarations[workflow_name] = job_names
+    return declarations
 
 
 def _job_scripts(block: list[str]) -> list[str]:
@@ -1404,6 +1471,38 @@ def _gating_names(text: str) -> list[str]:
         if collecting:
             names.extend(re.findall(r"`([^`]* / [^`]*)`", line))
     return names
+
+
+def _fenced_block_after_heading(text: str, heading: str) -> list[str]:
+    """Return the non-empty lines of the first fenced block after ``heading``.
+
+    The recommended required-check list is fenced, not prose: reading the block
+    keeps a sentence that mentions a check out of the set the guard compares.
+
+    Args:
+        text: Markdown document as written.
+        heading: The heading line that introduces the block.
+
+    Returns:
+        One stripped entry per non-empty line of the block; empty when the
+        heading or its fenced block is absent.
+
+    """
+    lines = text.splitlines()
+    heading_seen = False
+    opening: int | None = None
+    for index, line in enumerate(lines):
+        if not heading_seen:
+            heading_seen = line.strip() == heading
+            continue
+        if not line.strip().startswith("```"):
+            continue
+        if opening is None:
+            opening = index
+            continue
+        entries = [entry.strip() for entry in lines[opening + 1 : index]]
+        return [entry for entry in entries if entry]
+    return []
 
 
 def _copy_checkout(repo_root: Path, destination: Path) -> Path:
@@ -2361,4 +2460,76 @@ class TestSecretScanClassifier:
         assert _PIN_UNLICENSED_ARM_DIGEST not in violations, (
             "the digest is present, only out of order: this must not be reported as a "
             f"missing digest, got: {violations}"
+        )
+
+
+class TestRequiredCheckFence:
+    """U14 — the recommended check list is the G3 set, and every name is real.
+
+    ``.github/CI-CD.md`` recommends the required status checks and conventions
+    §10.1 G3 requires them, so the two lists are one fact written twice. They
+    drifted four times — Integration, PR size, Env var documentation, then the two
+    ``Detect project layout`` jobs — and every repair was prose-only because no
+    spec read the document. Both sides are parsed into sets, so a prose edit keeps
+    the pin green while an added, removed or renamed check fails it and names the
+    difference.
+
+    The second spec closes the gap from the other end. A gating name that no
+    workflow job produces is a required check that can never report, so the merge
+    would wait on a run that does not exist; and the two detectors share the bare
+    job name ``Detect project layout``, which is why the pair is matched rather
+    than the job name alone.
+    """
+
+    def test_the_recommended_required_check_list_equals_the_g3_set(self, repo_root: Path) -> None:
+        """The CI-CD.md fence and §10.1 G3 must list the same check-run names."""
+        fence = _fenced_block_after_heading(
+            _read(repo_root, CI_CD_DOCUMENT), REQUIRED_CHECK_HEADING
+        )
+        gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+
+        assert fence, (
+            f"{CI_CD_DOCUMENT} must keep its recommended required-check list as a fenced "
+            f"block under '{REQUIRED_CHECK_HEADING}'; the guard compares the block, never prose"
+        )
+        assert gating, "docs/CONVENTIONS.md §10.1 must keep its G3 gating-name list"
+        fence_duplicates = sorted({entry for entry in fence if fence.count(entry) > 1})
+        gating_duplicates = sorted({entry for entry in gating if gating.count(entry) > 1})
+        assert fence_duplicates == [] and gating_duplicates == [], (
+            "a check name must appear once per list, or one of the two counts the same "
+            f"check twice: {CI_CD_DOCUMENT} repeats {fence_duplicates}, "
+            f"{CONVENTIONS_DOCUMENT} §10.1 repeats {gating_duplicates}"
+        )
+        only_in_fence = sorted(set(fence) - set(gating))
+        only_in_gating = sorted(set(gating) - set(fence))
+        assert only_in_fence == [] and only_in_gating == [], (
+            f"{CI_CD_DOCUMENT}'s required-check fence and {CONVENTIONS_DOCUMENT} §10.1 G3 "
+            "must name the same checks; "
+            f"only-in-fence: {only_in_fence}; only-in-G3: {only_in_gating}"
+        )
+
+    def test_every_gating_name_maps_to_a_real_workflow_and_job(self, repo_root: Path) -> None:
+        """Every G3 name must name a workflow's ``name:`` and one of its job names."""
+        gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+        declarations = _workflow_job_names_by_workflow(repo_root)
+
+        assert gating, "docs/CONVENTIONS.md §10.1 must keep its G3 gating-name list"
+        unresolved: list[str] = []
+        for name in gating:
+            workflow_name, _, job_name = name.partition(" / ")
+            if not job_name:
+                unresolved.append(f"{name} is not a '<workflow> / <job>' pair")
+            elif declarations.get(workflow_name) is None:
+                unresolved.append(
+                    f"{name}: no workflow under {WORKFLOWS_DIRECTORY} declares "
+                    f"name: {workflow_name}"
+                )
+            elif job_name not in declarations[workflow_name]:
+                unresolved.append(
+                    f"{name}: workflow '{workflow_name}' declares no job named '{job_name}' "
+                    f"(it declares {sorted(declarations[workflow_name])})"
+                )
+        assert unresolved == [], (
+            "a G3 name no workflow job produces is a required check that can never "
+            f"report and would block every merge forever; unresolved: {unresolved}"
         )
