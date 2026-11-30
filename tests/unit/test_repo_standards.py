@@ -4513,6 +4513,73 @@ def _with_four_space_trigger_option(text: str, event: str, option: str, value: s
     return "\n".join([*lines[: on_index + 1], *widened, *tail]) + "\n"
 
 
+def _with_trigger_option_at_step_width(
+    text: str, event: str, option: str, value: str, steps: int
+) -> str:
+    """Return the workflow with its ``on:`` block in ``steps``-wide nesting and one option set.
+
+    YAML bounds an option's indentation only to "deeper than its event key", so a
+    workflow may nest every level of its ``on:`` block by any width. The probe
+    multiplies each non-blank level by ``steps`` and writes the option two rescaled
+    levels below the event key, so a reader that hardcodes the offsets the shipped
+    probes exercise (``+2`` for the live tree, ``+4`` for the 4-space spelling)
+    reads no option at a third width.
+
+    Args:
+        text: Workflow YAML as written.
+        event: The event key to edit, for example ``pull_request``.
+        option: The event option key, for example ``paths`` or ``types``.
+        value: The option's flow value, for example ``['src/**']``.
+        steps: The indentation width every level of the ``on:`` block is multiplied by.
+
+    Returns:
+        The edited workflow text.
+
+    """
+    lines = text.splitlines()
+    on_index = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if not line.startswith((" ", "\t", "#")) and line.strip() == "on:"
+        ),
+        None,
+    )
+    assert on_index is not None, (
+        "the probe cannot edit a trigger option in a workflow whose document-root `on:` "
+        "key is not at column 0"
+    )
+    body, _, event_offset, event_indent = _on_block_body(lines, event)
+    rescaled = [
+        " " * ((len(line) - len(line.lstrip())) * steps) + line.lstrip() if line.strip() else line
+        for line in body
+    ]
+    tail = lines[on_index + 1 + len(body) :]
+    event_indent *= steps
+    option_indent = event_indent * 2
+    replacement = f"{' ' * option_indent}{option}: {value}"
+    block_end = next(
+        (
+            offset
+            for offset in range(event_offset + 1, len(rescaled))
+            if rescaled[offset].strip()
+            and len(rescaled[offset]) - len(rescaled[offset].lstrip()) <= event_indent
+        ),
+        len(rescaled),
+    )
+    for offset in range(event_offset + 1, block_end):
+        line = rescaled[offset]
+        if len(line) - len(line.lstrip()) != option_indent:
+            continue
+        match = _WORKFLOW_KEY.match(line.strip())
+        if match is not None and match.group("key") == option:
+            rescaled[offset] = replacement
+            break
+    else:
+        rescaled.insert(event_offset + 1, replacement)
+    return "\n".join([*lines[: on_index + 1], *rescaled, *tail]) + "\n"
+
+
 def _with_block_sequence_trigger_option(
     text: str, event: str, option: str, items: Sequence[str]
 ) -> str:
@@ -4933,6 +5000,64 @@ class TestRequiredCheckFence:
             f"`{option}: {value}` on the `pull_request:` trigger does not keep the check "
             f"off a pull request head, so {name} stays reachable; the guard reported it: "
             f"{findings}"
+        )
+
+    @pytest.mark.parametrize("steps", [3, 4], ids=["width-3", "width-4"])
+    def test_a_pull_request_option_at_any_step_width_is_reported(
+        self, repo_root: Path, steps: int
+    ) -> None:
+        """A trigger block nested at any width carries the same filter.
+
+        YAML bounds an option's indentation only to "deeper than its event key", so a
+        workflow whose ``on:`` block nests every level ``steps`` times (for ``steps``
+        of 3, ``pull_request:`` at 6 and ``paths:`` at 12) declares the same filter as
+        the two-space spelling. A reader that accepts only the two offsets the shipped
+        probes exercise — ``event_indent + 2`` for the live tree and ``+4`` for the
+        4-space spelling — reads no option at a third width, so every disarm in such a
+        workflow is silent.
+        """
+        name, reported = _report_after_editing_workflow(
+            repo_root,
+            lambda text, _job: _with_trigger_option_at_step_width(
+                text, "pull_request", "paths", "['src/**']", steps
+            ),
+        )
+        findings = [entry for entry in reported if name in entry]
+
+        assert findings != [], (
+            f"`paths: ['src/**']` on the `pull_request:` trigger makes the workflow skip "
+            f"the PRs it does not match, whatever width the `on:` block nests its levels "
+            f"by, so {name} cannot be a required check; at a {steps}-wide block the guard "
+            f"reported {reported} and not {name}"
+        )
+        assert "path" in findings[0].lower(), (
+            "the failure must name the clause that disarms the check so the author knows "
+            f"to drop the path filter; got: {findings[0]}"
+        )
+
+    @pytest.mark.parametrize("steps", [3, 4], ids=["width-3", "width-4"])
+    def test_a_pull_request_option_at_any_step_width_that_does_not_narrow_is_not_reported(
+        self, repo_root: Path, steps: int
+    ) -> None:
+        """A wider option reader must not turn any deeper line into a filter.
+
+        ``types: [opened, synchronize]`` keeps ``opened``, so the workflow still runs
+        for a newly opened PR at any nesting width; refusing it would report the
+        shipped trigger shapes as unreachable and would also let a reader that treats
+        every deeper line as a filter pass the rows that pin the refused shapes.
+        """
+        name, reported = _report_after_editing_workflow(
+            repo_root,
+            lambda text, _job: _with_trigger_option_at_step_width(
+                text, "pull_request", "types", "[opened, synchronize]", steps
+            ),
+        )
+        findings = [entry for entry in reported if name in entry]
+
+        assert findings == [], (
+            "`types: [opened, synchronize]` keeps `opened`, so the workflow runs for a "
+            f"newly opened PR and {name} can report at a {steps}-wide `on:` block; the "
+            f"guard reported it: {findings}"
         )
 
     def test_a_block_sequence_types_that_keeps_opened_is_not_reported(
