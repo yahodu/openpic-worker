@@ -187,6 +187,11 @@ STALE_LOCK_SWALLOW_PATTERN = re.compile(r"[|&;]|\bif\b|\bthen\b|(?:^|\s)!")
 #: The early exit the guard must keep while the project has no lock (bootstrap).
 ABSENT_LOCKFILE_PATTERN = re.compile(r"(?:\[\s*!\s*-f\s+uv\.lock\s*\]|test\s+!\s*-f\s+uv\.lock)")
 
+#: Turning errexit back off: ``set +e`` (also ``set +eu``) and the long spelling
+#: ``set +o errexit``. Either one leaves a later command's status as the script's,
+#: so a stale lock reports green even though ``set -e`` appears above it.
+ERREXIT_DISABLE_PATTERN = re.compile(r"set\s+\+[a-z]*e|set\s+\+o\s+errexit")
+
 #: The name comparison the guard must no longer decide on: it cannot see whether
 #: a ``pyproject.toml`` edit touched a dependency.
 FILE_NAME_COMPARISON_FLAG = "--name-only"
@@ -3843,6 +3848,39 @@ class TestLockfileConsistencyGuard:
             f"reach a job whose own condition is false); it declares: if: {condition!r}"
         )
 
+    def test_the_check_step_has_no_condition_that_can_skip_pull_requests(
+        self, repo_root: Path
+    ) -> None:
+        """No step-level ``if:`` may keep the staleness check off a ``pull_request``.
+
+        The job-level pin above reads the job block, so it sees the job's own ``if:``
+        at indent 4 and nothing else. A condition on the step that runs ``uv lock
+        --check`` sits at indent 8, is invisible to that pin, and skips the check
+        itself: the gating name then reports ``SKIPPED``, which conventions §10.1 G2
+        never accepts as a pass. Only no condition at all, or one that normalizes to
+        ``true``, may guard the step that decides the lock.
+        """
+        block = _job_block_by_name(_read(repo_root, PR_CHECKS_WORKFLOW), LOCKFILE_JOB_NAME)
+        steps = _workflow_steps(block) or []
+        checking = [step for step in steps if STALE_LOCK_CHECK_PATTERN.search(step.run)]
+
+        assert checking, (
+            f"no step of the '{LOCKFILE_JOB_NAME}' job runs 'uv lock --check', so the "
+            f"reachability of the check cannot be pinned; steps: {[step.name for step in steps]}"
+        )
+        conditioned = [
+            (step.name, step.condition)
+            for step in checking
+            if step.condition is not None and _condition_expression(step.condition) != "true"
+        ]
+
+        assert conditioned == [], (
+            f"the step of '{LOCKFILE_JOB_NAME}' that runs 'uv lock --check' must not "
+            "declare a step-level 'if:' that can keep it off a pull_request: a skipped "
+            "step reports the gating name as SKIPPED, which conventions §10.1 G2 does "
+            f"not accept as a pass; conditioned checking steps: {conditioned}"
+        )
+
     def test_the_guard_skips_cleanly_while_the_lockfile_is_absent(self, repo_root: Path) -> None:
         """A checkout with no ``uv.lock`` must still pass, not fail."""
         block = _job_block_by_name(_read(repo_root, PR_CHECKS_WORKFLOW), LOCKFILE_JOB_NAME)
@@ -3926,6 +3964,19 @@ class TestLockfileConsistencyGuard:
         assert missing_errexit == [], (
             "the script that runs 'uv lock --check' must stop on its failure "
             f"('set -euo pipefail'); it does not: {missing_errexit}"
+        )
+        disabled_errexit = [
+            (script, line)
+            for script in invoking
+            for line in _command_lines(script)
+            if ERREXIT_DISABLE_PATTERN.search(line)
+        ]
+
+        assert disabled_errexit == [], (
+            "the script that runs 'uv lock --check' must never turn errexit off: "
+            "'set +e' (or 'set +o errexit') hands the exit status to whatever command "
+            "runs next, so a stale lock reports green even though 'set -e' appears "
+            f"earlier in the same script; offending lines: {disabled_errexit}"
         )
 
     def test_the_guard_never_relocks_the_project(self, repo_root: Path) -> None:
