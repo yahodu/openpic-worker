@@ -104,8 +104,8 @@ jobs:
       - name: Sync environment
         run: uv sync --frozen
 
-      - name: mypy
-        run: uv run --frozen mypy .
+      - name: ty
+        run: uv run --frozen ty check
 
   test:
     name: Tests

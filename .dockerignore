@@ -1,0 +1,13 @@
+# Keep the build context to what the image needs; never ship a local secret.
+.env
+.env.*
+!.env.example
+.git
+.venv
+.worktrees
+.pytest_cache
+.ruff_cache
+__pycache__
+*.py[cod]
+tests
+docs

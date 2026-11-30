@@ -29,6 +29,10 @@ written for whoever operates the pipeline, not for whoever wrote the diff.
   `CONVENTIONS.md` that `AGENTS.md` and `CONTRIBUTING.md` cite, plus `Diagrams.md`,
   `Notification and Database Design.md`, `Thumbnail Generation and Cache flow.md`
   and `Upload flow.md`.
+- Repository skeleton: the `src/openpic_worker` package, the uv toolchain and
+  lockfile, the pytest markers with the 90 % coverage floor, the ruff and `ty`
+  gate configuration, the ADR-numbering guard, the hardened `Dockerfile` with its
+  compose stack, and the `.env.example` template.
 
 ### Changed
 

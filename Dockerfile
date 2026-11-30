@@ -1,0 +1,32 @@
+# The worker image (docs/CONVENTIONS.md §9). Base images are pinned by digest;
+# every secret arrives as an environment variable at runtime, never in a layer.
+FROM ghcr.io/astral-sh/uv:0.12.23@sha256:61d393e44e249f2e4b526b6c7ddcecce245946826e608e11c93ad4f5bba55b21 AS uv
+
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy
+
+WORKDIR /app
+
+# uid 10001 owns the only two directories the runtime may write: the spool and
+# the model cache, mounted by docker-compose.yml (conventions §9).
+RUN groupadd --system --gid 10001 worker \
+ && useradd --system --uid 10001 --gid worker worker \
+ && mkdir -p /var/lib/openpic/spool /var/lib/openpic/model-cache \
+ && chown -R 10001:10001 /var/lib/openpic
+
+COPY --from=uv /uv /uvx /bin/
+
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
+
+COPY src ./src
+RUN uv sync --frozen --no-dev
+
+ENV PATH="/app/.venv/bin:$PATH"
+
+USER 10001:10001
+ENTRYPOINT ["python", "-m", "openpic_worker"]
