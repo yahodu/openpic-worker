@@ -121,6 +121,7 @@ history and no force-push. Add required status checks once the workflows have
 run at least once:
 
 ```
+CI / Detect project layout
 CI / Lint & format
 CI / Type check
 CI / Tests
@@ -133,6 +134,7 @@ PR Checks / PR size
 PR Checks / Lockfile consistency
 PR Checks / Env var documentation
 CodeQL / Analyze (python)
+CodeQL / Detect project layout
 Security / Dependency review
 ```
 
