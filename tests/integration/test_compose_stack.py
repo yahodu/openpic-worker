@@ -31,17 +31,18 @@ WRITABLE_MOUNT_COUNT = 2
 # the model cache. A count alone cannot tell them apart, so the pins below read
 # each resolved mount's container path. Neither directory has a `Settings` field
 # yet (OP-154 owns configuration), so the spool is matched by the basename the
-# contract names and the model cache by the spellings this repository documents
-# for it. When a `Settings` field for either path lands, replace the literal here
-# with that field's value: the pin must follow the implementation's single source
-# of truth rather than guess a second one.
+# contract names and the model cache by the accepted spellings listed below.
+# When a `Settings` field for either path lands, replace the literal here with
+# that field's value: the pin must follow the implementation's single source of
+# truth rather than guess a second one.
 SPOOL_TARGET_BASENAME = "spool"
-# Accepted model-cache directory names: the two documented spellings
-# (`model-cache`, `model_cache`) and the Hugging Face hub layout's `models`
-# directory. A bare `cache`, `scratch` or `tmp` is rejected on purpose — §9 names
-# a *model* cache, and any other directory would make the sentence false. A new
-# spelling must be added here deliberately, together with the contract sentence
-# that introduces it.
+# Accepted model-cache directory names. Only `model-cache` is documented: the
+# `Dockerfile` and `docker-compose.yml` both spell the directory that way.
+# `model_cache` and the Hugging Face hub layout's `models` are accepted here
+# deliberately, so a later rename to either does not silently disable the pin;
+# those two spellings are this test's choice, not a contract sentence. A bare
+# `cache`, `scratch` or `tmp` is rejected on purpose — §9 names a *model* cache.
+# A new spelling must be added here deliberately, with the reason it is accepted.
 MODEL_CACHE_TARGET_BASENAMES = frozenset({"models", "model-cache", "model_cache"})
 
 
@@ -213,6 +214,84 @@ def _mount_targets(services: Mapping[str, object]) -> list[str]:
     return targets
 
 
+def _worker_volumes(services: Mapping[str, object]) -> list[Mapping[str, object]]:
+    """Return every volume the built worker service resolves to.
+
+    Args:
+        services: Resolved services table.
+
+    Returns:
+        One mapping per declared volume, in declaration order.
+
+    """
+    volumes = _service(services, _built_service_name(services)).get("volumes")
+
+    assert isinstance(volumes, list), "the worker service must declare its writable mounts"
+    resolved: list[Mapping[str, object]] = []
+    for volume in volumes:
+        assert isinstance(volume, Mapping), f"each worker volume must be a mapping, got {volume!r}"
+        resolved.append(cast("Mapping[str, object]", volume))
+
+    return resolved
+
+
+def _mount_sources(services: Mapping[str, object]) -> list[str]:
+    """Return the backing source of every mount the worker service declares.
+
+    A named volume resolves to its name and a bind mount to its host path, so
+    both shapes are compared the same way.
+
+    Args:
+        services: Resolved services table.
+
+    Returns:
+        One source per declared volume, in declaration order.
+
+    """
+    sources: list[str] = []
+    for volume in _worker_volumes(services):
+        source = volume.get("source")
+
+        assert isinstance(source, str) and source != "", (
+            f"each worker volume must resolve to a source, got {source!r}"
+        )
+        sources.append(source)
+
+    return sources
+
+
+def test_worker_mount_sources_are_distinct(repo_root: Path) -> None:
+    """The worker must mount two different sources, not one source twice.
+
+    A distinct-target pin cannot see one named volume mounted at two container
+    paths: the container then holds a single writable dataset and no second
+    one, which is the "two spool mounts" hazard conventions §9 forbids.
+    """
+    services = _services(_compose_config(repo_root))
+    sources = _mount_sources(services)
+
+    assert len(set(sources)) == len(sources), f"the worker mounts the same source twice: {sources}"
+
+
+def test_worker_mounts_are_writable(repo_root: Path) -> None:
+    """Every worker mount must be writable, not merely declared.
+
+    A ``:ro`` mount resolves with ``read_only: true``: the mount count would
+    still read two while the container could write to one directory only, which
+    is what conventions §9's "exactly two writable mounts" rules out.
+    """
+    services = _services(_compose_config(repo_root))
+    read_only_targets = [
+        volume.get("target")
+        for volume in _worker_volumes(services)
+        if volume.get("read_only") is True
+    ]
+
+    assert read_only_targets == [], (
+        f"every worker mount must be writable (§9), these are read-only: {read_only_targets}"
+    )
+
+
 def test_worker_mount_paths_are_distinct(repo_root: Path) -> None:
     """The worker must not mount the same container path twice.
 
@@ -244,10 +323,11 @@ def test_worker_writable_mounts_include_the_spool(repo_root: Path) -> None:
 def test_worker_writable_mounts_include_the_model_cache(repo_root: Path) -> None:
     """Exactly one writable mount must be the model cache, not a second spool.
 
-    Accepted directory names are the two documented spellings plus the Hub
-    layout's ``models`` directory, listed in
-    ``MODEL_CACHE_TARGET_BASENAMES``; anything else (a scratch directory, a
-    second spool target) makes conventions §9's sentence false.
+    Accepted directory names are the spellings listed in
+    ``MODEL_CACHE_TARGET_BASENAMES``: the documented ``model-cache`` spelling
+    plus ``model_cache`` and the Hub layout's ``models``, which this spec
+    accepts deliberately; anything else (a scratch directory, a second spool
+    target) makes conventions §9's sentence false.
     """
     services = _services(_compose_config(repo_root))
     targets = _mount_targets(services)
