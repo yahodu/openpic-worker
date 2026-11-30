@@ -6,7 +6,7 @@ lands there through a PR, and `main` is what deploys.
 
 | Workflow | Trigger | Blocks merge | Purpose |
 | -------- | ------- | ------------ | ------- |
-| `ci.yml` | PR, push to `main` | yes | lint, format, types, tests, runtime dependency audit, secret scan |
+| `ci.yml` | PR, push to `main` | yes | lint, format, types, tests, integration against the compose stack, runtime dependency audit, secret scan |
 | `pr-checks.yml` | PR | yes | branch name, conventional PR title, PR size, lockfile consistency, env docs |
 | `codeql.yml` | PR, push to `main`, weekly | yes (Security tab) | static analysis of the Python surface |
 | `security.yml` | PR, push to `main`, weekly, branch-protection changes | yes (dependency review) | dependency review on PRs, OpenSSF Scorecard |
@@ -18,8 +18,8 @@ The repository is empty on purpose — the worker is being rewritten. Every
 Python job detects `pyproject.toml` and skips while it is absent, so `main`
 stays green instead of red for a missing file. Nothing needs to be edited to
 turn them on: push a `pyproject.toml` plus `uv.lock` and the lint, type,
-test and audit jobs start running. The `project` detector job can be deleted
-once that happens; it becomes dead weight.
+test, integration and audit jobs start running. The `project` detector job can
+be deleted once that happens; it becomes dead weight.
 
 `pr-checks.yml`, `security.yml` and the secret scan are live **now** — they
 apply to docs, workflows and config as well as to Python.
