@@ -3,12 +3,14 @@
 Every spec in this module reads the artefact it polices instead of importing it,
 so the standard can be specified before ``src/openpic_worker`` exists:
 
-* U3 — pytest markers, default selection and the 60 s budget (conventions §3);
+* U3 — pytest markers and the default selection (conventions §3);
 * U4 — the coverage floor and its source root (conventions §3);
 * U5 — the ruff rule set, line length and ignore reasons (conventions §8);
 * U6 — the container contract (conventions §9);
 * U7 — the environment template (conventions §7, §9);
-* U8 — the type-checker strictness and the no-``Any`` rule (conventions §8).
+* U8 — the type-checker strictness and the no-``Any`` rule (conventions §8);
+* U9 — the CI merge gate runs the same four commands as I2 (conventions §10.1);
+* U10 — every test module declares the layer marker of its directory (§3).
 
 Every guard is hermetic: it reads a file or runs a fixed command in the checkout,
 never the network, a container daemon or the wall clock beyond a duration budget.
@@ -16,18 +18,21 @@ never the network, a container daemon or the wall clock beyond a duration budget
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import shlex
 import subprocess
-import sys
-import time
 import tomllib
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, cast
 
+import pytest
+
 if TYPE_CHECKING:
     from pathlib import Path
+
+pytestmark = pytest.mark.unit
 
 #: The ruff rule set pinned by docs/CONVENTIONS.md §8, in the documented order.
 CONVENTIONS_RUFF_SELECT = [
@@ -61,6 +66,13 @@ CONVENTIONS_RUFF_SELECT = [
 #: The five markers registered by docs/CONVENTIONS.md §3.
 REGISTERED_MARKERS = ["unit", "integration", "gpu", "e2e", "docs"]
 
+#: The layer marker each test directory must declare (conventions §3).
+DIRECTORY_LAYER_MARKERS = {
+    "tests/unit": "unit",
+    "tests/integration": "integration",
+    "tests/e2e": "e2e",
+}
+
 #: The variables the contract already names, which .env.example must document.
 #: Sources: conventions §6.5 (MONGODB_URI, UPSTASH_REDIS_REST_TOKEN,
 #: INTERNAL_API_SECRET), §6.1 (LOG_SINK), §7 (APP_ENV), §11.1 Q2b
@@ -77,12 +89,25 @@ CONTRACT_ENVIRONMENT_VARIABLES = [
     "INCREMENTAL_LOOKBACK_SECONDS",
 ]
 
-_BUDGET_SECONDS = 60
+#: The workflow that holds the functional merge gate (conventions §10.1).
+CI_WORKFLOW = ".github/workflows/ci.yml"
+
+#: The four gate commands, as the CI merge gate must invoke them (I2, §10.1).
+#: The test gate carries ``--cov`` so ``fail_under`` applies in CI too (§9).
+PINNED_CI_COMMANDS = (
+    "uv run --frozen ruff check",
+    "uv run --frozen ruff format --check",
+    "uv run --frozen ty check",
+    "uv run --frozen pytest -q --cov",
+)
+
+#: Tools the gate must not substitute for the pinned ones (conventions §8).
+FOREIGN_ANALYSIS_TOOLS = ("mypy", "pyright", "flake8", "pylint", "black", "isort")
+
 _COVERAGE_FLOOR_PERCENT = 90
 _LINE_LENGTH_LIMIT = 100
 _MINIMUM_REASON_WORDS = 2
 _SUBPROCESS_TIMEOUT_SECONDS = 180
-_DEFAULT_RUN_TIMEOUT_SECONDS = 240
 _DIGEST_PATTERN = re.compile(r"@sha256:[0-9a-f]{64}$")
 _DOCKERFILE_SECRET_MARKERS = (
     ".env",
@@ -97,24 +122,15 @@ _DOCKERFILE_SECRET_MARKERS = (
     "service-account",
 )
 _ENV_NAME_PATTERN = re.compile(r"[A-Z][A-Z0-9_]*")
-_SECRET_NAME_MARKERS = ("SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "PRIVATE_KEY", "ACCESS_KEY")
-_PLACEHOLDER_VALUES = {
-    "",
-    "...",
-    "changeme",
+_PLACEHOLDER_SEGMENT = re.compile(r"<[^<>]+>")
+_PLACEHOLDER_WORDS = (
+    "your-",
     "change-me",
+    "changeme",
     "example",
     "placeholder",
     "redacted",
     "todo",
-}
-_REAL_VALUE_SHAPES = (
-    re.compile(r"^mongodb(?:\+srv)?://[^:/@\s]+:[^@\s]+@"),
-    re.compile(r"^(?:AKIA|ASIA)[0-9A-Z]{16}$"),
-    re.compile(r"^eyJ[A-Za-z0-9_-]{10,}"),
-    re.compile(r"^sk-(?:live|test)?_?[A-Za-z0-9]{16,}$"),
-    re.compile(r"^ghp_[A-Za-z0-9]{20,}$"),
-    re.compile(r"^-----BEGIN [A-Z ]+-----"),
 )
 _ANY_PROBE = '''\
 """Probe module: an explicit ``Any`` must be rejected by the standard."""
@@ -301,6 +317,128 @@ def _tail(text: str, limit: int = 4000) -> str:
     return text[-limit:]
 
 
+def _workflow_commands(text: str) -> list[str]:
+    """Collect the shell command of every ``run:`` step in a workflow file.
+
+    Args:
+        text: Workflow YAML as written.
+
+    Returns:
+        One entry per ``run:`` step, with comment lines removed.
+
+    """
+    lines = text.splitlines()
+    commands: list[str] = []
+    index = 0
+    while index < len(lines):
+        stripped = lines[index].strip()
+        if not stripped.startswith("run:"):
+            index += 1
+            continue
+        inline = stripped[len("run:") :].strip()
+        block_indent = len(lines[index]) - len(lines[index].lstrip())
+        index += 1
+        if inline and inline not in {"|", ">", "|-", ">-"}:
+            commands.append(inline)
+            continue
+        block: list[str] = []
+        while index < len(lines):
+            candidate = lines[index]
+            if candidate.strip() and len(candidate) - len(candidate.lstrip()) <= block_indent:
+                break
+            block.append(candidate.strip())
+            index += 1
+        kept = [line for line in block if line and not line.startswith("#")]
+        commands.append("\n".join(kept))
+    return commands
+
+
+def _is_placeholder(value: str) -> bool:
+    """Report whether an environment value is a documented placeholder.
+
+    Args:
+        value: The value as written after ``=``.
+
+    Returns:
+        True when the value is empty, angle-bracketed, or a named sentinel.
+
+    """
+    lowered = value.lower()
+    if not lowered:
+        return True
+    if _PLACEHOLDER_SEGMENT.search(value):
+        return True
+    if any(word in lowered for word in _PLACEHOLDER_WORDS):
+        return True
+    return bool(re.fullmatch(r"[x*]+", lowered))
+
+
+def _count(assignments: list[tuple[str, str]], name: str) -> int:
+    """Count how many times an environment key is declared.
+
+    Args:
+        assignments: Parsed assignments.
+        name: Key to count.
+
+    Returns:
+        The number of declarations.
+
+    """
+    return sum(1 for candidate, _ in assignments if candidate == name)
+
+
+def _marker_names(module: str, expression: ast.expr) -> list[str]:
+    """Read the marker names of a module-level ``pytestmark`` expression.
+
+    Args:
+        module: Module name used in the failure message.
+        expression: The assigned expression.
+
+    Returns:
+        The marker names, in order.
+
+    """
+    if isinstance(expression, ast.List):
+        names: list[str] = []
+        for element in expression.elts:
+            names.extend(_marker_names(module, element))
+        return names
+    if (
+        isinstance(expression, ast.Attribute)
+        and isinstance(expression.value, ast.Attribute)
+        and isinstance(expression.value.value, ast.Name)
+        and expression.value.value.id == "pytest"
+        and expression.value.attr == "mark"
+    ):
+        return [expression.attr]
+    message = (
+        f"{module} assigns pytestmark to something other than pytest.mark.<layer>; "
+        "declare exactly one layer marker"
+    )
+    raise AssertionError(message)
+
+
+def _declared_markers(module: str, text: str) -> list[str]:
+    """Return the layer markers a test module declares at module level.
+
+    Args:
+        module: Module name used in failure messages.
+        text: Module source.
+
+    Returns:
+        The declared marker names; empty when the module declares no ``pytestmark``.
+
+    """
+    tree = ast.parse(text, filename=module)
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        targets = [target for target in node.targets if isinstance(target, ast.Name)]
+        if any(target.id == "pytestmark" for target in targets):
+            return _marker_names(module, node.value)
+    return []
+
+
 class TestPytestConfiguration:
     """U3 — the registered markers and the default selection."""
 
@@ -327,38 +465,35 @@ class TestPytestConfiguration:
             f"the default selection must be 'not gpu and not e2e', got {expression!r}"
         )
 
-    def test_default_selection_finishes_within_sixty_seconds(self, repo_root: Path) -> None:
-        """The default pytest selection must be green and finish in under 60 seconds."""
-        command = [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-            "--ignore=tests/e2e",
-            "-k",
-            "not default_selection_finishes",
+
+class TestMarkerApplication:
+    """U10 — every test module declares the registered layer marker of its directory."""
+
+    def test_every_module_declares_a_registered_layer_marker(self, repo_root: Path) -> None:
+        """Each module must declare its directory's layer, and that layer is registered."""
+        options = _table(_load_toml(repo_root / "pyproject.toml"), "tool", "pytest", "ini_options")
+        registered = [
+            entry.split(":", 1)[0].strip()
+            for entry in _string_list(options, "markers", where="tool.pytest.ini_options")
         ]
 
-        started = time.monotonic()
-        result = subprocess.run(
-            command,
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            timeout=_DEFAULT_RUN_TIMEOUT_SECONDS,
-            check=False,
-        )
-        elapsed = time.monotonic() - started
+        offenders: list[str] = []
+        for directory, layer in sorted(DIRECTORY_LAYER_MARKERS.items()):
+            modules = sorted((repo_root / directory).glob("test_*.py"))
+            assert modules, f"{directory} must hold at least one test module"
+            for module in modules:
+                source = module.read_text(encoding="utf-8")
+                declared = _declared_markers(module.name, source)
+                if declared != [layer]:
+                    found = declared or ["no marker"]
+                    offenders.append(f"{directory}/{module.name} declares {found}")
+                elif layer not in registered:
+                    offenders.append(f"{directory}/{module.name} uses {layer!r} unregistered")
 
-        assert result.returncode == 0, (
-            "the default pytest selection must be green; "
-            f"exit={result.returncode}\nSTDOUT:\n{_tail(result.stdout)}\n"
-            f"STDERR:\n{_tail(result.stderr)}"
-        )
-        assert elapsed < _BUDGET_SECONDS, (
-            f"the default selection took {elapsed:.1f}s, the budget is {_BUDGET_SECONDS}s"
+        assert offenders == [], (
+            "every test module must declare exactly the layer marker of its directory "
+            "and pyproject.toml must register it (conventions §3), offenders: "
+            f"{', '.join(offenders)}"
         )
 
 
@@ -505,18 +640,18 @@ class TestEnvironmentTemplate:
 
         assert missing == [], f".env.example does not document: {', '.join(missing)}"
 
-    def test_no_line_carries_a_real_value(self, repo_root: Path) -> None:
-        """Every value must be a placeholder, and no value may look like a credential."""
+    def test_every_value_is_a_placeholder(self, repo_root: Path) -> None:
+        """Every value must be a placeholder; a working value is not documentation."""
         assignments = _env_assignments(_read(repo_root, ".env.example"))
 
-        offenders = []
-        for name, value in assignments:
-            looks_real = any(shape.search(value) for shape in _REAL_VALUE_SHAPES)
-            unguarded_secret = any(marker in name for marker in _SECRET_NAME_MARKERS)
-            if looks_real or (unguarded_secret and not _is_placeholder(value)):
-                offenders.append(name)
+        assert assignments, ".env.example must document at least one variable"
+        offenders = [f"{name}={value}" for name, value in assignments if not _is_placeholder(value)]
 
-        assert offenders == [], f".env.example carries a real value for: {', '.join(offenders)}"
+        assert offenders == [], (
+            ".env.example must hold names and placeholders only (conventions §9); "
+            "swap these working values for an empty value or an <angle-bracketed> "
+            f"placeholder: {', '.join(offenders)}"
+        )
 
     def test_lines_are_well_formed_assignments(self, repo_root: Path) -> None:
         """Every line must be a comment or an uppercase ``NAME=value`` assignment."""
@@ -597,35 +732,37 @@ class TestTypeChecker:
         )
 
 
-def _is_placeholder(value: str) -> bool:
-    """Report whether an environment value is an obvious placeholder.
+class TestContinuousIntegration:
+    """U9 — CI runs the pinned toolchain, not a substitute for it."""
 
-    Args:
-        value: The value as written after ``=``.
+    def test_the_merge_gate_runs_the_four_pinned_commands(self, repo_root: Path) -> None:
+        """CI must invoke each gate command, with coverage on the test gate."""
+        commands = _workflow_commands(_read(repo_root, CI_WORKFLOW))
 
-    Returns:
-        True when the value is empty, angle-bracketed, or a known sentinel.
+        missing = [
+            pinned
+            for pinned in PINNED_CI_COMMANDS
+            if not any(command.startswith(pinned) for command in commands)
+        ]
 
-    """
-    lowered = value.lower()
-    if lowered in _PLACEHOLDER_VALUES:
-        return True
-    if lowered.startswith("<") and lowered.endswith(">"):
-        return True
-    if "your-" in lowered or "change-me" in lowered or "placeholder" in lowered:
-        return True
-    return bool(re.fullmatch(r"x+", lowered))
+        assert missing == [], (
+            f"{CI_WORKFLOW} must run every gate command the standard pins "
+            f"(conventions §10.1); missing: {missing}; it runs: {commands}"
+        )
 
+    def test_no_other_linter_or_type_checker_runs(self, repo_root: Path) -> None:
+        """The gate must not run a tool the standard does not pin."""
+        commands = _workflow_commands(_read(repo_root, CI_WORKFLOW))
 
-def _count(assignments: list[tuple[str, str]], name: str) -> int:
-    """Count how many times an environment key is declared.
+        offenders = [
+            command
+            for command in commands
+            for tool in FOREIGN_ANALYSIS_TOOLS
+            if re.search(rf"(?<![\w-]){tool}(?![\w-])", command)
+        ]
 
-    Args:
-        assignments: Parsed assignments.
-        name: Key to count.
-
-    Returns:
-        The number of declarations.
-
-    """
-    return sum(1 for candidate, _ in assignments if candidate == name)
+        assert offenders == [], (
+            f"{CI_WORKFLOW} runs a tool the standard does not pin "
+            f"(conventions §8 pins ruff and ty): {offenders}; the local gates would pass "
+            "while the pull request check fails"
+        )

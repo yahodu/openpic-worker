@@ -20,8 +20,12 @@ import subprocess
 import sys
 from typing import TYPE_CHECKING
 
+import pytest
+
 if TYPE_CHECKING:
     from pathlib import Path
+
+pytestmark = pytest.mark.unit
 
 # PEP 440 public version, without a local segment that only build artefacts use.
 _PEP440_PATTERN = re.compile(

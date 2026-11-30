@@ -16,8 +16,12 @@ import subprocess
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, cast
 
+import pytest
+
 if TYPE_CHECKING:
     from pathlib import Path
+
+pytestmark = pytest.mark.integration
 
 BACKING_SERVICES = ("mongo", "redis", "redis-http", "minio")
 COMPOSE_TIMEOUT_SECONDS = 120
