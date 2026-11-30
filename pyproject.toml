@@ -50,6 +50,10 @@ show_missing = true
 
 [tool.ruff]
 line-length = 100
+# The project root is the only source root: the worker is imported as an
+# installed package, and `detect-same-package` keeps imports inside the package
+# itself in the first-party group.
+src = ["."]
 # Docs hold illustrative snippets, not shipped modules; the format gate polices
 # source. Their Python is reviewed as prose.
 extend-exclude = ["docs"]
