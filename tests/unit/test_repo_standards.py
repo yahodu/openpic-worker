@@ -117,6 +117,9 @@ PER_FILE_IGNORES_HEADER = "[tool.ruff.lint.per-file-ignores]"
 #: A run that prints either has narrowed the pinned ``select`` set unreasoned.
 RUFF_CONFLICT_MARKERS = ("incompatible", "Ignoring")
 
+#: A quoted ruff rule code, e.g. ``"S101"``, used to spot a line holding several.
+_RUFF_RULE_CODE = re.compile(r'"[A-Z]+[0-9]+"')
+
 #: The ruff invocations that must resolve the whole pinned rule set silently.
 RUFF_CONFLICT_PROBES: dict[str, list[str]] = {
     "ruff-check": ["uv", "run", "--frozen", "ruff", "check", "--no-cache", "."],
@@ -604,10 +607,11 @@ class TestRuffConfiguration:
         Conventions §8: "every ``ignore`` has a one-line reason in
         ``pyproject.toml``". ``[tool.ruff.lint.per-file-ignores]`` is an ignore
         list as well, so the rule reaches every code it declares: a code must sit
-        on a line with a trailing ``# ...`` comment of at least two words, exactly
-        as the ``[tool.ruff.lint].ignore`` array must. Without this, a reasonless
-        per-file ignore is accepted while the global array stays empty and its own
-        guard passes vacuously.
+        on a line of its own with a trailing ``# ...`` comment of at least two
+        words, exactly as the ``[tool.ruff.lint].ignore`` array must. Own line, not
+        just own reason, so a code appended to an existing line cannot borrow that
+        line's reason; and the table must stay non-empty, or the guard would go
+        vacuous exactly as the global one did while its array was empty.
         """
         per_file = _table(
             _load_toml(repo_root / "pyproject.toml"),
@@ -649,6 +653,14 @@ class TestRuffConfiguration:
             "trailing '# reason' comment (conventions §8); these carry none: "
             f"{missing}"
         )
+
+        shared = [line for line in lines if len(_RUFF_RULE_CODE.findall(line)) > 1]
+        assert shared == [], (
+            "each [tool.ruff.lint.per-file-ignores] code must own its line, so a code "
+            "added to an existing line cannot borrow a neighbour's reason; split these "
+            f"onto one code per line with its own reason: {shared}"
+        )
+
         for code in codes:
             reason = reasons[code]
             assert len(reason.split()) >= _MINIMUM_REASON_WORDS, (
