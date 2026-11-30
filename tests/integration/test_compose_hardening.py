@@ -8,8 +8,8 @@ merge gate re-runs this layer).
 These specs pin three properties of ``docker-compose.yml`` that a local
 development stack would otherwise lose one convenient edit at a time:
 
-* every published port binds ``127.0.0.1``, so the stack is never reachable
-  off-host;
+* every published port binds ``127.0.0.1`` and no service joins the host network
+  namespace, so the stack is never reachable off-host;
 * the three credential variables the shim and the object store read carry no
   committed fallback, so a missing ``.env`` fails closed instead of starting
   with a known credential;
@@ -19,6 +19,15 @@ development stack would otherwise lose one convenient edit at a time:
 They also pin the template half of that contract: ``.env.example`` documents the
 two MinIO variables as placeholders, and ``docker compose config`` still
 resolves with no ``.env`` at all.
+
+A credential may be written in any shape compose accepts without committing a
+value: a bare mapping interpolation (``KEY: ${NAME}``), the same value in YAML
+quotes (quoting is a no-op, compose interpolates the parsed scalar), or a list
+entry with no value (``- KEY``), which passes the shell environment through. A
+shape that *does* commit a value — a ``:-`` default or a literal — is an
+offender. ``.env.example`` is stricter than a sentinel word: its values are
+empty or one ``<angle-bracketed>`` token, because ``example-password-2026``
+contains a sentinel and is still a working credential.
 
 ``docker compose config`` resolves and validates the file without starting a
 container, so this layer stays fast, hermetic and daemon-free.
@@ -31,7 +40,7 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -43,6 +52,10 @@ pytestmark = pytest.mark.integration
 
 #: The only host interface a published port may bind (conventions §9).
 LOOPBACK_ADDRESS = "127.0.0.1"
+
+#: The network mode that would publish every container port on the host,
+#: bypassing the published-port pin entirely.
+HOST_NETWORK_MODE = "host"
 
 #: The services a developer has to reach from the host for local work.
 BACKING_SERVICES = ("mongo", "redis", "redis-http", "minio")
@@ -65,10 +78,12 @@ BARE_INTERPOLATION = re.compile(r"\$\{[A-Z][A-Z0-9_]*\}")
 IMMUTABLE_IMAGE_SUFFIX = re.compile(r"@sha256:[0-9a-f]{64}$")
 
 #: A mapping-form environment entry in the raw compose file (``KEY: value``).
-_COMPOSE_MAPPING_ENTRY = re.compile(r"^\s+(?P<key>[A-Z][A-Z0-9_]*)\s*:\s*(?P<value>.+)$")
+#: The value is optional: ``KEY:`` passes the shell environment through.
+_COMPOSE_MAPPING_ENTRY = re.compile(r"^\s+(?P<key>[A-Z][A-Z0-9_]*)\s*:\s*(?P<value>.*)$")
 
-#: A list-form environment entry in the raw compose file (``- KEY=value``).
-_COMPOSE_LIST_ENTRY = re.compile(r"^\s*-\s*(?P<key>[A-Z][A-Z0-9_]*)=(?P<value>.+)$")
+#: A list-form environment entry in the raw compose file (``- KEY`` or
+#: ``- KEY=value``). A bare ``- KEY`` passes the shell environment through.
+_COMPOSE_LIST_ENTRY = re.compile(r"^\s*-\s*(?P<key>[A-Z][A-Z0-9_]*)(?:=(?P<value>.*))?\s*$")
 
 #: An inline comment after a value; whitespace-separated so a ``#`` in a URL stays.
 _INLINE_COMMENT = re.compile(r"\s+#.*$")
@@ -76,16 +91,13 @@ _INLINE_COMMENT = re.compile(r"\s+#.*$")
 #: An ``<angle-bracketed>`` placeholder, as ``.env.example`` writes its values.
 _PLACEHOLDER_SEGMENT = re.compile(r"<[^<>]+>")
 
-#: Named sentinels a template may use in place of an angle-bracketed value.
-_PLACEHOLDER_WORDS = (
-    "your-",
-    "change-me",
-    "changeme",
-    "example",
-    "placeholder",
-    "redacted",
-    "todo",
-)
+#: The characters YAML uses to quote a scalar; one matching pair may wrap a value.
+_QUOTE_CHARACTERS = frozenset({'"', "'"})
+
+#: The only process variables a compose resolution needs from the caller. Passing
+#: these two alone keeps a developer's ``COMPOSE_FILE`` or credential shell
+#: exports from changing a synthetic resolution.
+RESOLUTION_PASSTHROUGH_VARIABLES = ("PATH", "HOME")
 
 COMPOSE_TIMEOUT_SECONDS = 120
 
@@ -239,8 +251,12 @@ def _published_ports(definition: Mapping[str, object]) -> list[Mapping[str, obje
     return resolved
 
 
-def _environment(definition: Mapping[str, object]) -> Mapping[str, str]:
+def _environment(definition: Mapping[str, object]) -> Mapping[str, str | None]:
     """Return the resolved environment of one service.
+
+    A pass-through entry whose variable is unset outside the stack resolves to
+    ``None``; an interpolation from a missing ``.env`` resolves to ``""``. Both
+    mean that no value is committed here.
 
     Args:
         definition: Resolved service definition.
@@ -254,20 +270,24 @@ def _environment(definition: Mapping[str, object]) -> Mapping[str, str]:
     assert isinstance(environment, Mapping), (
         f"the service must declare an environment mapping, got {environment!r}"
     )
-    return cast("Mapping[str, str]", environment)
+    return cast("Mapping[str, str | None]", environment)
 
 
 def _compose_environment_assignments(text: str) -> list[tuple[str, str]]:
-    """Parse ``KEY: value`` and ``- KEY=value`` entries from a compose file.
+    """Parse the environment entries written in a compose file.
 
     Read as text, not as YAML: the pin is about what is written on the line, and
     a resolved document has already replaced an interpolation with its value.
+    Both accepted shapes are parsed: a mapping entry (``KEY: value`` or
+    ``KEY:``) and a list entry (``- KEY`` or ``- KEY=value``).
 
     Args:
         text: Contents of ``docker-compose.yml``.
 
     Returns:
-        The environment entries in file order, comments and blanks removed.
+        The ``(name, written value)`` entries in file order, comments and blanks
+        removed. The value is the empty string when the file writes none, which
+        is a pass-through and not a committed empty value.
 
     """
     assignments: list[tuple[str, str]] = []
@@ -278,9 +298,65 @@ def _compose_environment_assignments(text: str) -> list[tuple[str, str]]:
         entry = _COMPOSE_MAPPING_ENTRY.match(line) or _COMPOSE_LIST_ENTRY.match(line)
         if entry is None:
             continue
-        value = _INLINE_COMMENT.sub("", entry.group("value")).strip()
+        value = _INLINE_COMMENT.sub("", entry.group("value") or "").strip()
         assignments.append((entry.group("key"), value))
     return assignments
+
+
+def _unquote(value: str) -> str:
+    """Strip one matching pair of single or double quotes from a scalar.
+
+    Args:
+        value: The scalar as written.
+
+    Returns:
+        The scalar without its outer quotes, when it is wrapped in one pair.
+
+    """
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in _QUOTE_CHARACTERS:
+        return value[1:-1]
+    return value
+
+
+def _is_bare_interpolation(value: str) -> bool:
+    """Report whether a written value is one bare ``${NAME}``.
+
+    YAML quoting is a no-op for an interpolation: ``"${NAME}"`` and
+    ``'${NAME}'`` parse to the same scalar, and compose interpolates that
+    scalar, so neither commits a value.
+
+    Args:
+        value: The value as written after ``:`` or ``=``.
+
+    Returns:
+        True when the value is a bare interpolation with no default or literal.
+
+    """
+    return BARE_INTERPOLATION.fullmatch(_unquote(value.strip())) is not None
+
+
+def _credential_report(text: str) -> tuple[list[str], list[str]]:
+    """Report the credential pin's verdict over a compose file's text.
+
+    Args:
+        text: Contents of ``docker-compose.yml``.
+
+    Returns:
+        ``(missing, offenders)``: the credential keys the file never passes, and
+        the entries that write a value of their own.
+
+    """
+    assignments = _compose_environment_assignments(text)
+    declared = {key for key, _ in assignments}
+    missing = [key for key in CREDENTIAL_ENVIRONMENT_KEYS if key not in declared]
+    offenders = [
+        f"{key}: {value}"
+        for key, value in assignments
+        if key in CREDENTIAL_ENVIRONMENT_KEYS
+        and value.strip()
+        and not _is_bare_interpolation(value)
+    ]
+    return missing, offenders
 
 
 def _template_assignments(text: str) -> list[tuple[str, str]]:
@@ -308,8 +384,10 @@ def _template_assignments(text: str) -> list[tuple[str, str]]:
 def _is_placeholder(value: str) -> bool:
     """Report whether a template value is a documented placeholder.
 
-    The definition is the one tests/unit/test_repo_standards.py already pins for
-    U7: empty, ``<angle-bracketed>``, a named sentinel, or ``x``/``*`` filler.
+    The definition is the tightened one tests/unit/test_repo_standards.py pins
+    for U7: empty, or exactly one ``<angle-bracketed>`` token. A named sentinel
+    is not enough, because ``example-password-2026`` contains ``example`` and is
+    still a working credential the stack would start with.
 
     Args:
         value: The value as written after ``=``.
@@ -318,14 +396,29 @@ def _is_placeholder(value: str) -> bool:
         True when the value is a placeholder rather than a working value.
 
     """
-    lowered = value.lower()
-    if not lowered:
-        return True
-    if _PLACEHOLDER_SEGMENT.search(value):
-        return True
-    if any(word in lowered for word in _PLACEHOLDER_WORDS):
-        return True
-    return bool(re.fullmatch(r"[x*]+", lowered))
+    stripped = value.strip()
+    return not stripped or _PLACEHOLDER_SEGMENT.fullmatch(stripped) is not None
+
+
+def _template_report(text: str) -> tuple[list[str], list[str]]:
+    """Report the template pin's verdict over an environment template.
+
+    Args:
+        text: Contents of ``.env.example``.
+
+    Returns:
+        ``(missing, offenders)``: the credentials the template never documents,
+        and the entries whose value is not a placeholder.
+
+    """
+    assignments = dict(_template_assignments(text))
+    missing = [key for key in TEMPLATE_CREDENTIAL_KEYS if key not in assignments]
+    offenders = [
+        f"{key}={assignments[key]}"
+        for key in TEMPLATE_CREDENTIAL_KEYS
+        if key in assignments and not _is_placeholder(assignments[key])
+    ]
+    return missing, offenders
 
 
 def _loopback_offenders(services: Mapping[str, object]) -> list[str]:
@@ -347,6 +440,85 @@ def _loopback_offenders(services: Mapping[str, object]) -> list[str]:
     ]
 
 
+def _host_network_offenders(services: Mapping[str, object]) -> list[str]:
+    """Collect every service that joins the host network namespace.
+
+    A service in the host network namespace publishes no port entry at all, so
+    the loopback pin cannot see it: its ports are reachable on every host
+    interface by construction.
+
+    Args:
+        services: Resolved services table.
+
+    Returns:
+        One readable entry per offending service; empty when none uses it.
+
+    """
+    return [
+        f"{name}: network_mode={definition.get('network_mode')!r}"
+        for name, definition in services.items()
+        if isinstance(definition, Mapping) and definition.get("network_mode") == HOST_NETWORK_MODE
+    ]
+
+
+def _compose_document(entries: Sequence[str]) -> str:
+    """Build a minimal compose document whose only service declares ``entries``.
+
+    The document is text, not a resolved file: these specs characterise the pin's
+    verdict on each shape compose accepts, without editing the repository's own
+    compose file.
+
+    Args:
+        entries: Environment entries, written as they would appear in the file.
+
+    Returns:
+        The compose document as text.
+
+    """
+    lines = [
+        "services:",
+        "  redis-http:",
+        "    image: busybox",
+        "    environment:",
+        *(f"      {entry}" for entry in entries),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _resolution_environment() -> dict[str, str]:
+    """Return a minimal environment for resolving a synthetic compose file.
+
+    Returns:
+        Only the process variables the docker CLI needs, so no ambient
+        ``COMPOSE_*`` variable or shell credential can change the result.
+
+    """
+    return {
+        name: os.environ[name] for name in RESOLUTION_PASSTHROUGH_VARIABLES if name in os.environ
+    }
+
+
+def _compose_document_with_host_network(service_name: str) -> str:
+    """Build a compose document whose only service joins the host network.
+
+    Args:
+        service_name: Key of the host-networked service.
+
+    Returns:
+        The compose document as text.
+
+    """
+    return "\n".join(
+        (
+            "services:",
+            f"  {service_name}:",
+            "    image: busybox",
+            f"    network_mode: {HOST_NETWORK_MODE}",
+            "",
+        )
+    )
+
+
 def test_every_published_port_binds_to_loopback(repo_root: Path) -> None:
     """No service may publish a port on an interface other than ``127.0.0.1``."""
     offenders = _loopback_offenders(_services(_compose_config(repo_root)))
@@ -355,6 +527,39 @@ def test_every_published_port_binds_to_loopback(repo_root: Path) -> None:
         "every published port must bind 127.0.0.1 so the stack is never reachable "
         f"off-host (conventions §9); these do not: {offenders}"
     )
+
+
+def test_no_service_joins_the_host_network(repo_root: Path) -> None:
+    """No resolved service may declare ``network_mode: host``.
+
+    Host networking publishes every container port on every host interface
+    without a ``ports`` entry, so it would slip past the loopback pin.
+    """
+    offenders = _host_network_offenders(_services(_compose_config(repo_root)))
+
+    assert offenders == [], (
+        "no service may declare network_mode: host, because host networking "
+        "exposes every container port off-host without a published port entry "
+        f"for the loopback pin to see (conventions §9): {offenders}"
+    )
+
+
+@pytest.mark.parametrize(
+    "service_name",
+    ["escape-hatch", "minio"],
+    ids=["a-new-service", "a-backing-service"],
+)
+def test_a_host_networked_service_is_an_offender(service_name: str, tmp_path: Path) -> None:
+    """A service with host networking and no ports is reported by name.
+
+    A host-networked service carries no ``ports`` entry, so nothing else in this
+    module would notice it: this is the only spec that can prove the pin bites.
+    """
+    compose_file = tmp_path / "docker-compose.yml"
+    compose_file.write_text(_compose_document_with_host_network(service_name), encoding="utf-8")
+    services = _services(_resolve_compose(tmp_path, _resolution_environment()))
+
+    assert _host_network_offenders(services) == [f"{service_name}: network_mode='host'"]
 
 
 def test_every_backing_service_publishes_a_port(repo_root: Path) -> None:
@@ -370,14 +575,7 @@ def test_every_backing_service_publishes_a_port(repo_root: Path) -> None:
 
 def test_credentials_carry_no_committed_fallback(repo_root: Path) -> None:
     """A credential variable must interpolate a bare name, with no default or literal."""
-    assignments = _compose_environment_assignments(_read(repo_root / "docker-compose.yml"))
-    declared = {key for key, _ in assignments if key in CREDENTIAL_ENVIRONMENT_KEYS}
-    missing = [key for key in CREDENTIAL_ENVIRONMENT_KEYS if key not in declared]
-    offenders = [
-        f"{key}: {value}"
-        for key, value in assignments
-        if key in CREDENTIAL_ENVIRONMENT_KEYS and not BARE_INTERPOLATION.fullmatch(value)
-    ]
+    missing, offenders = _credential_report(_read(repo_root / "docker-compose.yml"))
 
     assert missing == [], f"docker-compose.yml must pass these credentials: {missing}"
     assert offenders == [], (
@@ -387,8 +585,69 @@ def test_credentials_carry_no_committed_fallback(repo_root: Path) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        pytest.param("SRH_TOKEN: ${UPSTASH_REDIS_REST_TOKEN}", ([], []), id="bare-mapping"),
+        pytest.param(
+            'SRH_TOKEN: "${UPSTASH_REDIS_REST_TOKEN}"',
+            ([], []),
+            id="double-quoted-mapping",
+        ),
+        pytest.param(
+            "SRH_TOKEN: '${UPSTASH_REDIS_REST_TOKEN}'",
+            ([], []),
+            id="single-quoted-mapping",
+        ),
+        pytest.param("SRH_TOKEN:", ([], []), id="null-mapping-pass-through"),
+        pytest.param("- SRH_TOKEN", ([], []), id="bare-list-pass-through"),
+        pytest.param(
+            "- SRH_TOKEN=${UPSTASH_REDIS_REST_TOKEN}",
+            ([], []),
+            id="assigned-list-interpolation",
+        ),
+        pytest.param(
+            "SRH_TOKEN: ${UPSTASH_REDIS_REST_TOKEN:-dev-token}",
+            ([], ["SRH_TOKEN: ${UPSTASH_REDIS_REST_TOKEN:-dev-token}"]),
+            id="mapping-default",
+        ),
+        pytest.param(
+            "- SRH_TOKEN=${UPSTASH_REDIS_REST_TOKEN:-dev-token}",
+            ([], ["SRH_TOKEN: ${UPSTASH_REDIS_REST_TOKEN:-dev-token}"]),
+            id="list-default",
+        ),
+        pytest.param("SRH_TOKEN: dev-token", ([], ["SRH_TOKEN: dev-token"]), id="mapping-literal"),
+        pytest.param("- SRH_TOKEN=dev-token", ([], ["SRH_TOKEN: dev-token"]), id="list-literal"),
+        pytest.param(
+            'SRH_TOKEN: "${UPSTASH_REDIS_REST_TOKEN:-dev-token}"',
+            ([], ['SRH_TOKEN: "${UPSTASH_REDIS_REST_TOKEN:-dev-token}"']),
+            id="quoted-mapping-default",
+        ),
+    ],
+)
+def test_credential_environment_verdict(entry: str, expected: tuple[list[str], list[str]]) -> None:
+    """Each shape compose accepts is judged by what it writes, not how it is quoted.
+
+    A shape that names the variable and commits nothing passes, whether it is a
+    mapping interpolation, the same value in YAML quotes, or a bare list entry
+    that passes the shell environment through. A shape that writes a default or
+    a literal is reported with the offending line.
+    """
+    entries = (
+        entry,
+        "MINIO_ROOT_USER: ${MINIO_ROOT_USER}",
+        "MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}",
+    )
+
+    assert _credential_report(_compose_document(entries)) == expected
+
+
 def test_missing_environment_file_leaves_credentials_unset(tmp_path: Path, repo_root: Path) -> None:
-    """With no ``.env``, the credentials resolve to empty strings and not to a default."""
+    """With no ``.env``, the credentials resolve to no value and not to a default.
+
+    An interpolation from a missing variable resolves to ``""``; a pass-through
+    entry resolves to ``None``. Both fail closed; any other value is committed.
+    """
     services = _services(_compose_config_without_environment(tmp_path, repo_root))
     offenders: list[str] = []
 
@@ -400,11 +659,12 @@ def test_missing_environment_file_leaves_credentials_unset(tmp_path: Path, repo_
         environment = _environment(_service(services, service_name))
 
         assert key in environment, f"the {service_name!r} service must pass {key} through"
-        if environment[key] != "":
-            offenders.append(f"{service_name}.{key}={environment[key]!r}")
+        value = environment[key]
+        if value is not None and value != "":
+            offenders.append(f"{service_name}.{key}={value!r}")
 
     assert offenders == [], (
-        "without a .env the credentials must resolve to an empty string, so a "
+        "without a .env the credentials must resolve to no value, so a "
         f"committed fallback is the only way to get a working value: {offenders}"
     )
 
@@ -422,13 +682,7 @@ def test_minio_image_is_pinned_by_digest(repo_root: Path) -> None:
 
 def test_environment_template_documents_the_minio_credentials(repo_root: Path) -> None:
     """``.env.example`` must document both MinIO credentials as placeholders."""
-    assignments = dict(_template_assignments(_read(repo_root / ".env.example")))
-    missing = [key for key in TEMPLATE_CREDENTIAL_KEYS if key not in assignments]
-    offenders = [
-        f"{key}={assignments[key]}"
-        for key in TEMPLATE_CREDENTIAL_KEYS
-        if key in assignments and not _is_placeholder(assignments[key])
-    ]
+    missing, offenders = _template_report(_read(repo_root / ".env.example"))
 
     assert missing == [], (
         "docker compose reads these from .env and fails closed without them, so the "
@@ -438,3 +692,65 @@ def test_environment_template_documents_the_minio_credentials(repo_root: Path) -
         ".env.example must hold names and placeholders only, never a working "
         f"credential: {offenders}"
     )
+
+
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        pytest.param(
+            {
+                "MINIO_ROOT_USER": "<minio-root-user>",
+                "MINIO_ROOT_PASSWORD": "<minio-root-password>",
+            },
+            ([], []),
+            id="angle-bracketed",
+        ),
+        pytest.param(
+            {"MINIO_ROOT_USER": "", "MINIO_ROOT_PASSWORD": ""},
+            ([], []),
+            id="empty",
+        ),
+        pytest.param(
+            {"MINIO_ROOT_USER": "<minio-root-user>"},
+            (["MINIO_ROOT_PASSWORD"], []),
+            id="missing-password",
+        ),
+        pytest.param(
+            {
+                "MINIO_ROOT_USER": "<minio-root-user>",
+                "MINIO_ROOT_PASSWORD": "example-password-2026",
+            },
+            ([], ["MINIO_ROOT_PASSWORD=example-password-2026"]),
+            id="sentinel-password",
+        ),
+        pytest.param(
+            {
+                "MINIO_ROOT_USER": "<minio-root-user>",
+                "MINIO_ROOT_PASSWORD": "todo-secret-2026",
+            },
+            ([], ["MINIO_ROOT_PASSWORD=todo-secret-2026"]),
+            id="todo-password",
+        ),
+        pytest.param(
+            {"MINIO_ROOT_USER": "example", "MINIO_ROOT_PASSWORD": "<minio-root-password>"},
+            ([], ["MINIO_ROOT_USER=example"]),
+            id="sentinel-user",
+        ),
+        pytest.param(
+            {"MINIO_ROOT_USER": "minioadmin", "MINIO_ROOT_PASSWORD": "minioadmin"},
+            ([], ["MINIO_ROOT_USER=minioadmin", "MINIO_ROOT_PASSWORD=minioadmin"]),
+            id="default-credentials",
+        ),
+    ],
+)
+def test_environment_template_verdict(
+    values: Mapping[str, str], expected: tuple[list[str], list[str]]
+) -> None:
+    """A sentinel word is not a placeholder: it can be part of a working credential.
+
+    Only an empty value or one ``<angle-bracketed>`` token is a documented
+    placeholder; ``example-password-2026`` satisfies MinIO's root password rules.
+    """
+    text = "".join(f"{name}={value}\n" for name, value in values.items())
+
+    assert _template_report(text) == expected
