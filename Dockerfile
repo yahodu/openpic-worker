@@ -9,6 +9,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy
 
+# The pinned base digest predates Debian's security fix for libzstd1
+# (CVE-2026-124851); take that one fix so the CD scan stays CRITICAL,HIGH with
+# no allow-list. Remove once a base digest ships it.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libzstd1 \
+ && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 # uid 10001 owns the only two directories the runtime may write: the spool and

@@ -29,10 +29,17 @@ shape that hides a service again fails loudly instead of passing silently.
 A credential may be written in any shape compose accepts without committing a
 value: a bare mapping interpolation (``KEY: ${NAME}`` or the unbraced
 ``KEY: $NAME``), the same value in YAML quotes (quoting is a no-op, compose
-interpolates the parsed scalar), a block list entry (``- KEY``, quoted or not),
-which passes the shell environment through, or a flow mapping that writes the
-whole block on one line (``environment: {KEY: value, …}``). A shape that *does*
-commit a value — a ``:-`` default or a literal — is an offender. ``.env.example``
+interpolates the parsed scalar), the same value behind one YAML anchor or tag
+token (``&a "${NAME}"``, ``!!str "${NAME}"``), which decorates the node and
+leaves compose interpolating what follows it, a quoted key
+(``"KEY": ${NAME}``), a block list
+entry (``- KEY``, quoted or not), which passes the shell environment through, an
+interpolation whose ``:-`` default is empty (``${NAME:-}``, which compose
+resolves to ``""``), or a flow mapping (``environment: {KEY: value, …}``),
+whether it fits on one line, spans several, quotes its keys or carries a
+trailing comment. A shape that *does* commit a value — a ``:-`` default that
+supplies one, or a literal, with or without an anchor or tag token in front of
+it — is an offender. ``.env.example``
 is stricter than a sentinel word: its values are empty or one
 ``<angle-bracketed>`` token once compose's env parser has stripped one matching
 quote pair and an unquoted `` #…`` comment, because ``example-password-2026``
@@ -73,7 +80,7 @@ HOST_NETWORK_MODE = "host"
 BACKING_SERVICES = ("mongo", "redis", "redis-http", "minio")
 
 #: The credential variables the compose file passes into a service. None of them
-#: may carry a default or a literal; each must interpolate from ``.env``.
+#: may carry a fallback value or a literal; each must interpolate from ``.env``.
 CREDENTIAL_ENVIRONMENT_KEYS = ("SRH_TOKEN", "MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD")
 
 #: The variables those credentials interpolate from, and therefore the ones a
@@ -87,17 +94,37 @@ TEMPLATE_CREDENTIAL_KEYS = ("MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD")
 #: ``:-``/``-`` default and no literal text around it.
 BARE_INTERPOLATION = re.compile(r"\$(?:\{[A-Z][A-Z0-9_]*\}|[A-Z][A-Z0-9_]*)")
 
+#: The same interpolation with an *empty* fallback (``${NAME:-}`` or
+#: ``${NAME-}``). Compose substitutes ``""``, exactly as it does for a variable
+#: that is not set, so the shape writes no value of its own.
+EMPTY_DEFAULT_INTERPOLATION = re.compile(r"\$\{[A-Z][A-Z0-9_]*(?::?-)\}")
+
+#: One leading YAML node property on a value: an anchor (``&name``) or a tag
+#: (``!!str``, ``!foo``), followed by the value the token applies to. Compose
+#: parses the property away and interpolates the rest, so the token itself
+#: writes nothing; only the first one is recognised, because a second token is
+#: not a shape this pin claims to read.
+LEADING_NODE_PROPERTY = re.compile(r"(?P<property>[&!][^\s]*)\s+(?P<value>.*)", re.DOTALL)
+
 #: An immutable image reference: a lowercase 64-hex digest at the end of the name.
 IMMUTABLE_IMAGE_SUFFIX = re.compile(r"@sha256:[0-9a-f]{64}$")
 
 #: A mapping-form environment entry in the raw compose file (``KEY: value``).
-#: The value is optional: ``KEY:`` passes the shell environment through.
-_COMPOSE_MAPPING_ENTRY = re.compile(r"^\s+(?P<key>[A-Z][A-Z0-9_]*)\s*:\s*(?P<value>.*)$")
+#: The key may be quoted (``"KEY"`` or ``'KEY'``), which YAML reads the same as
+#: the bare form. The value is optional: ``KEY:`` passes the shell environment
+#: through.
+_COMPOSE_MAPPING_ENTRY = re.compile(
+    r"""^\s+(?P<key>"[A-Z][A-Z0-9_]*"|'[A-Z][A-Z0-9_]*'|[A-Z][A-Z0-9_]*)\s*:\s*(?P<value>.*)$"""
+)
 
-#: An ``environment:`` block written as a YAML flow mapping on one line:
-#: ``environment: {KEY: value, …}``. The body is greedy: an interpolated value
-#: carries braces of its own (``"${NAME}"``).
-_COMPOSE_FLOW_ENVIRONMENT = re.compile(r"^\s*environment\s*:\s*\{(?P<body>.*)\}\s*$")
+#: The line that opens an ``environment:`` flow mapping: ``environment: {…}``.
+#: The body runs to the last ``}`` on the closing line, so an interpolated
+#: value's own braces (``"${NAME}"``) stay inside it.
+_COMPOSE_FLOW_ENVIRONMENT = re.compile(r"^\s*environment\s*:\s*\{(?P<body>.*)$")
+
+#: The last ``}`` that closes a flow mapping, optionally followed by a comment.
+#: ``DOTALL`` lets the same pattern close a mapping that spans several lines.
+_COMPOSE_FLOW_CLOSING = re.compile(r"^(?P<body>.*)\}\s*(?:#.*)?$", re.DOTALL)
 
 #: Any YAML list item (``- item``); quoting is stripped before the entry is read.
 _COMPOSE_LIST_ITEM = re.compile(r"^\s*-\s*(?P<item>.+?)\s*$")
@@ -302,6 +329,10 @@ def _environment(definition: Mapping[str, object]) -> Mapping[str, str | None]:
 def _flow_mapping_assignments(body: str) -> list[tuple[str, str]]:
     """Split one YAML flow mapping into its ``(name, written value)`` entries.
 
+    The body may span several lines and carry a comment on any of them, because
+    YAML flow collections are not line-bound. A comma inside a quoted scalar
+    separates nothing, and a quoted key names the same variable as a bare one.
+
     Args:
         body: The text between the braces of ``environment: {…}``.
 
@@ -312,14 +343,19 @@ def _flow_mapping_assignments(body: str) -> list[tuple[str, str]]:
     items: list[str] = []
     current: list[str] = []
     quote: str | None = None
+    in_comment = False
     for character in body:
-        if quote is not None:
+        if in_comment:
+            in_comment = character != "\n"
+        elif quote is not None:
             current.append(character)
             if character == quote:
                 quote = None
         elif character in _QUOTE_CHARACTERS:
             quote = character
             current.append(character)
+        elif character == "#" and (not current or current[-1] in " \t\n"):
+            in_comment = True
         elif character == ",":
             items.append("".join(current))
             current = []
@@ -330,10 +366,10 @@ def _flow_mapping_assignments(body: str) -> list[tuple[str, str]]:
     assignments: list[tuple[str, str]] = []
     for item in items:
         name, separator, value = item.partition(":")
-        key = name.strip()
+        key = _unquote(name.strip())
         if separator != ":" or _ENVIRONMENT_KEY_ENTRY.fullmatch(key) is None:
             continue
-        assignments.append((key, _INLINE_COMMENT.sub("", value).strip()))
+        assignments.append((key, value.strip()))
     return assignments
 
 
@@ -342,10 +378,18 @@ def _compose_environment_assignments(text: str) -> list[tuple[str, str]]:
 
     Read as text, not as YAML: the pin is about what is written on the line, and
     a resolved document has already replaced an interpolation with its value.
-    Every shape compose accepts is parsed: a block mapping entry (``KEY: value``
-    or ``KEY:``), a block list entry (``- KEY``, ``- KEY=value``, quoted or not)
-    and a flow mapping that writes the whole block on one line
-    (``environment: {KEY: value, …}``).
+    The shapes read here are a block mapping entry (``KEY: value`` or ``KEY:``,
+    the key bare or quoted), a block list entry (``- KEY``, ``- KEY=value``,
+    quoted or not) and a flow mapping that opens on the ``environment:`` line
+    (``environment: {KEY: value, …}``), whether it fits on one line, spans
+    several lines, quotes its keys or is followed by a comment. Shapes compose
+    accepts that this pin does not read include a flow collection that opens on
+    the line after ``environment:``, even when it carries an anchor there, a
+    flow sequence (``environment: [KEY, …]``), and a flow collection that opens
+    on the ``environment:`` line behind an anchor or a tag
+    (``environment: &env {…}``, ``environment: !!map {…}``). An
+    ``env_file:`` reference, an alias or a merge key, and a ``!reset``/``!override``
+    tag write no value at this level and are not parsed.
 
     Args:
         text: Contents of ``docker-compose.yml``.
@@ -357,18 +401,32 @@ def _compose_environment_assignments(text: str) -> list[tuple[str, str]]:
 
     """
     assignments: list[tuple[str, str]] = []
-    for raw_line in text.splitlines():
-        line = raw_line.rstrip()
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index].rstrip()
+        index += 1
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         flow = _COMPOSE_FLOW_ENVIRONMENT.match(line)
         if flow is not None:
-            assignments.extend(_flow_mapping_assignments(flow.group("body")))
+            # The mapping may continue on the following lines, so the closing
+            # brace is looked for before the body is read: a continuation line
+            # carries a trailing comma that the block-mapping pattern would
+            # otherwise keep in the value as if it were written text.
+            body = flow.group("body")
+            closing = _COMPOSE_FLOW_CLOSING.match(body)
+            while closing is None and index < len(lines):
+                body = f"{body}\n{lines[index].rstrip()}"
+                index += 1
+                closing = _COMPOSE_FLOW_CLOSING.match(body)
+            if closing is not None:
+                assignments.extend(_flow_mapping_assignments(closing.group("body")))
             continue
         entry = _COMPOSE_MAPPING_ENTRY.match(line)
         if entry is not None:
             value = _INLINE_COMMENT.sub("", entry.group("value") or "").strip()
-            assignments.append((entry.group("key"), value))
+            assignments.append((_unquote(entry.group("key")), value))
             continue
         item = _COMPOSE_LIST_ITEM.match(line)
         if item is None:
@@ -415,6 +473,59 @@ def _is_bare_interpolation(value: str) -> bool:
     return BARE_INTERPOLATION.fullmatch(_unquote(value.strip())) is not None
 
 
+def _peel_node_property(value: str) -> str:
+    """Strip one leading YAML anchor or tag token from a written value.
+
+    ``SRH_TOKEN: &a "${NAME}"`` and ``SRH_TOKEN: !!str "${NAME}"`` are the same
+    scalar to YAML: the anchor or tag decorates the node, it is not part of its
+    content, so compose interpolates the token that follows it. Only one token
+    is peeled, because a second one is not a shape this pin reads and its
+    presence must stay visible to the caller.
+
+    Args:
+        value: The value as written after ``:`` or ``=``.
+
+    Returns:
+        The value without its leading anchor or tag token; unchanged when the
+        value carries none.
+
+    """
+    match = LEADING_NODE_PROPERTY.match(value.strip())
+    if match is None:
+        return value.strip()
+    return cast("str", match.group("value")).strip()
+
+
+def _writes_no_value(value: str) -> bool:
+    """Report whether a written value commits nothing of its own.
+
+    A bare interpolation and an interpolation with an *empty* fallback both
+    resolve to ``""`` when the variable is not set: compose reads ``${NAME:-}``
+    as "no default", so neither shape can seed a working credential. Any other
+    default, and any literal, supplies a value.
+
+    The value may carry one leading YAML anchor (``&a``) or tag (``!!str``,
+    ``!foo``) token. That token decorates the node rather than contributing to
+    its content, so compose resolves ``SRH_TOKEN: &a "${NAME}"`` to ``""``
+    exactly as it does the undecorated form. One token is peeled before the
+    value is judged, and only one: a default or a literal behind the token is
+    still an offender, because compose resolves that too.
+
+    Args:
+        value: The value as written after ``:`` or ``=``.
+
+    Returns:
+        True when the value is one bare interpolation or one interpolation whose
+        ``:-``/``-`` fallback is empty, with at most one anchor or tag token in
+        front of it.
+
+    """
+    scalar = _peel_node_property(value)
+    if _is_bare_interpolation(scalar):
+        return True
+    return EMPTY_DEFAULT_INTERPOLATION.fullmatch(_unquote(scalar)) is not None
+
+
 def _credential_report(text: str) -> tuple[list[str], list[str]]:
     """Report the credential pin's verdict over a compose file's text.
 
@@ -432,9 +543,7 @@ def _credential_report(text: str) -> tuple[list[str], list[str]]:
     offenders = [
         f"{key}: {value}"
         for key, value in assignments
-        if key in CREDENTIAL_ENVIRONMENT_KEYS
-        and value.strip()
-        and not _is_bare_interpolation(value)
+        if key in CREDENTIAL_ENVIRONMENT_KEYS and value.strip() and not _writes_no_value(value)
     ]
     return missing, offenders
 
@@ -605,6 +714,43 @@ def _compose_flow_environment_document(token: str) -> str:
     )
 
 
+def _compose_document_with_flow_environment(entries: Sequence[str], comment: str = "") -> str:
+    """Build a compose document whose ``environment:`` is one one-line flow mapping.
+
+    Args:
+        entries: Mapping entries, written as they appear between the braces.
+        comment: Text to write as a comment after the closing brace.
+
+    Returns:
+        The compose document as text.
+
+    """
+    suffix = f"  # {comment}" if comment else ""
+    return (
+        "services:\n"
+        "  redis-http:\n"
+        "    image: busybox\n"
+        f"    environment: {{{', '.join(entries)}}}{suffix}\n"
+    )
+
+
+def _compose_document_with_multiline_flow_environment(entries: Sequence[str]) -> str:
+    """Build a compose document whose ``environment:`` flow mapping spans lines.
+
+    One entry per line, each comma-terminated, with the closing brace on a line
+    of its own: the layout a hand-wrapped ``environment:`` block takes.
+
+    Args:
+        entries: Mapping entries, one per line.
+
+    Returns:
+        The compose document as text.
+
+    """
+    body = "".join(f"      {entry},\n" for entry in entries)
+    return f"services:\n  redis-http:\n    image: busybox\n    environment: {{\n{body}    }}\n"
+
+
 def _resolution_environment() -> dict[str, str]:
     """Return a minimal environment for resolving a synthetic compose file.
 
@@ -713,6 +859,137 @@ def _compose_document_with_published_port(
             "",
         )
     )
+
+
+#: The credential-free environment shapes compose accepts: each names all three
+#: credentials and writes no value for any of them, so ``docker compose config``
+#: resolves every one of them to ``""``. The text pin reads the file and reports
+#: a missing credential for none of them; the resolution pin checks compose
+#: agrees, so a shape accepted here that compose rejects or reads differently
+#: cannot pass by construction.
+CREDENTIAL_FREE_SHAPES = (
+    pytest.param(
+        _compose_document(
+            (
+                '"SRH_TOKEN": ${UPSTASH_REDIS_REST_TOKEN}',
+                "MINIO_ROOT_USER: ${MINIO_ROOT_USER}",
+                "MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}",
+            )
+        ),
+        id="quoted-key-block-mapping",
+    ),
+    pytest.param(
+        _compose_document(
+            (
+                "'SRH_TOKEN': ${UPSTASH_REDIS_REST_TOKEN}",
+                "'MINIO_ROOT_USER': ${MINIO_ROOT_USER}",
+                "'MINIO_ROOT_PASSWORD': ${MINIO_ROOT_PASSWORD}",
+            )
+        ),
+        id="single-quoted-keys-block-mapping",
+    ),
+    pytest.param(
+        _compose_document(
+            (
+                '"SRH_TOKEN": ${UPSTASH_REDIS_REST_TOKEN}',
+                '"MINIO_ROOT_USER": ${MINIO_ROOT_USER}',
+                '"MINIO_ROOT_PASSWORD": ${MINIO_ROOT_PASSWORD}',
+            )
+        ),
+        id="every-credential-key-quoted",
+    ),
+    pytest.param(
+        _compose_document(
+            (
+                '"SRH_TOKEN": "${UPSTASH_REDIS_REST_TOKEN}"',
+                '"MINIO_ROOT_USER": "${MINIO_ROOT_USER}"',
+                '"MINIO_ROOT_PASSWORD": "${MINIO_ROOT_PASSWORD}"',
+            )
+        ),
+        id="quoted-keys-and-quoted-values",
+    ),
+    pytest.param(
+        _compose_document(
+            (
+                "SRH_TOKEN: ${UPSTASH_REDIS_REST_TOKEN:-}",
+                "MINIO_ROOT_USER: ${MINIO_ROOT_USER}",
+                "MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}",
+            )
+        ),
+        id="empty-default-block-mapping",
+    ),
+    pytest.param(
+        _compose_document_with_flow_environment(
+            (
+                'SRH_TOKEN: "${UPSTASH_REDIS_REST_TOKEN}"',
+                'MINIO_ROOT_USER: "${MINIO_ROOT_USER}"',
+                'MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD}"',
+            ),
+            comment="the shim reads this",
+        ),
+        id="flow-mapping-with-a-trailing-comment",
+    ),
+    pytest.param(
+        _compose_document_with_flow_environment(
+            (
+                '"SRH_TOKEN": "${UPSTASH_REDIS_REST_TOKEN}"',
+                '"MINIO_ROOT_USER": "${MINIO_ROOT_USER}"',
+                '"MINIO_ROOT_PASSWORD": "${MINIO_ROOT_PASSWORD}"',
+            )
+        ),
+        id="flow-mapping-with-quoted-keys",
+    ),
+    pytest.param(
+        _compose_document_with_multiline_flow_environment(
+            (
+                'SRH_TOKEN: "${UPSTASH_REDIS_REST_TOKEN}"',
+                'MINIO_ROOT_USER: "${MINIO_ROOT_USER}"',
+                'MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD}"',
+            )
+        ),
+        id="multi-line-flow-mapping",
+    ),
+    pytest.param(
+        _compose_document(
+            (
+                'SRH_TOKEN: &a "${UPSTASH_REDIS_REST_TOKEN}"',
+                'MINIO_ROOT_USER: &b "${MINIO_ROOT_USER}"',
+                'MINIO_ROOT_PASSWORD: &c "${MINIO_ROOT_PASSWORD}"',
+            )
+        ),
+        id="anchor-tokens-on-the-values",
+    ),
+    pytest.param(
+        _compose_document(
+            (
+                'SRH_TOKEN: !!str "${UPSTASH_REDIS_REST_TOKEN}"',
+                'MINIO_ROOT_USER: !!str "${MINIO_ROOT_USER}"',
+                'MINIO_ROOT_PASSWORD: !!str "${MINIO_ROOT_PASSWORD}"',
+            )
+        ),
+        id="tag-tokens-on-the-values",
+    ),
+    pytest.param(
+        _compose_document(
+            (
+                'SRH_TOKEN: !foo "${UPSTASH_REDIS_REST_TOKEN}"',
+                'MINIO_ROOT_USER: !foo "${MINIO_ROOT_USER}"',
+                'MINIO_ROOT_PASSWORD: !foo "${MINIO_ROOT_PASSWORD}"',
+            )
+        ),
+        id="local-tag-tokens-on-the-values",
+    ),
+    pytest.param(
+        _compose_document_with_flow_environment(
+            (
+                'SRH_TOKEN: &a "${UPSTASH_REDIS_REST_TOKEN}"',
+                'MINIO_ROOT_USER: &b "${MINIO_ROOT_USER}"',
+                'MINIO_ROOT_PASSWORD: &c "${MINIO_ROOT_PASSWORD}"',
+            )
+        ),
+        id="flow-mapping-with-anchored-values",
+    ),
+)
 
 
 def test_every_published_port_binds_to_loopback(repo_root: Path) -> None:
@@ -840,6 +1117,43 @@ def test_credentials_carry_no_committed_fallback(repo_root: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("document", CREDENTIAL_FREE_SHAPES)
+def test_a_credential_free_shape_is_accepted(document: str) -> None:
+    """A shape that names every credential and writes no value is accepted.
+
+    Compose reads each of these as the same empty interpolation: a quoted key, a
+    quoted value, a value behind one anchor or tag token, a comment after the
+    flow mapping's closing brace, a flow mapping spread over several lines, and
+    an empty ``:-`` default. Reporting one of them as a missing credential would
+    pin a shape the file does pass.
+    """
+    assert _credential_report(document) == ([], [])
+
+
+@pytest.mark.parametrize("document", CREDENTIAL_FREE_SHAPES)
+def test_a_credential_free_shape_resolves_to_no_value(document: str, tmp_path: Path) -> None:
+    """Compose resolves each accepted shape to an empty credential value.
+
+    The text pin decides whether a shape commits a value; this pin checks the
+    same claim against ``docker compose config``, so a shape the pin accepts but
+    compose reads differently (or rejects outright) fails here instead of
+    passing as a false negative.
+    """
+    (tmp_path / "docker-compose.yml").write_text(document, encoding="utf-8")
+    services = _services(_resolve_compose(tmp_path, _resolution_environment()))
+    environment = _environment(_service(services, "redis-http"))
+    offenders = [
+        f"{key}={environment.get(key)!r}"
+        for key in CREDENTIAL_ENVIRONMENT_KEYS
+        if environment.get(key) != ""
+    ]
+
+    assert offenders == [], (
+        "without a .env every credential in this shape must resolve to no value, "
+        f"so compose agrees with the text pin: {offenders}"
+    )
+
+
 @pytest.mark.parametrize(
     ("entry", "expected"),
     [
@@ -886,9 +1200,44 @@ def test_credentials_carry_no_committed_fallback(repo_root: Path) -> None:
         pytest.param("SRH_TOKEN: dev-token", ([], ["SRH_TOKEN: dev-token"]), id="mapping-literal"),
         pytest.param("- SRH_TOKEN=dev-token", ([], ["SRH_TOKEN: dev-token"]), id="list-literal"),
         pytest.param(
+            'SRH_TOKEN: "dev-token"',
+            ([], ['SRH_TOKEN: "dev-token"']),
+            id="quoted-mapping-literal",
+        ),
+        pytest.param(
+            '"SRH_TOKEN": "dev-token"',
+            ([], ['SRH_TOKEN: "dev-token"']),
+            id="quoted-key-quoted-literal",
+        ),
+        pytest.param(
+            '"SRH_TOKEN": ${UPSTASH_REDIS_REST_TOKEN:-dev-token}',
+            ([], ["SRH_TOKEN: ${UPSTASH_REDIS_REST_TOKEN:-dev-token}"]),
+            id="quoted-key-mapping-default",
+        ),
+        pytest.param(
             'SRH_TOKEN: "${UPSTASH_REDIS_REST_TOKEN:-dev-token}"',
             ([], ['SRH_TOKEN: "${UPSTASH_REDIS_REST_TOKEN:-dev-token}"']),
             id="quoted-mapping-default",
+        ),
+        pytest.param(
+            'SRH_TOKEN: &a "${UPSTASH_REDIS_REST_TOKEN:-}"',
+            ([], []),
+            id="anchor-empty-default",
+        ),
+        pytest.param(
+            'SRH_TOKEN: &a "hunter2"',
+            ([], ['SRH_TOKEN: &a "hunter2"']),
+            id="anchor-literal",
+        ),
+        pytest.param(
+            'SRH_TOKEN: !!str "hunter2"',
+            ([], ['SRH_TOKEN: !!str "hunter2"']),
+            id="tag-literal",
+        ),
+        pytest.param(
+            'SRH_TOKEN: &a "${UPSTASH_REDIS_REST_TOKEN:-dev-token}"',
+            ([], ['SRH_TOKEN: &a "${UPSTASH_REDIS_REST_TOKEN:-dev-token}"']),
+            id="anchor-non-empty-default",
         ),
     ],
 )
@@ -896,9 +1245,9 @@ def test_credential_environment_verdict(entry: str, expected: tuple[list[str], l
     """Each shape compose accepts is judged by what it writes, not how it is quoted.
 
     A shape that names the variable and commits nothing passes, whether it is a
-    mapping interpolation, the same value in YAML quotes, or a bare list entry
-    that passes the shell environment through. A shape that writes a default or
-    a literal is reported with the offending line.
+    mapping interpolation, the same value in YAML quotes, a quoted key, or a bare
+    list entry that passes the shell environment through. A shape that supplies a
+    ``:-`` fallback or writes a literal is reported with the offending line.
     """
     entries = (
         entry,
@@ -932,6 +1281,23 @@ def test_a_flow_mapping_environment_is_judged_by_what_it_writes(
     shape stops being a blind spot without loosening the pin.
     """
     assert _credential_report(_compose_flow_environment_document(token)) == expected
+
+
+def test_a_multi_line_flow_mapping_is_judged_by_what_it_writes() -> None:
+    """A value written inside a multi-line flow mapping is still an offender.
+
+    Wrapping the same mapping over several lines must not turn a committed value
+    into an accepted shape: only the layout changes, not what compose writes.
+    """
+    document = _compose_document_with_multiline_flow_environment(
+        (
+            'SRH_TOKEN: "dev-token"',
+            'MINIO_ROOT_USER: "${MINIO_ROOT_USER}"',
+            'MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD}"',
+        )
+    )
+
+    assert _credential_report(document) == ([], ['SRH_TOKEN: "dev-token"'])
 
 
 def test_missing_environment_file_leaves_credentials_unset(tmp_path: Path, repo_root: Path) -> None:

@@ -19,9 +19,9 @@ The Python surface is on the trunk — `pyproject.toml`, `uv.lock`, `src/`,
 emits `python=true` and the Python jobs run instead of skipping. They are the
 merge gate, not a preview of one: `CI / Lint & format`, `CI / Type check`,
 `CI / Tests`, `CI / Integration (compose stack)`,
-`CI / Dependency audit (runtime)` and `CI / Secret scan (gitleaks)` are the
-names §10.1 G3 requires on a PR head, and the table above records `ci.yml` as
-blocking.
+`CI / Dependency audit (runtime)` and `CI / Secret scan (gitleaks)` are
+among the names §10.1 G3 requires on a PR head, and the table above records
+`ci.yml` as blocking.
 
 `Detect project layout` stays. It is the switch the Python jobs hang off —
 its `python` output gates `lint`, `typecheck`, `test`, `integration`, `audit`
@@ -42,7 +42,7 @@ probe finds a Python project.
   re-locks; a stale lockfile is a failed build, which is the point.
 - **ruff** for lint *and* format. One tool, one config block, no Black/isort
   stack.
-- **mypy** for types.
+- **ty** for types, in strict mode (conventions §8).
 - **pytest** with coverage; the threshold lives in `[tool.coverage.report].
   fail_under`, so the policy is next to the code rather than in YAML.
 - **pip-audit** for advisories, split into a blocking runtime audit and a
@@ -52,8 +52,9 @@ probe finds a Python project.
   itself, so pinning only the action SHA would leave the scanner floating; the
   CLI arm fetches the same release and verifies its sha256 first):
   - the licensed **`gitleaks-action`** runs whenever `GITLEAKS_LICENSE` is
-    present and annotates the offending line in the PR, writes a job summary
-    and emits a SARIF artifact;
+    present — the free licence for an organisation-owned repository is
+    provisioned as the repository secret `GITLEAKS_LICENSE` — and annotates the
+    offending line in the PR, writes a job summary and emits a SARIF artifact;
   - the licence-free **CLI arm** (`gitleaks git . --redact`) runs when the
     licence is absent — every `dependabot[bot]`-triggered run, because
     repository secrets are not delivered to them — and scans every commit
@@ -72,10 +73,10 @@ probe finds a Python project.
   anything else. Re-enable default setup only if you delete `codeql.yml`;
   running both duplicates every alert.
 - **Dependabot security updates** are enabled; `dependabot.yml` adds the
-  version-update PRs on top. Its `pip` and `docker` blocks are commented out
-  because an ecosystem with no manifest is a *scheduled error* on the
-  Dependabot page, not a no-op. Uncomment them when `pyproject.toml` and the
-  `Dockerfile` land — Dependabot will not add them back by itself.
+  version-update PRs on top. All three update ecosystems are active — `uv`
+  (root `uv.lock`), `docker` (root `Dockerfile`) and `github-actions` —
+  because each names a manifest that exists, so the "no files found"
+  *scheduled error* cannot fire.
 
 
 ## GitHub-hosted runners have no GPU
@@ -121,6 +122,7 @@ history and no force-push. Add required status checks once the workflows have
 run at least once:
 
 ```
+CI / Detect project layout
 CI / Lint & format
 CI / Type check
 CI / Tests
@@ -133,6 +135,7 @@ PR Checks / PR size
 PR Checks / Lockfile consistency
 PR Checks / Env var documentation
 CodeQL / Analyze (python)
+CodeQL / Detect project layout
 Security / Dependency review
 ```
 

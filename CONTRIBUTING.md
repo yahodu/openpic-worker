@@ -56,10 +56,14 @@ licensing of the project coherent.
 
 ## 3. Local setup
 
-The Python tree is being rewritten. Until `pyproject.toml` and `uv.lock` land,
-the Python CI jobs detect their absence and skip by design (see
-[`.github/CI-CD.md`](.github/CI-CD.md)); `pr-checks.yml`, CodeQL and the secret
-scan already run. Once the tree exists:
+The Python tree is on `main` — `pyproject.toml`, `uv.lock`, `src/` and `tests/`
+are all present — so the Python CI jobs run and block: `CI / Lint & format`,
+`CI / Type check`, `CI / Tests`, `CI / Integration (compose stack)` and
+`CI / Dependency audit (runtime)` are part of the merge gate (see
+[`.github/CI-CD.md`](.github/CI-CD.md)). `pr-checks.yml`, `security.yml` and the
+secret scan cover docs, workflows and config too; the secret scan sits outside
+the layout gate, so it reports on every pull request, and `CodeQL` runs off its
+own detector, which the `.py` sources satisfy. Set up locally:
 
 ```bash
 uv sync --frozen                    # never re-lock locally to make CI pass
@@ -198,8 +202,11 @@ Any decision that is expensive to reverse needs an ADR in `docs/adr/`:
 A pull request is mergeable only when all of these hold:
 
 1. Branch name and PR title match the patterns in section 4.
-2. CI is green on the **head commit**: lint & format, type check, tests,
-   runtime dependency audit, secret scan, CodeQL, dependency review.
+2. Every gating name in conventions §10.1 **G3** is `SUCCESS` on the **head
+   commit** — lint & format, type check, tests, integration (compose stack),
+   runtime dependency audit, secret scan, CodeQL, dependency review, and the
+   `PR Checks` names. G3 is the authoritative list; the names are not restated
+   here, so this item cannot drift from it.
 3. The PR body carries the RED and GREEN evidence and every DoD box is honest.
 4. Review has approved the change.
 5. The merge gate (conventions §10.1, conditions **G1–G7**) printed PASS on the
