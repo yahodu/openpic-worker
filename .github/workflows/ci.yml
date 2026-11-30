@@ -172,8 +172,20 @@ jobs:
       - name: Seed the compose environment
         run: cp .env.example .env
 
-      - name: Start the compose stack
-        run: docker compose up -d --wait
+      # Wait only on the four long-running services. `mongo-init` is a one-shot:
+      # `up --wait` treats its clean exit as a failure, so it runs as its own
+      # step below, where exit 0 is the expected outcome.
+      - name: Start the backing services
+        run: docker compose up -d --wait mongo redis redis-http minio
+
+      - name: Initialise the replica set
+        run: docker compose run --rm mongo-init
+
+      # Folded so the shell ternary's `: ` is not parsed as a YAML mapping.
+      - name: Assert the replica set is initiated
+        run: >-
+          docker compose exec -T mongo mongosh --quiet
+          --eval 'quit(rs.status().ok === 1 ? 0 : 1)'
 
       - name: Run the integration layer
         run: uv run --frozen pytest -q -m integration
