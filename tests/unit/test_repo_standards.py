@@ -123,15 +123,6 @@ _DOCKERFILE_SECRET_MARKERS = (
 )
 _ENV_NAME_PATTERN = re.compile(r"[A-Z][A-Z0-9_]*")
 _PLACEHOLDER_SEGMENT = re.compile(r"<[^<>]+>")
-_PLACEHOLDER_WORDS = (
-    "your-",
-    "change-me",
-    "changeme",
-    "example",
-    "placeholder",
-    "redacted",
-    "todo",
-)
 _ANY_PROBE = '''\
 """Probe module: an explicit ``Any`` must be rejected by the standard."""
 
@@ -356,21 +347,19 @@ def _workflow_commands(text: str) -> list[str]:
 def _is_placeholder(value: str) -> bool:
     """Report whether an environment value is a documented placeholder.
 
+    An empty value or exactly one ``<angle-bracketed>`` token. A named sentinel
+    is not enough: ``example-password-2026`` contains ``example`` and is still a
+    working credential the stack would start with.
+
     Args:
         value: The value as written after ``=``.
 
     Returns:
-        True when the value is empty, angle-bracketed, or a named sentinel.
+        True when the value is empty or one ``<angle-bracketed>`` token.
 
     """
-    lowered = value.lower()
-    if not lowered:
-        return True
-    if _PLACEHOLDER_SEGMENT.search(value):
-        return True
-    if any(word in lowered for word in _PLACEHOLDER_WORDS):
-        return True
-    return bool(re.fullmatch(r"[x*]+", lowered))
+    stripped = value.strip()
+    return not stripped or _PLACEHOLDER_SEGMENT.fullmatch(stripped) is not None
 
 
 def _count(assignments: list[tuple[str, str]], name: str) -> int:
@@ -652,6 +641,32 @@ class TestEnvironmentTemplate:
             "swap these working values for an empty value or an <angle-bracketed> "
             f"placeholder: {', '.join(offenders)}"
         )
+
+    @pytest.mark.parametrize(
+        ("value", "is_placeholder"),
+        [
+            ("<minio-root-password>", True),
+            ("<development|staging|production>", True),
+            ("", True),
+            ("example", False),
+            ("example-password-2026", False),
+            ("todo-secret-2026", False),
+            ("changeme123", False),
+            ("<not-closed", False),
+            ("x", False),
+            ("***", False),
+        ],
+    )
+    def test_only_an_angle_bracketed_token_is_a_placeholder(
+        self, value: str, is_placeholder: bool
+    ) -> None:
+        """A sentinel word or filler is not a placeholder: it can be a working value.
+
+        MinIO accepts ``example-password-2026`` as a root password, so the
+        definition accepts only an empty value or exactly one ``<angle-bracketed>``
+        token.
+        """
+        assert _is_placeholder(value) is is_placeholder
 
     def test_lines_are_well_formed_assignments(self, repo_root: Path) -> None:
         """Every line must be a comment or an uppercase ``NAME=value`` assignment."""
