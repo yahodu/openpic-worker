@@ -428,6 +428,17 @@ _PIN_CD_SCAN_CONDITIONAL = "cd-image-scan-conditional"
 #: A workflow scalar or mapping key: ``name: value``, at whatever indentation.
 _WORKFLOW_KEY = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_-]*):(?P<value>.*)$")
 
+#: The indentation of a job's own keys inside the ``jobs:`` mapping.
+_JOB_KEY_INDENT = 4
+
+#: A job-level key. YAML accepts whitespace before the colon, so ``if : false`` is
+#: the same key as ``if: false``, and a job-level reader that matches only the
+#: tight spelling steps over the line — one space then disarms a job silently.
+#: ``_WORKFLOW_KEY`` stays strict for the step parser, whose assertion turns an
+#: unparseable step line into a failure rather than a silence, so only the
+#: job-level read is widened here.
+_JOB_KEY = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_-]*)\s*:(?P<value>.*)$")
+
 #: The YAML markers that introduce a block scalar rather than an inline value.
 _BLOCK_SCALAR_MARKERS = frozenset({"|", "|-", "|+", ">", ">-", ">+"})
 
@@ -738,11 +749,14 @@ class _WorkflowStep:
     """One entry of a job's ``steps:`` sequence, parsed from the YAML text.
 
     Only the keys the pinned contracts read are kept: the condition, the action,
-    the command, the failure mode, the step id and its ``with:`` inputs. Step
-    names and any other key stay free, so a renamed step is not a failure here.
+    the command, the failure mode, the step id and its ``with:`` inputs. The step
+    name is kept only so an attributed violation can point a maintainer at the
+    line that carries the key; no pin compares it, so a renamed step is not a
+    failure here, and any other key stays free.
     """
 
     position: int
+    name: str | None
     condition: str | None
     uses: str | None
     run: str
@@ -818,6 +832,10 @@ def _workflow_job_body(text: str, job_id: str) -> list[str] | None:
 def _job_scalar(body: list[str], key: str) -> str | None:
     """Return a scalar the job sets at job level, comments removed.
 
+    The key is read with ``_JOB_KEY``, which accepts whitespace before the colon:
+    ``if : ${{ false }}`` is the same YAML key as ``if: ${{ false }}`` and must not
+    be read as an absent key.
+
     Args:
         body: Job body lines, original indentation intact.
         key: The job-level key to read.
@@ -830,9 +848,9 @@ def _job_scalar(body: list[str], key: str) -> str | None:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        if len(line) - len(line.lstrip()) != 4:
+        if len(line) - len(line.lstrip()) != _JOB_KEY_INDENT:
             continue
-        match = _WORKFLOW_KEY.match(stripped)
+        match = _JOB_KEY.match(stripped)
         if match is not None and match.group("key") == key:
             return _strip_inline_comment(match.group("value").strip())
     return None
@@ -912,6 +930,7 @@ def _parse_step(position: int, lines: list[str]) -> _WorkflowStep:
             blocks[mode].append(stripped)
     return _WorkflowStep(
         position=position,
+        name=scalars.get("name"),
         condition=scalars.get("if"),
         uses=scalars.get("uses"),
         run="\n".join(command_lines).strip(),
@@ -1313,16 +1332,96 @@ def _secret_scan_violations(text: str) -> dict[str, str]:
     return violations
 
 
-def _cd_image_scan_disarm_violations(scan: _WorkflowStep, body: list[str]) -> dict[str, str]:
+def _continue_on_error_step(steps: list[_WorkflowStep]) -> _WorkflowStep | None:
+    """Return the first step of the job that declares ``continue-on-error``.
+
+    Args:
+        steps: The job's parsed steps, in file order.
+
+    Returns:
+        The first step carrying the key, or ``None`` when no step declares one.
+
+    """
+    return next((step for step in steps if step.continue_on_error is not None), None)
+
+
+def _step_absorber_detail(step: _WorkflowStep) -> str:
+    """Describe a step-level ``continue-on-error`` and name the step carrying it.
+
+    A key on a step other than the scanner still fails the pin: the check-run of
+    this job has to redden on any failing step, and the key the scan must not
+    carry is the same key. The detail names that step, so a maintainer is sent to
+    the line that declares the key rather than to the job block, which declares
+    nothing in this shape.
+
+    Args:
+        step: The step that declares the key.
+
+    Returns:
+        The violation detail for the offending step.
+
+    """
+    label = f"step {step.position + 1}"
+    if step.name is not None:
+        label = f"{label} (`{step.name}`)"
+    return (
+        f"{label} declares continue-on-error: the scan step itself declares none, but a "
+        "step of the gating job that may fail without reddening its check-run carries the "
+        "same key one edit away from covering the scan; it declares "
+        f"{step.continue_on_error!r}"
+    )
+
+
+def _continue_on_error_detail(steps: list[_WorkflowStep], body: list[str]) -> str:
+    """Describe the ``continue-on-error`` the gating job declares, at its own level.
+
+    The reader that detects the key matches it at any indentation, so nothing the
+    job declares can go unreported; this function decides only where to point the
+    maintainer. A key at the job's own indentation is a job-level key, a key a
+    step carries is that step's, and anything else is reported without a pointer
+    rather than as a job-level key it is not.
+
+    Args:
+        steps: The job's parsed steps, in file order.
+        body: The job body lines, original indentation intact.
+
+    Returns:
+        The violation detail.
+
+    """
+    job_value = _job_scalar(body, "continue-on-error")
+    if job_value is not None:
+        return (
+            f"the {CD_IMAGE_SCAN_JOB_ID} job must not declare continue-on-error: a "
+            "fixable CRITICAL/HIGH has to redden the gating check-run, and a job-level "
+            "key absorbs the failing step just as a step-level one does; the job block "
+            f"declares {job_value!r}"
+        )
+    absorber = _continue_on_error_step(steps)
+    if absorber is not None:
+        return _step_absorber_detail(absorber)
+    return (
+        "a continue-on-error key sits inside the gating job on a line this pin cannot "
+        "attribute to the job or to one of its steps: the key must not appear anywhere "
+        "inside the gating job"
+    )
+
+
+def _cd_image_scan_disarm_violations(
+    scan: _WorkflowStep, steps: list[_WorkflowStep], body: list[str]
+) -> dict[str, str]:
     """Report every way the scan step or its job is disarmed rather than failing.
 
     The pinned inputs say what the scan does; these two channels decide whether the
     step runs and whether its failure counts. A ``continue-on-error`` on either
     level, or an ``if:`` on either that can be false, keeps every input exactly as
-    pinned and still reports ``CD`` green on a fixable finding.
+    pinned and still reports ``CD`` green on a fixable finding. Each detail names
+    the level the offending key sits at, because that level is where a maintainer
+    has to look.
 
     Args:
         scan: The parsed scanner step.
+        steps: The job's parsed steps, so a key on another step can be attributed.
         body: The job body lines, so the job-level keys can be read.
 
     Returns:
@@ -1339,12 +1438,7 @@ def _cd_image_scan_disarm_violations(scan: _WorkflowStep, body: list[str]) -> di
             f"{scan.continue_on_error!r}"
         )
     elif _job_accepts_failure(body):
-        violations[_PIN_CD_SCAN_CONTINUE_ON_ERROR] = (
-            f"the {CD_IMAGE_SCAN_JOB_ID} job must not declare continue-on-error: a "
-            "fixable CRITICAL/HIGH has to redden the gating check-run, and a job-level "
-            "key absorbs the failing step just as a step-level one does; the job block "
-            "declares one"
-        )
+        violations[_PIN_CD_SCAN_CONTINUE_ON_ERROR] = _continue_on_error_detail(steps, body)
     if scan.condition is not None and _condition_expression(scan.condition) != "true":
         violations[_PIN_CD_SCAN_CONDITIONAL] = (
             "the scan step must run unconditionally (no `if:`, or `if: true`): a "
@@ -1409,7 +1503,7 @@ def _cd_image_scan_violations(text: str) -> dict[str, str]:
     scan = scans[0]
     inputs = scan.with_inputs
     violations: dict[str, str] = {}
-    violations.update(_cd_image_scan_disarm_violations(scan, body))
+    violations.update(_cd_image_scan_disarm_violations(scan, steps, body))
     uses = scan.uses or ""
     if _CD_IMAGE_SCAN_ACTION_SHA.fullmatch(uses) is None:
         violations[_PIN_CD_SCAN_ACTION_NOT_SHA_PINNED] = (
@@ -3177,6 +3271,15 @@ class TestCdImageScan:
     channels are pinned here, and the two input properties that had a live pin but
     no control (``scan-type`` and the shipped ignore file) plus the step count now
     have one.
+
+    Both channels are also pinned by the *shape* of the key, not only by its
+    spelling. YAML accepts whitespace before the colon, so a job-level
+    ``if : ${{ false }}`` is the same key as ``if:`` and has to be read as one; and
+    because a single code covers every level, its detail has to name the line that
+    carries ``continue-on-error`` — the job block, the scan step or another step —
+    instead of defaulting to the job block, which declares nothing when a step
+    carries the key. The two codes stay exactly
+    ``cd-image-scan-continue-on-error`` and ``cd-image-scan-conditional``.
     """
 
     def test_the_cd_workflow_declares_the_image_build_job(self, repo_root: Path) -> None:
@@ -3315,6 +3418,41 @@ class TestCdImageScan:
             f"step-level one does, so it must report {_PIN_CD_SCAN_CONTINUE_ON_ERROR}, "
             f"got: {violations}"
         )
+        assert CD_IMAGE_SCAN_JOB_ID in violations[_PIN_CD_SCAN_CONTINUE_ON_ERROR], (
+            "the job block is the line that declares the key in this mutation, so the detail "
+            "must blame the job block rather than a step: the message is what sends a "
+            f"maintainer to the offending line, got: {violations}"
+        )
+
+    def test_the_gate_names_the_step_that_absorbs_its_own_failure(self, repo_root: Path) -> None:
+        """``continue-on-error`` on a non-scan step must be blamed on that step.
+
+        The gating job may not absorb a failure at any level, so the key still fails
+        its pin when a step other than the scanner carries it. The detail is the only
+        pointer a maintainer gets, and this mutation leaves the job block declaring
+        nothing: wording that blames the job block sends the reader to a line that
+        does not carry the key.
+        """
+        anchor = "      - name: Set up Buildx\n"
+        absorbing = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW), anchor, anchor + "        continue-on-error: true\n"
+        )
+
+        violations = _cd_image_scan_violations(absorbing)
+
+        assert _PIN_CD_SCAN_CONTINUE_ON_ERROR in violations, (
+            "a step-level continue-on-error still fails this pin, so it must report "
+            f"{_PIN_CD_SCAN_CONTINUE_ON_ERROR}, got: {violations}"
+        )
+        detail = violations[_PIN_CD_SCAN_CONTINUE_ON_ERROR]
+        assert "Set up Buildx" in detail, (
+            "the detail must name the step that declares continue-on-error, so a maintainer "
+            f"is pointed at the line that absorbs the failure; got: {detail!r}"
+        )
+        assert CD_IMAGE_SCAN_JOB_ID not in detail, (
+            "the job block declares no continue-on-error in this mutation, so the detail "
+            f"must not blame the {CD_IMAGE_SCAN_JOB_ID} job; got: {detail!r}"
+        )
 
     def test_the_gate_rejects_a_job_level_condition(self, repo_root: Path) -> None:
         """A job-level ``if:`` that can be false must report the conditional pin."""
@@ -3329,6 +3467,32 @@ class TestCdImageScan:
             "a job condition that can be false skips the build and the scan while CD "
             f"reports green, so it must report {_PIN_CD_SCAN_CONDITIONAL}, "
             f"got: {violations}"
+        )
+
+    def test_the_gate_rejects_a_job_condition_with_a_space_before_the_colon(
+        self, repo_root: Path
+    ) -> None:
+        """``if : ${{ false }}`` is the same YAML key as ``if:`` and must be caught.
+
+        YAML accepts whitespace before the colon, so a job-level ``if : ${{ false }}``
+        holds the build — and with it the only vulnerability gate in ``CD`` — off a
+        push to ``main`` exactly as the tight spelling does. A job-level reader that
+        only matches the tight spelling steps over the line and reports nothing,
+        while the mirrored job-level ``continue-on-error :`` and the step-level
+        spellings do fail closed.
+        """
+        spaced = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW),
+            f"    if: {CD_IMAGE_SCAN_JOB_GUARD}",
+            "    if : ${{ false }}",
+        )
+
+        violations = _cd_image_scan_violations(spaced)
+
+        assert _PIN_CD_SCAN_CONDITIONAL in violations, (
+            "a one-character edit that spaces the job-level colon skips the build and the "
+            "scan while CD still reports green, so it must report "
+            f"{_PIN_CD_SCAN_CONDITIONAL}, got: {violations}"
         )
 
     def test_the_gate_rejects_a_filesystem_scan(self, repo_root: Path) -> None:
