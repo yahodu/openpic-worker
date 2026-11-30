@@ -4513,6 +4513,73 @@ def _with_four_space_trigger_option(text: str, event: str, option: str, value: s
     return "\n".join([*lines[: on_index + 1], *widened, *tail]) + "\n"
 
 
+def _with_trigger_option_at_step_width(
+    text: str, event: str, option: str, value: str, steps: int
+) -> str:
+    """Return the workflow with its ``on:`` block in ``steps``-wide nesting and one option set.
+
+    YAML bounds an option's indentation only to "deeper than its event key", so a
+    workflow may nest every level of its ``on:`` block by any width. The probe
+    multiplies each non-blank level by ``steps`` and writes the option two rescaled
+    levels below the event key, so a reader that hardcodes the offsets the shipped
+    probes exercise (``+2`` for the live tree, ``+4`` for the 4-space spelling)
+    reads no option at a third width.
+
+    Args:
+        text: Workflow YAML as written.
+        event: The event key to edit, for example ``pull_request``.
+        option: The event option key, for example ``paths`` or ``types``.
+        value: The option's flow value, for example ``['src/**']``.
+        steps: The indentation width every level of the ``on:`` block is multiplied by.
+
+    Returns:
+        The edited workflow text.
+
+    """
+    lines = text.splitlines()
+    on_index = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if not line.startswith((" ", "\t", "#")) and line.strip() == "on:"
+        ),
+        None,
+    )
+    assert on_index is not None, (
+        "the probe cannot edit a trigger option in a workflow whose document-root `on:` "
+        "key is not at column 0"
+    )
+    body, _, event_offset, event_indent = _on_block_body(lines, event)
+    rescaled = [
+        " " * ((len(line) - len(line.lstrip())) * steps) + line.lstrip() if line.strip() else line
+        for line in body
+    ]
+    tail = lines[on_index + 1 + len(body) :]
+    event_indent *= steps
+    option_indent = event_indent * 2
+    replacement = f"{' ' * option_indent}{option}: {value}"
+    block_end = next(
+        (
+            offset
+            for offset in range(event_offset + 1, len(rescaled))
+            if rescaled[offset].strip()
+            and len(rescaled[offset]) - len(rescaled[offset].lstrip()) <= event_indent
+        ),
+        len(rescaled),
+    )
+    for offset in range(event_offset + 1, block_end):
+        line = rescaled[offset]
+        if len(line) - len(line.lstrip()) != option_indent:
+            continue
+        match = _WORKFLOW_KEY.match(line.strip())
+        if match is not None and match.group("key") == option:
+            rescaled[offset] = replacement
+            break
+    else:
+        rescaled.insert(event_offset + 1, replacement)
+    return "\n".join([*lines[: on_index + 1], *rescaled, *tail]) + "\n"
+
+
 def _with_block_sequence_trigger_option(
     text: str, event: str, option: str, items: Sequence[str]
 ) -> str:
@@ -4933,6 +5000,64 @@ class TestRequiredCheckFence:
             f"`{option}: {value}` on the `pull_request:` trigger does not keep the check "
             f"off a pull request head, so {name} stays reachable; the guard reported it: "
             f"{findings}"
+        )
+
+    @pytest.mark.parametrize("steps", [3, 4], ids=["width-3", "width-4"])
+    def test_a_pull_request_option_at_any_step_width_is_reported(
+        self, repo_root: Path, steps: int
+    ) -> None:
+        """A trigger block nested at any width carries the same filter.
+
+        YAML bounds an option's indentation only to "deeper than its event key", so a
+        workflow whose ``on:`` block nests every level ``steps`` times (for ``steps``
+        of 3, ``pull_request:`` at 6 and ``paths:`` at 12) declares the same filter as
+        the two-space spelling. A reader that accepts only the two offsets the shipped
+        probes exercise — ``event_indent + 2`` for the live tree and ``+4`` for the
+        4-space spelling — reads no option at a third width, so every disarm in such a
+        workflow is silent.
+        """
+        name, reported = _report_after_editing_workflow(
+            repo_root,
+            lambda text, _job: _with_trigger_option_at_step_width(
+                text, "pull_request", "paths", "['src/**']", steps
+            ),
+        )
+        findings = [entry for entry in reported if name in entry]
+
+        assert findings != [], (
+            f"`paths: ['src/**']` on the `pull_request:` trigger makes the workflow skip "
+            f"the PRs it does not match, whatever width the `on:` block nests its levels "
+            f"by, so {name} cannot be a required check; at a {steps}-wide block the guard "
+            f"reported {reported} and not {name}"
+        )
+        assert "path" in findings[0].lower(), (
+            "the failure must name the clause that disarms the check so the author knows "
+            f"to drop the path filter; got: {findings[0]}"
+        )
+
+    @pytest.mark.parametrize("steps", [3, 4], ids=["width-3", "width-4"])
+    def test_a_pull_request_option_at_any_step_width_that_does_not_narrow_is_not_reported(
+        self, repo_root: Path, steps: int
+    ) -> None:
+        """A wider option reader must not turn any deeper line into a filter.
+
+        ``types: [opened, synchronize]`` keeps ``opened``, so the workflow still runs
+        for a newly opened PR at any nesting width; refusing it would report the
+        shipped trigger shapes as unreachable and would also let a reader that treats
+        every deeper line as a filter pass the rows that pin the refused shapes.
+        """
+        name, reported = _report_after_editing_workflow(
+            repo_root,
+            lambda text, _job: _with_trigger_option_at_step_width(
+                text, "pull_request", "types", "[opened, synchronize]", steps
+            ),
+        )
+        findings = [entry for entry in reported if name in entry]
+
+        assert findings == [], (
+            "`types: [opened, synchronize]` keeps `opened`, so the workflow runs for a "
+            f"newly opened PR and {name} can report at a {steps}-wide `on:` block; the "
+            f"guard reported it: {findings}"
         )
 
     def test_a_block_sequence_types_that_keeps_opened_is_not_reported(
@@ -6304,6 +6429,82 @@ updates:
              {dependency-name: "nvidia-*"}]  # names
 """
 
+#: A ``labels:`` value that is the plain scalar ``a[b``. In block context a flow
+#: bracket inside a plain scalar is ordinary text, so this line opens no
+#: collection and PyYAML reads one label plus the two ``ignore`` names below it.
+#: A scanner that counts the bracket reports a depth of one, folds the
+#: ``ignore:`` block into that value and reads an empty ignore list on a legal
+#: file.
+DEPENDABOT_PLAIN_SCALAR_BRACKET_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels: a[b
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+#: YAML writes a ``'`` inside a single-quoted scalar as ``''``, so this line is
+#: one label, ``it's # 1``, and the `` #`` is scalar text. A span that closes on
+#: the first quote of the pair takes the second as plain text, starts a comment
+#: there, and folds the ``ignore:`` block away: the list reads empty.
+DEPENDABOT_SINGLE_QUOTE_DOUBLED_HASH_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels: ['it''s # 1']
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+#: The same doubling on the ``ignore:`` side: YAML reads the first name as
+#: ``it's # x``. A span that closes on the first quote of the pair cuts the value
+#: at the `` #`` and keeps the stray quote, so the record carries a name the
+#: file does not state.
+DEPENDABOT_BLOCK_ITEM_DOUBLED_SINGLE_QUOTE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      - dependency-name: 'it''s # x'
+      - dependency-name: 'nvidia-*'
+"""
+
+#: A ``labels:`` block sequence whose only item is a quoted scalar, so the quote
+#: follows a ``- `` item marker. A scalar can start there, the span is scalar
+#: text, and the ``ignore:`` block below it stays its own value.
+DEPENDABOT_QUOTED_ITEM_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels:
+      - "deps"
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+#: A value that carries ``note:"draft"`` inside one plain scalar. YAML needs a
+#: space after the ``:`` that separates a mapping key from its value, so the
+#: quotes open nothing here and the line is plain text. PyYAML reads it as the
+#: ``labels`` value and keeps the two ``ignore`` names.
+DEPENDABOT_COLON_NO_SPACE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels: note:"draft"
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
 
 @dataclass(frozen=True)
 class _DependabotUpdate:
@@ -6459,21 +6660,21 @@ def _dependabot_entry_bodies(lines: list[str], start: int) -> list[list[tuple[in
     return bodies
 
 
-def _starts_quoted_scalar(text: str, index: int) -> bool:
-    """Return whether the quote at ``index`` starts a quoted scalar.
+def _starts_node(text: str, index: int) -> bool:
+    """Return whether a quoted scalar or flow collection starts at ``index``.
 
-    YAML opens a quoted scalar only where a scalar can start: at the first
-    non-space character of a line, after ``[``, ``{`` or ``,``, after a ``:``
-    that a space follows, or after a ``- `` item marker. Everywhere else the
-    quote is text inside a plain scalar, as the apostrophe in
-    ``labels: [dependabot's]`` is.
+    YAML opens one only where a node can start: at the first non-space
+    character of a line, after ``[``, ``{`` or ``,``, after a ``:`` that a space
+    follows, or after a ``- `` item marker. Everywhere else the character is
+    text inside a plain scalar, as the apostrophe in ``labels: [dependabot's]``
+    and the bracket in ``labels: a[b`` are.
 
     Args:
         text: One configuration line, comment and all.
-        index: Index of the quote character.
+        index: Index of the opener character.
 
     Returns:
-        Whether a quoted scalar opens at that quote.
+        Whether a node opens at that character.
 
     """
     before = text[:index]
@@ -6494,7 +6695,8 @@ def _outside_quotes(text: str) -> list[tuple[int, str]]:
     ``#`` or a flow bracket written inside it neither opens a comment nor a
     collection. A quote elsewhere is part of a plain scalar and stays text
     outside any span. A backslash escape inside a double-quoted scalar is
-    skipped, as YAML reads it.
+    skipped, as YAML reads it, and so is a ``''`` pair inside a single-quoted
+    one, which YAML reads as the one quote.
 
     Args:
         text: One configuration line, comment and all.
@@ -6512,9 +6714,12 @@ def _outside_quotes(text: str) -> list[tuple[int, str]]:
             if character == "\\" and quote == '"':
                 index += 2
                 continue
+            if quote == "'" and text.startswith("''", index):
+                index += 2
+                continue
             if character == quote:
                 quote = ""
-        elif character in _QUOTE_CHARACTERS and _starts_quoted_scalar(text, index):
+        elif character in _QUOTE_CHARACTERS and _starts_node(text, index):
             quote = character
         else:
             outside.append((index, character))
@@ -6540,23 +6745,28 @@ def _strip_comment_outside_quotes(text: str) -> str:
 
 
 def _flow_depth(text: str) -> int:
-    """Return how many flow brackets ``text`` opens without closing.
+    """Return how many flow collections ``text`` opens without closing.
+
+    A bracket opens a collection only where a collection can start, so the
+    ``[`` in the plain scalar ``labels: a[b`` counts for nothing.
 
     Args:
         text: One configuration line, with any inline comment already removed.
 
     Returns:
-        The number of ``[``/``{`` characters outside a quoted scalar minus the
-        number of ``]``/``}`` characters outside one. Zero means every flow
-        collection the line carries is complete; a positive value means one is
-        still open, so it continues on a later line.
+        The number of ``[``/``{`` characters that open a collection minus the
+        ``]``/``}`` characters that close one. Zero means every collection the
+        line carries is complete; a positive value means one is still open, so
+        it continues on a later line.
 
     """
-    return sum(
-        1 if character in "[{" else -1
-        for _, character in _outside_quotes(text)
-        if character in "[]{}"
-    )
+    depth = 0
+    for index, character in _outside_quotes(text):
+        if character in "[{" and _starts_node(text, index):
+            depth += 1
+        elif character in "]}" and depth > 0:
+            depth -= 1
+    return depth
 
 
 def _fold_flow_collections(body: list[tuple[int, str]]) -> list[tuple[int, str]]:
@@ -6641,6 +6851,26 @@ def _dependabot_update_record(body: list[tuple[int, str]]) -> _DependabotUpdate:
     )
 
 
+def _unquote_ignore_name(value: str) -> str:
+    """Remove the quotes from one ``dependency-name`` value, as YAML reads it.
+
+    A single-quoted YAML scalar writes ``''`` for one ``'`` inside it, so the
+    name ``'it''s # x'`` is ``it's # x``. ``_unquote_scalar`` only strips the
+    outer pair, and the other parsers that call it have their own specs, so the
+    collapse lives here.
+
+    Args:
+        value: The name as written, one surrounding quote pair included.
+
+    Returns:
+        The name without its quotes and with every doubled ``''`` collapsed.
+
+    """
+    if len(value) >= 2 and value[0] == value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    return _unquote_scalar(value)
+
+
 def _ignore_item_names(text: str) -> list[str]:
     """Return the ``dependency-name`` values one ``ignore:`` item states.
 
@@ -6658,7 +6888,7 @@ def _ignore_item_names(text: str) -> list[str]:
         if plain.group("key") != "dependency-name":
             return []
         value = _strip_comment_outside_quotes(plain.group("value").strip())
-        return [_unquote_scalar(value)]
+        return [_unquote_ignore_name(value)]
     mapping = text.removeprefix("- ").strip()
     if mapping.startswith("{"):
         return _flow_ignore_items(mapping)
@@ -7008,6 +7238,22 @@ class TestDependabotUpdateEcosystems:
             f"{directory!r} states no location, so it must not pass as the root"
         )
 
+    def test_the_flow_depth_ignores_a_bracket_in_plain_scalar_text(self) -> None:
+        """A ``[`` inside a block-context plain scalar must not open a collection.
+
+        ``labels: a[b`` is one plain scalar: in block context a flow bracket is
+        text unless a collection can start at it. A depth of one makes the reader
+        fold the ``ignore:`` block below the line into that value, which empties
+        the ignore list on a file YAML reads correctly.
+        """
+        depth = _flow_depth("    labels: a[b")
+
+        assert depth == 0, (
+            "'labels: a[b' carries no flow collection, so the line is complete and the "
+            f"depth must be 0; got: {depth}. A positive depth folds the following "
+            "ignore: block into the labels value"
+        )
+
     @pytest.mark.parametrize(
         ("shape", "config", "ignored"),
         (
@@ -7114,6 +7360,31 @@ class TestDependabotUpdateEcosystems:
                 DEPENDABOT_QUOTED_SCALAR_ON_WRAPPED_FLOW_ENTRY,
                 GPU_SENSITIVE_DEPENDENCIES,
             ),
+            (
+                "plain-scalar-bracket",
+                DEPENDABOT_PLAIN_SCALAR_BRACKET_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "single-quote-doubled-hash",
+                DEPENDABOT_SINGLE_QUOTE_DOUBLED_HASH_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "block-item-doubled-single-quote",
+                DEPENDABOT_BLOCK_ITEM_DOUBLED_SINGLE_QUOTE_ENTRY,
+                ("it's # x", "nvidia-*"),
+            ),
+            (
+                "dash-item-quoted",
+                DEPENDABOT_QUOTED_ITEM_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
+            (
+                "colon-no-space",
+                DEPENDABOT_COLON_NO_SPACE_ENTRY,
+                GPU_SENSITIVE_DEPENDENCIES,
+            ),
         ),
         ids=(
             "block",
@@ -7139,6 +7410,11 @@ class TestDependabotUpdateEcosystems:
             "escaped-quote-in-quote",
             "quoted-hash-in-block-ignore-item",
             "quoted-scalar-on-wrapped-flow",
+            "plain-scalar-bracket",
+            "single-quote-doubled-hash",
+            "block-item-doubled-single-quote",
+            "dash-item-quoted",
+            "colon-no-space",
         ),
     )
     def test_the_parser_reads_one_entry_from_each_legal_shape(
@@ -7169,11 +7445,28 @@ class TestDependabotUpdateEcosystems:
 
         A quoted value is scalar text on the ``ignore:`` side as well: a `` #``
         inside one belongs to the dependency name, and a quoted name on either
-        line of a wrapped flow collection belongs to that collection.
+        line of a wrapped flow collection belongs to that collection. YAML also
+        writes a ``'`` inside a single-quoted scalar as ``''``: a scalar closes
+        on the second quote of the pair, not the first, so ``'it''s # x'`` is
+        one name carrying a hash, and ``['it''s # 1']`` is one complete flow
+        sequence.
+
+        A flow bracket in block-context plain-scalar text opens nothing.
+        ``labels: a[b`` is one plain scalar, so the line is complete and the
+        ``ignore:`` block below it keeps its two names; a depth that counts that
+        bracket folds the block into the ``labels`` value. The ``[`` in
+        ``labels: [dependabot's]`` is a real opener because it follows ``: ``,
+        which is the difference the plain-scalar rows pin.
+
+        The other two rows pin where a quote does and does not open a scalar. A
+        quoted item after a ``- `` marker is a scalar (``- "deps"``), while
+        ``note:"draft"`` after a value's own text is not: YAML needs a space
+        after a mapping key's ``:``, so those quotes are plain text.
 
         Every fixture in this matrix is legal YAML. ``uv run --frozen --with
-        pyyaml`` reads two ``ignore`` names from each, and reads the expected
-        tuple of every row: ``torch # not a comment`` included.
+        pyyaml`` reads the expected ``ignore`` tuple from every row:
+        ``torch # not a comment`` and ``it's # x`` included, and the two names
+        from each of the rest.
         """
         expected = _DependabotUpdate(
             package_ecosystem="uv",
