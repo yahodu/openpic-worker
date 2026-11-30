@@ -2181,6 +2181,115 @@ def _workflow_events(text: str) -> frozenset[str]:
     return frozenset()
 
 
+def _indented_entries(lines: Sequence[str], start: int) -> list[tuple[int, str, str]]:
+    """Return ``(indent, key, value)`` for each keyed line of one indented block.
+
+    Args:
+        lines: Workflow lines, original indentation intact.
+        start: Index of the first line after the block's own opening key.
+
+    Returns:
+        Every ``key: value`` line until the block ends at a column-0 line.
+
+    """
+    entries: list[tuple[int, str, str]] = []
+    for line in lines[start:]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 0:
+            break
+        match = _WORKFLOW_KEY.match(stripped)
+        if match is not None:
+            value = _strip_inline_comment(match.group("value")).strip()
+            entries.append((indent, match.group("key"), value))
+    return entries
+
+
+def _trigger_options(text: str, event: str) -> dict[str, str]:
+    """Return one ``on:`` event's own option block, keyed by option name.
+
+    A trigger's own keys decide *when* the workflow runs: ``paths:`` and
+    ``paths-ignore:`` decide which file changes a run sees and ``types:`` replaces
+    GitHub's default activity set. Only the option's inline spelling is read, so a
+    block-sequence value (``types:`` above ``- opened`` lines) yields an empty
+    value, which fails closed: an empty ``paths:`` is still a filter and an empty
+    ``types:`` lists no ``opened``.
+
+    Args:
+        text: Workflow YAML as written.
+        event: The ``on:`` event key whose block to read, for example
+            ``pull_request``.
+
+    Returns:
+        One entry per option key in that event's block; empty when the workflow
+        declares no such event.
+
+    """
+    lines = text.splitlines()
+    on_index: int | None = None
+    for index, line in enumerate(lines):
+        if line.startswith((" ", "\t", "#")):
+            continue
+        match = _WORKFLOW_KEY.match(line)
+        if match is not None and match.group("key") == "on":
+            on_index = index
+            break
+    if on_index is None:
+        return {}
+    entries = _indented_entries(lines, on_index + 1)
+    event_indent = entries[0][0] if entries else 0
+    position = next(
+        (
+            index
+            for index, (indent, key, _) in enumerate(entries)
+            if indent == event_indent and key == event
+        ),
+        None,
+    )
+    if position is None:
+        return {}
+    options: dict[str, str] = {}
+    for indent, key, value in entries[position + 1 :]:
+        if indent <= event_indent:
+            break
+        if indent == event_indent + 2:
+            options[key] = value
+    return options
+
+
+def _pull_request_trigger_refusal(text: str) -> str | None:
+    """Say why a workflow's ``pull_request:`` trigger skips PR heads.
+
+    A workflow that lists ``pull_request:`` still misses heads when that trigger
+    filters on paths or narrows the activity ``types:``, so listing the event is
+    not yet reachability.
+
+    Args:
+        text: Workflow YAML as written.
+
+    Returns:
+        Why the trigger cannot report a check on every PR head, or ``None`` when
+        it can.
+
+    """
+    options = _trigger_options(text, "pull_request")
+    for key in ("paths", "paths-ignore"):
+        if key in options:
+            return (
+                f"its `pull_request:` trigger declares `{key}: {options[key]}`, so the "
+                "workflow skips every PR head the filter does not match"
+            )
+    narrowed = options.get("types")
+    if narrowed is not None and "opened" not in re.findall(r"[A-Za-z_][A-Za-z0-9_-]*", narrowed):
+        return (
+            f"its `pull_request:` trigger narrows `types:` to {narrowed}, which drops "
+            "`opened`, so the workflow never runs for a newly opened PR"
+        )
+    return None
+
+
 @dataclass(frozen=True)
 class _WorkflowDeclaration:
     """When one workflow's jobs can report a check-run.
@@ -2195,6 +2304,61 @@ class _WorkflowDeclaration:
 
     events: frozenset[str]
     conditions: Mapping[str, tuple[str | None, ...]]
+
+
+def _workflow_texts(repo_root: Path) -> dict[str, str]:
+    """Map each workflow's display name to the file's own text.
+
+    The reachability guard reads a workflow's triggers and its jobs' conditions
+    from one file. Handing it texts instead of a checkout lets a probe edit one
+    file in memory, so the shipped workflows are never mutated and two probes
+    cannot leak into each other.
+
+    Args:
+        repo_root: Repository root.
+
+    Returns:
+        One entry per workflow file that declares a document-root ``name:``; a
+        file without one cannot own a check-run and is skipped.
+
+    """
+    directory = repo_root / WORKFLOWS_DIRECTORY
+    texts: dict[str, str] = {}
+    for workflow_path in sorted([*directory.glob("*.yml"), *directory.glob("*.yaml")]):
+        text = workflow_path.read_text(encoding="utf-8")
+        workflow_name = _workflow_display_name(text)
+        if workflow_name is not None:
+            texts[workflow_name] = text
+    return texts
+
+
+def _declarations_from_texts(
+    workflows: Mapping[str, str],
+) -> dict[str, _WorkflowDeclaration]:
+    """Map each workflow's text to its triggers and job conditions.
+
+    Args:
+        workflows: Workflow texts, keyed by the document-root ``name:`` each one
+            declares.
+
+    Returns:
+        One entry per workflow, holding the events its ``on:`` block lists and,
+        per job check-run name, the job-level ``if:`` of every job that declares
+        that name.
+
+    """
+    declarations: dict[str, _WorkflowDeclaration] = {}
+    for workflow_name, text in workflows.items():
+        conditions: dict[str, list[str | None]] = {}
+        for block in _workflow_job_blocks(text).values():
+            job_name = _workflow_job_name(block)
+            if job_name is not None:
+                conditions.setdefault(job_name, []).append(_job_condition(block))
+        declarations[workflow_name] = _WorkflowDeclaration(
+            events=_workflow_events(text),
+            conditions={name: tuple(entries) for name, entries in conditions.items()},
+        )
+    return declarations
 
 
 def _workflow_declarations(repo_root: Path) -> dict[str, _WorkflowDeclaration]:
@@ -2212,31 +2376,75 @@ def _workflow_declarations(repo_root: Path) -> dict[str, _WorkflowDeclaration]:
         document-root ``name:`` cannot own a check-run and is skipped.
 
     """
-    directory = repo_root / WORKFLOWS_DIRECTORY
-    declarations: dict[str, _WorkflowDeclaration] = {}
-    for workflow_path in sorted([*directory.glob("*.yml"), *directory.glob("*.yaml")]):
-        text = workflow_path.read_text(encoding="utf-8")
-        workflow_name = _workflow_display_name(text)
-        if workflow_name is None:
+    return _declarations_from_texts(_workflow_texts(repo_root))
+
+
+def _split_top_level(expression: str, operator: str) -> list[str]:
+    """Split a boolean expression on one operator, outside quotes and brackets.
+
+    Args:
+        expression: A GitHub expression with its ``${{ }}`` wrapper removed.
+        operator: The boolean operator to split on, ``||`` or ``&&``.
+
+    Returns:
+        The operands, in written order; one entry when the operator is absent.
+
+    """
+    parts: list[str] = []
+    depth = 0
+    quote = ""
+    start = 0
+    index = 0
+    while index < len(expression):
+        char = expression[index]
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char in "([":
+            depth += 1
+        elif char in ")]":
+            depth -= 1
+        elif depth == 0 and expression.startswith(operator, index):
+            parts.append(expression[start:index])
+            index += len(operator)
+            start = index
             continue
-        conditions: dict[str, list[str | None]] = {}
-        for block in _workflow_job_blocks(text).values():
-            job_name = _workflow_job_name(block)
-            if job_name is not None:
-                conditions.setdefault(job_name, []).append(_job_condition(block))
-        declarations[workflow_name] = _WorkflowDeclaration(
-            events=_workflow_events(text),
-            conditions={name: tuple(entries) for name, entries in conditions.items()},
-        )
-    return declarations
+        index += 1
+    parts.append(expression[start:])
+    return parts
+
+
+def _constant_false(condition: str) -> bool:
+    """Report whether a job-level ``if:`` normalises to a literal false.
+
+    A job-level ``if:`` that never evaluates true reports the gating check as
+    ``SKIPPED`` on every head, which conventions §10.1 G2 never accepts as a pass.
+    ``false``, ``${{ false }}`` and a conjunction that starts from false are the
+    same disarm, and none of them names ``github.event_name``, so an event-filter
+    reader cannot see any of them.
+
+    Args:
+        condition: A job-level ``if:`` expression.
+
+    Returns:
+        True when every ``||`` branch contains a literal ``false`` conjunct.
+
+    """
+    expression = _condition_expression(condition)
+    return bool(expression) and all(
+        any(atom.strip() == "false" for atom in _split_top_level(disjunct, "&&"))
+        for disjunct in _split_top_level(expression, "||")
+    )
 
 
 def _pull_request_refusal(condition: str | None) -> str | None:
     """Say why a job-level ``if:`` cannot report on a ``pull_request`` head.
 
-    Three shapes are in the tree and only one of them excludes a pull request: an
+    Four shapes are in the tree and only two of them exclude a pull request: an
     event allow-list (``== 'pull_request'``), an event denylist
-    (``!= 'pull_request'``) and a condition that never reads
+    (``!= 'pull_request'``), a constant false and a condition that never reads
     ``github.event_name`` at all — a ``needs:`` gate or the ``dependabot[bot]`` /
     ``renovate/`` carve-out conventions §10.1 G2 documents. A denylist of other
     events keeps pull requests in, and any other use of ``github.event_name`` is
@@ -2258,6 +2466,8 @@ def _pull_request_refusal(condition: str | None) -> str | None:
     allowed = sorted({event for operator, event in comparisons if operator == "=="})
     denied = {event for operator, event in comparisons if operator == "!="}
     reasons: list[str] = []
+    if _constant_false(condition):
+        reasons.append("its `if:` is a constant false, so the job never runs and reports no check")
     if "github.event_name" in condition and not comparisons:
         reasons.append(
             "its `if:` tests `github.event_name` in a shape this guard cannot read, so "
@@ -2270,6 +2480,62 @@ def _pull_request_refusal(condition: str | None) -> str | None:
     if not reasons:
         return None
     return f"{'; '.join(reasons)}: `{condition}`"
+
+
+def _unreachable_gating_names(gating: Sequence[str], workflows: Mapping[str, str]) -> list[str]:
+    """Every gating name whose check-run cannot report on a ``pull_request`` head.
+
+    A required check that never appears on a pull-request head blocks every merge
+    forever, and it appears only when the workflow triggers on a pull request and
+    the job does not filter that event out. Both halves are judged here so the
+    live case and every mutation probe read one guard, not two copies of it.
+
+    A name that resolves to no workflow or job is the pair spec's failure and is
+    not reported here, so a rename reddens the pin that names the missing job.
+
+    Args:
+        gating: The ``<workflow> / <job>`` names conventions §10.1 G3 lists.
+        workflows: One entry per workflow file, its document-root ``name:`` mapped
+            to the file's text.
+
+    Returns:
+        One entry per unreachable name, naming the pair and the clause that
+        disarms it; empty when every name can report on a pull-request head.
+
+    """
+    declarations = _declarations_from_texts(workflows)
+    unreachable: list[str] = []
+    for name in gating:
+        workflow_name, _, job_name = name.partition(" / ")
+        declaration = declarations.get(workflow_name)
+        conditions = None if declaration is None else declaration.conditions.get(job_name)
+        if declaration is None or conditions is None:
+            # A name that resolves to no workflow or job is the pair spec's failure and
+            # is left to it: there is no job here whose reachability can be judged.
+            continue
+        if "pull_request" not in declaration.events:
+            unreachable.append(
+                f"{name}: workflow '{workflow_name}' declares no `pull_request:` trigger "
+                f"(it runs on {sorted(declaration.events)}), so the check never appears on "
+                "a pull request — add `pull_request:` to that workflow's `on:` block"
+            )
+            continue
+        trigger_refusal = _pull_request_trigger_refusal(workflows[workflow_name])
+        if trigger_refusal is not None:
+            unreachable.append(
+                f"{name}: {trigger_refusal} — remove that filter so the check reports on "
+                "every PR head, or remove the name from G3 and the fence"
+            )
+            continue
+        for condition in conditions:
+            refusal = _pull_request_refusal(condition)
+            if refusal is not None:
+                unreachable.append(
+                    f"{name}: the job cannot report on a pull request because {refusal} — "
+                    "drop or narrow that `if:` so the check runs on PRs, or remove the "
+                    "name from G3 and the fence"
+                )
+    return unreachable
 
 
 def _job_scripts(block: list[str]) -> list[str]:
@@ -3689,6 +3955,172 @@ class TestSecretScanClassifier:
         )
 
 
+def _first_resolvable_gating_name(gating: Sequence[str], workflows: Mapping[str, str]) -> str:
+    """Return the first G3 name a mutation probe can edit, or fail loudly.
+
+    A probe edits the file that owns a gating job, and it may only add a shape to
+    a workflow that already triggers on ``pull_request``: a missing trigger is a
+    different shape and its own pin.
+
+    Args:
+        gating: The ``<workflow> / <job>`` names conventions §10.1 G3 lists.
+        workflows: One entry per workflow file, keyed by its document-root name.
+
+    Returns:
+        The first name whose workflow and job both resolve and whose workflow lists
+        ``pull_request``.
+
+    """
+    declarations = _declarations_from_texts(workflows)
+    for name in gating:
+        workflow_name, _, job_name = name.partition(" / ")
+        declaration = declarations.get(workflow_name)
+        if declaration is None or job_name not in declaration.conditions:
+            continue
+        if "pull_request" in declaration.events:
+            return name
+    message = (
+        "no G3 name resolves to a workflow and job that trigger on `pull_request`, so no "
+        f"probe can add a disarm shape to one; G3 names: {list(gating)}"
+    )
+    raise AssertionError(message)
+
+
+def _report_after_editing_workflow(
+    repo_root: Path, edit: Callable[[str, str], str]
+) -> tuple[str, list[str]]:
+    """Return the probed gating name and the guard's report after one text edit.
+
+    The probe reads the shipped gating names and workflow texts and edits one of
+    them in memory, so the checkout is never mutated, two probes cannot leak into
+    each other and a failure can only come from the shape the probe adds.
+
+    Args:
+        repo_root: Checkout to read conventions §10.1 G3 and the workflows from.
+        edit: Called with the probed workflow's text and the check-run name of the
+            job the probe targets; returns the edited text.
+
+    Returns:
+        The probed ``<workflow> / <job>`` name and every name the guard reports.
+
+    """
+    gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+    assert gating, "docs/CONVENTIONS.md §10.1 must keep its G3 gating-name list"
+    workflows = _workflow_texts(repo_root)
+    name = _first_resolvable_gating_name(gating, workflows)
+    workflow_name, _, job_name = name.partition(" / ")
+    edited = dict(workflows)
+    edited[workflow_name] = edit(workflows[workflow_name], job_name)
+    return name, _unreachable_gating_names(gating, edited)
+
+
+def _with_job_condition(text: str, job_name: str, condition: str) -> str:
+    """Return the workflow with one job's job-level ``if:`` set to ``condition``.
+
+    An existing job-level ``if:`` is replaced and an absent one is inserted under
+    the job key, which is the way ``security.yml`` and ``ci.yml`` each write it.
+
+    Args:
+        text: Workflow YAML as written.
+        job_name: The check-run name of the job to disarm.
+        condition: The ``if:`` expression the job must carry.
+
+    Returns:
+        The edited workflow text.
+
+    """
+    job_id = _job_block_by_name(text, job_name)[0].strip().removesuffix(":")
+    lines = text.splitlines()
+    start = next(
+        index
+        for index, line in enumerate(lines)
+        if len(line) - len(line.lstrip()) == 2 and line.strip() == f"{job_id}:"
+    )
+    end = next(
+        (
+            index
+            for index in range(start + 1, len(lines))
+            if lines[index].strip() and len(lines[index]) - len(lines[index].lstrip()) <= 2
+        ),
+        len(lines),
+    )
+    replacement = f"{' ' * _JOB_KEY_INDENT}if: {condition}"
+    for index in range(start + 1, end):
+        line = lines[index]
+        if len(line) - len(line.lstrip()) != _JOB_KEY_INDENT:
+            continue
+        match = _JOB_KEY.match(line.strip())
+        if match is not None and match.group("key") == "if":
+            return "\n".join([*lines[:index], replacement, *lines[index + 1 :]]) + "\n"
+    return "\n".join([*lines[: start + 1], replacement, *lines[start + 1 :]]) + "\n"
+
+
+def _with_trigger_option(text: str, event: str, option: str, value: str) -> str:
+    """Return the workflow with ``option: value`` set on one ``on:`` event.
+
+    A trigger option block is written one level deeper than its event key. The
+    option replaces a line of the same key when the block carries one and is
+    inserted directly under the event key when it does not, which are the two
+    shapes ``paths:`` and ``types:`` take in a hand-written workflow.
+
+    Args:
+        text: Workflow YAML as written.
+        event: The ``on:`` event key to edit, for example ``pull_request``.
+        option: The event option key, for example ``paths`` or ``types``.
+        value: The option's flow value, for example ``['src/**']``.
+
+    Returns:
+        The edited workflow text.
+
+    """
+    lines = text.splitlines()
+    on_index = next(
+        index
+        for index, line in enumerate(lines)
+        if not line.startswith((" ", "\t", "#")) and line.strip() == "on:"
+    )
+    event_indent: int | None = None
+    event_index: int | None = None
+    for index in range(on_index + 1, len(lines)):
+        line = lines[index]
+        if not line.strip() or line.strip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 0:
+            break
+        if event_indent is None:
+            event_indent = indent
+        if indent != event_indent:
+            continue
+        match = _WORKFLOW_KEY.match(line.strip())
+        if match is not None and match.group("key") == event:
+            event_index = index
+            break
+    assert event_index is not None and event_indent is not None, (
+        f"the probe cannot edit `{event}:` in this workflow: its document-root `on:` block "
+        "does not list that event as a key at the block's own indentation"
+    )
+    option_indent = event_indent + 2
+    replacement = f"{' ' * option_indent}{option}: {value}"
+    end = next(
+        (
+            index
+            for index in range(event_index + 1, len(lines))
+            if lines[index].strip()
+            and len(lines[index]) - len(lines[index].lstrip()) <= event_indent
+        ),
+        len(lines),
+    )
+    for index in range(event_index + 1, end):
+        line = lines[index]
+        if len(line) - len(line.lstrip()) != option_indent:
+            continue
+        match = _WORKFLOW_KEY.match(line.strip())
+        if match is not None and match.group("key") == option:
+            return "\n".join([*lines[:index], replacement, *lines[index + 1 :]]) + "\n"
+    return "\n".join([*lines[: event_index + 1], replacement, *lines[event_index + 1 :]]) + "\n"
+
+
 class TestRequiredCheckFence:
     """U16 — the recommended check list is the G3 set, and every name is real.
 
@@ -3715,6 +4147,17 @@ class TestRequiredCheckFence:
     ``renovate/`` carve-out conventions §10.1 G2 documents is not such a filter.
     A name that resolves to no workflow or job is the second spec's failure and is
     not reported here, so a rename reddens the pin that names the missing job.
+
+    Listing ``pull_request`` is not yet reachability: a job-level ``if:`` that is a
+    constant false, a ``paths:`` or ``paths-ignore:`` filter and a ``types:`` list
+    without ``opened`` each drop the check from most or all PR heads without ever
+    naming ``github.event_name``, so an event-comparison reader reports nothing.
+    The shipped tree carries none of the three shapes, so the mutation cases below
+    edit the real workflow text in memory and hold the guard to reporting the pair
+    and the clause that disarms it. Their accepted-shape counterparts keep a
+    ``needs:`` gate, a bot carve-out, a ``branches:`` filter and a ``types:`` list
+    with ``opened`` reachable, which is what stops the repair from becoming "any
+    ``if:``, or any trigger option block, is a refusal".
 
     Reachability is judged through the *spelling* of the job-level key as well as
     its value. YAML accepts whitespace before a colon and reads a quoted key as the
@@ -3787,39 +4230,180 @@ class TestRequiredCheckFence:
 
         A name the workflow does not trigger on, or a job whose ``if:`` filters the
         event out, produces no check-run on a PR head, so requiring it blocks every
-        merge forever — the failure ``.github/CI-CD.md`` records as prose.
+        merge forever — the failure ``.github/CI-CD.md`` records as prose. The
+        mutation cases below hold the same guard to the shapes the shipped tree
+        does not carry (a literal-false ``if:``, a ``paths:``/``paths-ignore:``
+        filter and a ``types:`` list without ``opened``), so this case reads the
+        live tree and they read the same guard over an edited copy of it.
         """
         gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
-        declarations = _workflow_declarations(repo_root)
 
         assert gating, "docs/CONVENTIONS.md §10.1 must keep its G3 gating-name list"
-        unreachable: list[str] = []
-        for name in gating:
-            workflow_name, _, job_name = name.partition(" / ")
-            declaration = declarations.get(workflow_name)
-            conditions = None if declaration is None else declaration.conditions.get(job_name)
-            if declaration is None or conditions is None:
-                # A name that resolves to no workflow or job is the pair spec's failure and
-                # is left to it: there is no job here whose reachability can be judged.
-                continue
-            if "pull_request" not in declaration.events:
-                unreachable.append(
-                    f"{name}: workflow '{workflow_name}' declares no `pull_request:` trigger "
-                    f"(it runs on {sorted(declaration.events)}), so the check never appears on "
-                    "a pull request — add `pull_request:` to that workflow's `on:` block"
-                )
-                continue
-            for condition in conditions:
-                refusal = _pull_request_refusal(condition)
-                if refusal is not None:
-                    unreachable.append(
-                        f"{name}: the job cannot report on a pull request because {refusal} — "
-                        "drop or narrow that `if:` so the check runs on PRs, or remove the "
-                        "name from G3 and the fence"
-                    )
+        unreachable = _unreachable_gating_names(gating, _workflow_texts(repo_root))
         assert unreachable == [], (
             "a gating name whose job cannot run on a `pull_request` head is a required check "
             f"that never reports, so every PR waits forever on it; unreachable: {unreachable}"
+        )
+
+    @pytest.mark.parametrize(
+        "condition",
+        ["false", "${{ false }}", "false && github.event_name == 'pull_request'"],
+    )
+    def test_a_gating_job_disarmed_with_a_literal_false_condition_is_reported(
+        self, repo_root: Path, condition: str
+    ) -> None:
+        """A constant-false job-level ``if:`` never runs, so its check never reports.
+
+        Rewriting the shipped ``if: github.event_name == 'pull_request'`` as
+        ``false`` or ``${{ false }}`` leaves the condition with no
+        ``github.event_name`` token, which an event-comparison reader accepts as
+        "not an event filter", so the check silently never appears on a head.
+        """
+        name, reported = _report_after_editing_workflow(
+            repo_root, lambda text, job: _with_job_condition(text, job, condition)
+        )
+        findings = [entry for entry in reported if name in entry]
+
+        assert findings != [], (
+            f"a gating job whose job-level `if:` is `{condition}` can never run, so its "
+            f"check never appears on a pull request head; the guard reported {reported} and "
+            f"not {name} — a condition with no `github.event_name` token that is a constant "
+            "false is a refusal, not an `if:` the guard cannot judge"
+        )
+        assert "false" in findings[0].lower(), (
+            "the failure must name the clause that disarms the check so the author knows to "
+            f"drop the constant-false `if:`; got: {findings[0]}"
+        )
+
+    @pytest.mark.parametrize(
+        "condition",
+        [
+            "${{ true }}",
+            "always()",
+            "false || github.actor != 'dependabot[bot]'",
+            "needs.project.outputs.python == 'true'",
+        ],
+    )
+    def test_a_gating_job_whose_condition_can_still_run_is_not_reported(
+        self, repo_root: Path, condition: str
+    ) -> None:
+        """A condition that reads no event name is not automatically a refusal.
+
+        The ``needs:`` detector gates and the ``dependabot[bot]`` carve-out read no
+        ``github.event_name`` token, and ``false || <carve-out>`` stays true for
+        every non-bot head, so a repair that reads "no event-name token" as false
+        would redden the gates this class already protects.
+        """
+        name, reported = _report_after_editing_workflow(
+            repo_root, lambda text, job: _with_job_condition(text, job, condition)
+        )
+        findings = [entry for entry in reported if name in entry]
+
+        assert findings == [], (
+            f"a job-level `if:` of `{condition}` can still run on a pull request, so its "
+            f"check does report; the guard reported {name} as unreachable: {findings}"
+        )
+
+    @pytest.mark.parametrize(
+        ("option", "value"),
+        [("paths", "['src/**']"), ("paths-ignore", "['docs/**']")],
+    )
+    def test_a_pull_request_trigger_narrowed_by_a_path_filter_is_reported(
+        self, repo_root: Path, option: str, value: str
+    ) -> None:
+        """A path-filtered workflow does not report the check on every PR head.
+
+        ``paths:`` runs the workflow only for PRs that touch the listed paths and
+        ``paths-ignore:`` only for PRs that touch anything else, so both leave the
+        required check missing from the heads they skip.
+        """
+        name, reported = _report_after_editing_workflow(
+            repo_root,
+            lambda text, _job: _with_trigger_option(text, "pull_request", option, value),
+        )
+        findings = [entry for entry in reported if name in entry]
+
+        assert findings != [], (
+            f"`{option}:` on the `pull_request:` trigger makes the workflow skip the PRs it "
+            f"does not match, so {name} cannot be a required check; the guard reported "
+            f"{reported} and not {name}"
+        )
+        assert "path" in findings[0].lower(), (
+            "the failure must name the clause that disarms the check so the author knows to "
+            f"drop the path filter; got: {findings[0]}"
+        )
+
+    @pytest.mark.parametrize(
+        ("event", "option", "value"),
+        [("pull_request", "branches", "[main]"), ("push", "paths", "['src/**']")],
+    )
+    def test_a_trigger_filter_that_does_not_narrow_a_pull_request_head_is_not_reported(
+        self, repo_root: Path, event: str, option: str, value: str
+    ) -> None:
+        """Only a filter on the ``pull_request:`` block can hide the check from a PR.
+
+        ``branches: [main]`` still runs for every PR that targets ``main``, which is
+        every PR this repository merges, and a ``paths:`` filter on the ``push:``
+        block says nothing about a PR head; reporting either would redden
+        ``codeql.yml`` or ``ci.yml`` as they ship.
+        """
+        name, reported = _report_after_editing_workflow(
+            repo_root,
+            lambda text, _job: _with_trigger_option(text, event, option, value),
+        )
+        findings = [entry for entry in reported if name in entry]
+
+        assert findings == [], (
+            f"`{option}:` on the `{event}:` trigger does not keep the check off a pull "
+            f"request head, so {name} stays reachable; the guard reported it: {findings}"
+        )
+
+    @pytest.mark.parametrize("value", ["[labeled]", "[reopened]"])
+    def test_a_pull_request_trigger_whose_types_drop_opened_is_reported(
+        self, repo_root: Path, value: str
+    ) -> None:
+        """A ``types:`` list without ``opened`` never runs for a newly opened PR.
+
+        ``types:`` replaces GitHub's default activity set, which includes
+        ``opened``, so ``[labeled]`` and ``[reopened]`` leave the first head of a PR
+        with no check-run to require.
+        """
+        name, reported = _report_after_editing_workflow(
+            repo_root,
+            lambda text, _job: _with_trigger_option(text, "pull_request", "types", value),
+        )
+        findings = [entry for entry in reported if name in entry]
+
+        assert findings != [], (
+            f"`types: {value}` drops `opened`, so the workflow never runs for a newly "
+            f"opened PR and {name} cannot be a required check; the guard reported "
+            f"{reported} and not {name}"
+        )
+        assert "types" in findings[0].lower(), (
+            "the failure must name the clause that disarms the check so the author knows to "
+            f"widen `types:` with `opened`; got: {findings[0]}"
+        )
+
+    @pytest.mark.parametrize("value", ["[opened]", "[opened, synchronize, reopened]"])
+    def test_a_pull_request_trigger_whose_types_keep_opened_is_not_reported(
+        self, repo_root: Path, value: str
+    ) -> None:
+        """``types:`` that keeps ``opened`` still reports the check on a new PR.
+
+        ``pr-checks.yml`` ships a wider list that includes ``opened`` and a workflow
+        with no ``types:`` keeps GitHub's default set, which also includes it; a
+        repair that refused any ``types:`` list would redden the shipped workflow,
+        so the accepted shapes are pinned beside the refused one.
+        """
+        name, reported = _report_after_editing_workflow(
+            repo_root,
+            lambda text, _job: _with_trigger_option(text, "pull_request", "types", value),
+        )
+        findings = [entry for entry in reported if name in entry]
+
+        assert findings == [], (
+            f"`types: {value}` keeps `opened`, so the workflow runs for a newly opened PR "
+            f"and {name} can report; the guard reported it: {findings}"
         )
 
     def test_the_documented_bot_carve_outs_do_not_read_as_unreachable(
