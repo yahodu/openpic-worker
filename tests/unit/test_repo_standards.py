@@ -192,8 +192,15 @@ ABSENT_LOCKFILE_PATTERN = re.compile(r"(?:\[\s*!\s*-f\s+uv\.lock\s*\]|test\s+!\s
 #: so a stale lock reports green even though ``set -e`` appears above it. The
 #: match is anchored to command position on a comment- and quote-free copy of the
 #: logical line (``_errexit_disablers``), so prose that merely mentions the rule —
-#: a trailing comment, a quoted ``echo`` — does not redden the guard.
-ERREXIT_DISABLE_PATTERN = re.compile(r"(?:^|[;&|({])\s*set\s+\+(?:[a-z]*e[a-z]*|o\s+errexit)\b")
+#: a trailing comment, a quoted ``echo`` — does not redden the guard. A command
+#: position is the start of the line, one of ``;``, ``&``, ``|``, ``(``, ``{`` or
+#: ``!``, or a reserved word the shell reads as the start of a command (``if``,
+#: ``then``, ``elif``, ``else``, ``do``, ``while``, ``until``), so a disablement
+#: inside a branch or a loop body is seen too.
+ERREXIT_DISABLE_PATTERN = re.compile(
+    r"(?:^|[;&|({!]|\b(?:if|then|elif|else|do|while|until)\b)"
+    r"\s*set\s+\+(?:[a-z]*e[a-z]*|o\s+errexit)\b"
+)
 
 #: The handler statuses that turn a failing command into a green run: with ``set
 #: -e`` on, a failing command runs the ``ERR`` trap and the handler's own status
@@ -205,11 +212,19 @@ ERREXIT_ZERO_STATUS_HANDLER = re.compile(r"(?:exit\s+0|true|:|return\s+0)")
 #: command's argument (``echo trap``) installs no handler.
 TRAP_COMMAND_PATTERN = re.compile(r"(?:^|[;&|({])\s*trap\b")
 
-#: A one-line shell function definition, so a trap installed through a function
-#: name is judged by the status its body ends on.
+#: The opening line of a shell function definition, so a trap installed through a
+#: function name is judged by the status its body ends on. The body may close on
+#: the same line (``hexit() { exit 0; }``) or on a later logical line (``exit0()
+#: {`` … ``}``), so the caller accumulates until the closing brace.
 FUNCTION_DEFINITION_PATTERN = re.compile(
-    r"^(?:function\s+)?(?P<name>[A-Za-z_]\w*)\s*(?:\(\s*\))?\s*\{(?P<body>[^}]*)\}\s*$"
+    r"^(?:function\s+)?(?P<name>[A-Za-z_]\w*)\s*(?:\(\s*\))?\s*\{(?P<body>.*)$"
 )
+
+#: The operators that chain one command to another inside a trap handler or a
+#: function body. The shell returns the status of the last command it runs, so a
+#: handler that ends on ``exit 0`` masks a failure however many commands precede
+#: it.
+HANDLER_COMMAND_SEPARATOR = re.compile(r"&&|\|\||;|\n")
 
 #: The name comparison the guard must no longer decide on: it cannot see whether
 #: a ``pyproject.toml`` edit touched a dependency.
@@ -1537,8 +1552,39 @@ def _errexit_disablers(script: str) -> list[str]:
     ]
 
 
+def _handler_commands(text: str) -> list[str]:
+    """Split a handler body into the commands the shell runs, in order.
+
+    Args:
+        text: A trap handler or a function body, without its braces.
+
+    Returns:
+        One entry per command, stripped; empty when the body runs nothing.
+
+    """
+    return [part.strip() for part in HANDLER_COMMAND_SEPARATOR.split(text) if part.strip()]
+
+
+def _reports_success(command: str) -> bool:
+    """Report whether one command returns status 0 unconditionally.
+
+    Args:
+        command: One shell command, as written.
+
+    Returns:
+        True for ``exit 0``, ``true``, ``:`` and ``return 0``.
+
+    """
+    return ERREXIT_ZERO_STATUS_HANDLER.fullmatch(command) is not None
+
+
 def _zero_status_functions(logical: list[str]) -> set[str]:
-    """Return the one-line functions whose last command reports success.
+    """Return the functions whose last command reports success.
+
+    The body is accumulated across the logical lines until its closing brace, so
+    the one-line ``hexit() { exit 0; }`` and the four-line ``exit0() {`` … ``}``
+    hook are judged alike: only the last command the body runs decides the status
+    the trap returns.
 
     Args:
         logical: The script's logical command lines.
@@ -1548,14 +1594,18 @@ def _zero_status_functions(logical: list[str]) -> set[str]:
 
     """
     names: set[str] = set()
-    for line in logical:
-        definition = FUNCTION_DEFINITION_PATTERN.match(line.strip())
+    position = 0
+    while position < len(logical):
+        definition = FUNCTION_DEFINITION_PATTERN.match(logical[position].strip())
+        position += 1
         if definition is None:
             continue
-        body = [
-            part.strip() for part in re.split(r"[;\n]", definition.group("body")) if part.strip()
-        ]
-        if body and ERREXIT_ZERO_STATUS_HANDLER.fullmatch(body[-1]):
+        body = definition.group("body")
+        while "}" not in body and position < len(logical):
+            body += "\n" + logical[position]
+            position += 1
+        commands = _handler_commands(body.split("}", 1)[0])
+        if commands and _reports_success(commands[-1]):
             names.add(definition.group("name"))
     return names
 
@@ -1565,9 +1615,11 @@ def _errexit_maskers(script: str) -> list[str]:
 
     With ``set -e`` on, a failing command runs the ``ERR`` trap, and the
     handler's own status becomes the script's. A handler that ends in ``exit 0``,
-    ``true``, ``:`` or ``return 0`` — written inline or as the name of a one-line
-    function that does the same — therefore turns a stale lock into a green run
-    without ever touching errexit.
+    ``true``, ``:`` or ``return 0`` therefore turns a stale lock into a green run
+    without ever touching errexit. The handler is judged by the last command it
+    runs, so a report-then-succeed list (``'rm -f x; exit 0'``) is refused like
+    the bare spelling; a handler written as a function name is judged by the
+    status that function's body ends on, one line or many.
 
     Args:
         script: A step's run body.
@@ -1591,7 +1643,9 @@ def _errexit_maskers(script: str) -> list[str]:
         if "ERR" not in words[1:]:
             continue
         handler = next((word for word in words[1:] if word != "--"), "")
-        if ERREXIT_ZERO_STATUS_HANDLER.fullmatch(handler) or handler in zero_status:
+        commands = _handler_commands(handler)
+        masks = (commands and _reports_success(commands[-1])) or handler in zero_status
+        if masks:
             maskers.append(line)
     return maskers
 
@@ -4165,13 +4219,23 @@ class TestLockfileConsistencyGuard:
     continuation hides the check from a physical-line reader while the shell runs
     one absorbed command, so every rule below reads ``_logical_command_lines``. An
     ``ERR`` trap whose handler exits 0 replaces errexit's failing status, so a
-    masking trap is refused although ``set -e`` is still written above it. And an
-    unanchored ``set +e`` search reddened a maintainer's own comment, so the
+    masking trap is refused although ``set -e`` is still written above it; the
+    handler is judged by the command it ends on and a function hook by the status
+    its body ends on, so a compound handler (``trap 'rm -f x; exit 0' ERR``) and a
+    body that closes on a later line (``exit0() {`` … ``}``) are refused like the
+    one-line spelling, while a handler that only reports the failure stays green.
+    And an unanchored ``set +e`` search reddened a maintainer's own comment, so the
     disablement is read only in command position, after comments and quoted spans
-    are blanked; a backslash-split ``set \\`` / ``+e`` is folded first and is
-    therefore refused rather than left as an accepted residual. One shape stays
-    out of scope: a masking handler installed through a variable
+    are blanked — command position including the reserved words the shell runs a
+    command after (``then``, ``do``, ``if``, ``elif``, ``else``, ``while``,
+    ``until``) and ``!``; a backslash-split ``set \\`` / ``+e`` is folded first and
+    is therefore refused rather than left as an accepted residual. Two shapes stay
+    out of scope by decision. A masking handler installed through a variable
     (``trap "$H" ERR``) cannot be resolved without a shell, so it is not judged.
+    And a ``set +e`` inside a command substitution (``x=$(set +e)``) cannot turn
+    the parent shell's errexit off, yet it is still refused: a missed masker ships
+    a guard that cannot fail, where this false positive only asks a maintainer to
+    rewrite the line, and the row in the matrix keeps that reading deliberate.
     """
 
     def test_the_guard_is_a_gating_job_on_pull_requests(self, repo_root: Path) -> None:
@@ -4341,6 +4405,33 @@ class TestLockfileConsistencyGuard:
             f"errexit ever being turned off; offending lines: {masking_errexit}"
         )
 
+    def test_the_reference_body_is_the_shipped_step(self, repo_root: Path) -> None:
+        """The matrix base must stay the body the guard job really runs.
+
+        ``_REFERENCE_LOCK_GUARD`` is a hand-copy of the shipped step, so a step
+        that gains or loses a line would leave every row of the matrix measuring a
+        shape the job no longer has. Comment lines and blank lines are the only
+        accepted difference: the parser drops both, and the reference keeps the
+        spacing that makes it readable.
+        """
+        block = _job_block_by_name(_read(repo_root, PR_CHECKS_WORKFLOW), LOCKFILE_JOB_NAME)
+        shipped = [
+            script for script in _job_scripts(block) if STALE_LOCK_CHECK_PATTERN.search(script)
+        ]
+
+        assert len(shipped) == 1, (
+            f"the '{LOCKFILE_JOB_NAME}' job must run exactly one step that carries "
+            f"'uv lock --check', or the reference body models no single step; it runs: {shipped}"
+        )
+        reference = [line for line in _REFERENCE_LOCK_GUARD.splitlines() if line.strip()]
+
+        assert reference == shipped[0].splitlines(), (
+            "the reference body the mutation matrix measures must stay the body the step that "
+            "decides the lock really runs, apart from comment and blank lines, or the matrix "
+            f"pins a shape the job no longer has; the step runs {shipped[0]!r}, the reference "
+            f"holds {_REFERENCE_LOCK_GUARD!r}"
+        )
+
     @pytest.mark.parametrize(
         ("anchor", "mutation", "pin"),
         [
@@ -4354,12 +4445,39 @@ class TestLockfileConsistencyGuard:
                 "set -euo pipefail\nhexit() { exit 0; }\ntrap hexit ERR\n",
                 "errexit-masker",
             ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nexit0() {\n  echo cleaning\n  exit 0\n}\ntrap exit0 ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'rm -f x; exit 0' ERR\n",
+                "errexit-masker",
+            ),
             ("uv lock --check", "set +e\nuv lock --check", "errexit-disable"),
             ("uv lock --check", "set +eu\nuv lock --check", "errexit-disable"),
             ("uv lock --check", "set +o errexit\nuv lock --check", "errexit-disable"),
             ("uv lock --check", "( set +e; true )\nuv lock --check", "errexit-disable"),
             ("uv lock --check", "true && set +e\nuv lock --check", "errexit-disable"),
             ("uv lock --check", "set \\\n  +e\nuv lock --check", "errexit-disable"),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nif true; then set +e; fi\n",
+                "errexit-disable",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nfor i in 1; do set +e; done\n",
+                "errexit-disable",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nif set +e; then :; fi\n",
+                "errexit-disable",
+            ),
+            ("set -euo pipefail\n", "set -euo pipefail\n! set +e\n", "errexit-disable"),
+            ("uv lock --check", "x=$(set +e)\nuv lock --check", "errexit-disable"),
         ],
         ids=[
             "swallow-physical-or",
@@ -4368,12 +4486,19 @@ class TestLockfileConsistencyGuard:
             "errexit-trap-double-quoted-exit-0",
             "errexit-trap-bare-true",
             "errexit-trap-function-hook",
+            "errexit-trap-multiline-function-hook",
+            "errexit-trap-compound-handler",
             "errexit-disable-set-plus-e",
             "errexit-disable-set-plus-eu",
             "errexit-disable-set-plus-o-errexit",
             "errexit-disable-inside-parentheses",
             "errexit-disable-after-and-and",
             "errexit-disable-split-by-backslash",
+            "errexit-disable-in-then-position",
+            "errexit-disable-in-do-position",
+            "errexit-disable-in-if-position",
+            "errexit-disable-after-bang",
+            "errexit-disable-in-command-substitution",
         ],
     )
     def test_a_mutated_guard_body_reddens_exactly_one_property(
@@ -4434,6 +4559,34 @@ class TestLockfileConsistencyGuard:
         assert offenders == {}, (
             f"the mutation {mutation!r} is a legitimate edit that mentions the rule, "
             f"so it must redden no property; offending properties: {offenders}"
+        )
+
+    @pytest.mark.parametrize(
+        "handler",
+        ["echo failed", "echo failed; exit 1"],
+        ids=["reports-only", "reports-then-fails"],
+    )
+    def test_a_reporting_err_handler_reddens_no_property(self, handler: str) -> None:
+        """A handler that only reports the failure masks nothing.
+
+        The rule judges the status the handler ends on, so a handler that reports
+        the failure — or reports it and then exits non-zero — must stay green;
+        only a handler whose last command returns 0 turns a stale lock into a pass.
+        """
+        anchor = "set -euo pipefail\n"
+        mutation = f"{anchor}trap '{handler}' ERR\n"
+
+        assert _REFERENCE_LOCK_GUARD.count(anchor) == 1, (
+            f"the mutation anchor {anchor!r} must occur exactly once in the reference "
+            f"body, or the row does not measure what it names; the body is: "
+            f"{_REFERENCE_LOCK_GUARD!r}"
+        )
+
+        offenders = _lockfile_guard_offenders(_REFERENCE_LOCK_GUARD.replace(anchor, mutation))
+
+        assert offenders == {}, (
+            f"the handler {handler!r} reports the failure without masking it, so it must "
+            f"redden no property; offending properties: {offenders}"
         )
 
     def test_the_guard_never_relocks_the_project(self, repo_root: Path) -> None:
