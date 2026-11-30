@@ -123,6 +123,14 @@ FOREIGN_ANALYSIS_TOOLS = ("mypy", "pyright", "flake8", "pylint", "black", "isort
 #: The workflow that carries the pull-request hygiene guards (conventions §10.1).
 PR_CHECKS_WORKFLOW = ".github/workflows/pr-checks.yml"
 
+#: The gating job whose job-level ``if:`` is an inline event filter, so a mutation
+#: of that key's spelling has a real reachability reader to trip (§10.1 G3).
+PR_TITLE_JOB_NAME = "PR title (conventional commits)"
+
+#: The gating job whose job-level ``if:`` is a ``|`` block scalar, the shape a
+#: reader must keep expanding while it learns the other key spellings.
+BRANCH_NAME_JOB_NAME = "Branch name"
+
 #: The workflow that publishes the deployable image on every push to main.
 CD_WORKFLOW = ".github/workflows/cd.yml"
 
@@ -3420,6 +3428,16 @@ class TestRequiredCheckFence:
     ``renovate/`` carve-out conventions §10.1 G2 documents is not such a filter.
     A name that resolves to no workflow or job is the second spec's failure and is
     not reported here, so a rename reddens the pin that names the missing job.
+
+    Reachability is judged through the *spelling* of the job-level key as well as
+    its value. YAML accepts whitespace before a colon and reads a quoted key as the
+    bare one, so ``if :`` and ``"if":`` carry the same condition as ``if:``; a
+    reader that matches only the tight, bare spelling reports such a job as
+    unconditional, and a one-character edit filters a required check off every pull
+    request while this class stays green. The tree's own conditions are read two
+    ways, an inline value and the ``|`` block scalar of the bot carve-out, so the
+    block scalar's joined reading is pinned too: widening the reader must not
+    change what the shipped workflows already read as.
     """
 
     def test_the_recommended_required_check_list_equals_the_g3_set(self, repo_root: Path) -> None:
@@ -3597,6 +3615,113 @@ class TestRequiredCheckFence:
             f"a job-level 'if:' of {condition!r}: expected refused={refused}, measured {refusal!r}"
         )
 
+    @pytest.mark.parametrize(
+        "condition_line",
+        [
+            "    if : github.event_name == 'push'",
+            "    \"if\": github.event_name == 'push'",
+            "    'if': github.event_name == 'push'",
+        ],
+        ids=["spaced-colon", "double-quoted-key", "single-quoted-key"],
+    )
+    def test_a_job_condition_is_read_through_every_job_key_spelling(
+        self, condition_line: str
+    ) -> None:
+        """``_job_condition`` must read the job keys its sibling reader reads.
+
+        ``_job_scalar`` reads a job-level key with ``_JOB_KEY``, which accepts
+        whitespace before the colon; ``_job_condition`` is the other job-level
+        reader and matched only the tight, bare spelling. A gating job whose
+        ``if:`` is written ``if :`` then reads as no condition at all, which is
+        exactly what the reachability spec treats as unconditional.
+        """
+        body = [condition_line, "    runs-on: ubuntu-latest"]
+
+        condition = _job_condition(body)
+
+        assert condition == "github.event_name == 'push'", (
+            "a spaced colon or a quoted key is the same YAML key as `if:`, so the reader "
+            f"must return the expression the line carries; got {condition!r}"
+        )
+
+    def test_a_spaced_job_condition_on_a_gating_job_reads_as_unreachable(
+        self, repo_root: Path, tmp_path: Path
+    ) -> None:
+        """A gating job filtered to ``push`` must not read as unconditional.
+
+        The reachability spec judges each gating job's job-level ``if:``; a reader
+        that misses the spaced spelling reports the job as unconditional, so a
+        one-character edit filters a required check off every pull request while
+        the pin stays green. The control drives the real declarations reader over a
+        copy of the shipped workflow, so it measures the reachability reading and
+        not only the helper.
+        """
+        text = _read(repo_root, PR_CHECKS_WORKFLOW)
+        gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+        spaced = _mutate_workflow(
+            text,
+            f"    name: {PR_TITLE_JOB_NAME}\n    if: github.actor != 'dependabot[bot]'",
+            f"    name: {PR_TITLE_JOB_NAME}\n    if : github.event_name == 'push'",
+        )
+        workflows = tmp_path / WORKFLOWS_DIRECTORY
+        workflows.mkdir(parents=True)
+        (workflows / "pr-checks.yml").write_text(spaced, encoding="utf-8")
+        workflow_name = _workflow_display_name(spaced)
+
+        declarations = _workflow_declarations(tmp_path)
+
+        assert workflow_name is not None, (
+            f"{PR_CHECKS_WORKFLOW} must keep its document-root `name:`"
+        )
+        assert f"{workflow_name} / {PR_TITLE_JOB_NAME}" in gating, (
+            f"{PR_TITLE_JOB_NAME} must stay a G3 gating name, or this control says nothing "
+            f"about a required check; G3 lists {gating}"
+        )
+        conditions = declarations[workflow_name].conditions[PR_TITLE_JOB_NAME]
+        assert len(conditions) == 1, (
+            f"the control declares one job of that name, measured {len(conditions)}: {conditions}"
+        )
+        refusal = _pull_request_refusal(conditions[0])
+        assert refusal is not None, (
+            "a job-level `if :` that allow-lists only `push` filters the required check off "
+            "every pull request, so the reachability reading must refuse it; the spaced key "
+            f"was read as {conditions[0]!r}, which refuses nothing"
+        )
+        assert "push" in refusal, (
+            f"the refusal must name the event the job is limited to; got {refusal!r}"
+        )
+
+    def test_a_block_scalar_job_condition_keeps_its_joined_reading(self, repo_root: Path) -> None:
+        """The ``|`` carve-out must keep the exact reading the reachability spec judges.
+
+        ``_job_condition`` expands a block scalar as well as an inline value, and
+        the ``Branch name`` carve-out is the tree's only job-level ``if:`` written
+        that way. Teaching the reader the other key spellings must not change what
+        it returns for this job, because that value is what the reachability spec
+        reads.
+        """
+        blocks = _workflow_job_blocks(_read(repo_root, PR_CHECKS_WORKFLOW))
+        carve_out = next(
+            (
+                block
+                for block in blocks.values()
+                if _workflow_job_name(block) == BRANCH_NAME_JOB_NAME
+            ),
+            None,
+        )
+
+        assert carve_out is not None, (
+            f"{PR_CHECKS_WORKFLOW} must keep the '{BRANCH_NAME_JOB_NAME}' job: its block "
+            "scalar is the only job-level `if:` in the tree written that way"
+        )
+        condition = _job_condition(carve_out)
+
+        assert condition == (
+            "github.actor != 'dependabot[bot]' && "
+            "!startsWith(github.head_ref, 'dependabot/') && "
+            "!startsWith(github.head_ref, 'renovate/')"
+        ), f"the block scalar must keep its joined reading; got {condition!r}"
+
     def test_the_check_list_is_found_when_an_example_fence_precedes_it(self) -> None:
         """A fenced example between the heading and the list is not the list."""
         document = "\n".join(
@@ -3710,6 +3835,15 @@ class TestCdImageScan:
     instead of defaulting to the job block, which declares nothing when a step
     carries the key. The two codes stay exactly
     ``cd-image-scan-continue-on-error`` and ``cd-image-scan-conditional``.
+
+    Two further shapes of the same key are pinned here. A quoted key is the bare
+    one to a YAML parser, so ``"if":`` and ``'if':`` must be read as ``if:`` — and
+    the Dockerfile probe behind a quoted key must stay accepted, so the tolerance
+    is not bought by rejecting every quoted key. A job-level key may appear once,
+    so a repeated ``if:`` has no single meaning; the conditional pin owns it in
+    either order (this class pins "false last", the earlier job-level control pins
+    "false first"), because a first-match read hides the one GitHub honours and a
+    last-match read would hide the shape the earlier control already demanded.
     """
 
     def test_the_cd_workflow_declares_the_image_build_job(self, repo_root: Path) -> None:
@@ -3923,6 +4057,101 @@ class TestCdImageScan:
             "a one-character edit that spaces the job-level colon skips the build and the "
             "scan while CD still reports green, so it must report "
             f"{_PIN_CD_SCAN_CONDITIONAL}, got: {violations}"
+        )
+
+    @pytest.mark.parametrize(
+        "quoted_condition",
+        ['"if": ${{ false }}', "'if': ${{ false }}"],
+        ids=["double-quoted-key", "single-quoted-key"],
+    )
+    def test_the_gate_rejects_a_quoted_job_condition(
+        self, repo_root: Path, quoted_condition: str
+    ) -> None:
+        """A quoted job-level key is the same YAML key as ``if:`` and must be caught.
+
+        YAML reads ``"if":`` and ``'if':`` as the key ``if``, so either spelling
+        holds the build — and with it the only vulnerability gate in ``CD`` — off a
+        push to ``main`` exactly as the tight spelling does. A reader that matches
+        only a bare key steps over the line and returns ``None``, which the pin
+        then reads as "no condition": the scan is disabled while every input pin
+        stays green.
+        """
+        disarmed = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW),
+            f"    if: {CD_IMAGE_SCAN_JOB_GUARD}",
+            f"    {quoted_condition}",
+        )
+
+        violations = _cd_image_scan_violations(disarmed)
+
+        assert _PIN_CD_SCAN_CONDITIONAL in violations, (
+            "a quoted `if:` key is valid YAML, so the build never runs and CD reports "
+            "green; it must report "
+            f"{_PIN_CD_SCAN_CONDITIONAL}, got: {violations}"
+        )
+        assert _PIN_CD_SCAN_CONTINUE_ON_ERROR not in violations, (
+            f"only the key's spelling was mutated here, got: {violations}"
+        )
+
+    def test_the_gate_accepts_the_dockerfile_guard_under_a_quoted_job_key(
+        self, repo_root: Path
+    ) -> None:
+        """Reading a quoted key must not turn the allowed guard into a violation.
+
+        The one job-level ``if:`` the build may keep is the Dockerfile probe, and
+        quoting its key changes the spelling, not the condition. A reader that
+        reports every quoted key would fail a correct workflow, so the tolerance
+        and the value read behind it are pinned together.
+        """
+        quoted = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW),
+            f"    if: {CD_IMAGE_SCAN_JOB_GUARD}",
+            f'    "if": {CD_IMAGE_SCAN_JOB_GUARD}',
+        )
+
+        violations = _cd_image_scan_violations(quoted)
+
+        assert _PIN_CD_SCAN_CONDITIONAL not in violations, (
+            "the Dockerfile probe is the only job-level `if:` the build may keep; quoting "
+            f"its key leaves that condition in force, got: {violations}"
+        )
+
+    @pytest.mark.parametrize(
+        "second_condition",
+        ["if: ${{ false }}", "if : ${{ false }}"],
+        ids=["tight-second-key", "spaced-second-key"],
+    )
+    def test_the_gate_rejects_a_repeated_job_condition(
+        self, repo_root: Path, second_condition: str
+    ) -> None:
+        """A repeated job-level ``if:`` must be reported, in either order.
+
+        YAML makes a mapping key unique and a parser keeps one of the duplicates,
+        so a job that declares ``if:`` twice has no single condition: the shape
+        GitHub runs is decided by the duplicate rule the reader does not own. A
+        first-match read returns the Dockerfile probe and treats the job as
+        conditional for the right reason, so the shape that never runs the build
+        reports nothing. Neither a first-match nor a last-match read can be
+        correct either — #75's control inserts ``if: ${{ false }}`` *before* the
+        shipped probe and must keep reporting it — so the duplicate itself is the
+        violation and this pin owns the "false last" order while that control owns
+        the other.
+        """
+        repeated = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW),
+            f"    if: {CD_IMAGE_SCAN_JOB_GUARD}",
+            f"    if: {CD_IMAGE_SCAN_JOB_GUARD}\n    {second_condition}",
+        )
+
+        violations = _cd_image_scan_violations(repeated)
+
+        assert _PIN_CD_SCAN_CONDITIONAL in violations, (
+            "a repeated job-level `if:` is malformed YAML, and the one GitHub honours is "
+            "the last: the build never runs, so it must report "
+            f"{_PIN_CD_SCAN_CONDITIONAL}, got: {violations}"
+        )
+        assert _PIN_CD_SCAN_CONTINUE_ON_ERROR not in violations, (
+            f"no continue-on-error was declared here, got: {violations}"
         )
 
     def test_the_gate_rejects_a_filesystem_scan(self, repo_root: Path) -> None:
