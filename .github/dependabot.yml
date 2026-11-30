@@ -8,9 +8,10 @@
 #    the "deps": prefix "build" -> `build(deps): …`.
 # 2. An ecosystem with no manifest is a *scheduled error*, not a no-op: pip
 #    reported "No files found in /" and docker "No Dockerfiles nor Kubernetes
-#    YAML found in /" on every run. Those blocks are commented out until the
-#    worker reimplementation lands. Uncomment when pyproject.toml / uv.lock and
-#    the Dockerfile exist — Dependabot does not re-add an ecosystem by itself.
+#    YAML found in /" on every run. Every block below now names a manifest that
+#    exists on `main` — `uv.lock` for the Python block, the root `Dockerfile`
+#    for `docker`, `.github/workflows/` for `github-actions` — so none of them
+#    can report that error.
 #
 # `pr-checks.yml` exempts `dependabot[bot]` from the branch-name and ticket
 # rules; its PR titles still satisfy the conventional-commit pattern.
@@ -19,33 +20,34 @@
 version: 2
 updates:
   # Python runtime + dev dependencies (uv lockfile lives at the repo root).
-  #
-  # - package-ecosystem: "pip"
-  #   directory: "/"
-  #   schedule:
-  #     interval: "weekly"
-  #     day: "monday"
-  #     time: "05:00"
-  #     timezone: "Etc/UTC"
-  #   open-pull-requests-limit: 5
-  #   labels:
-  #     - "dependencies"
-  #     - "python"
-  #   commit-message:
-  #     prefix: "build"
-  #     include: "scope"
-  #   groups:
-  #     # Patch/minor bumps arrive as one PR to keep the review queue short;
-  #     # majors stay individual because each one needs a real read.
-  #     python-minor-patch:
-  #       patterns: ["*"]
-  #       update-types: ["minor", "patch"]
-  #   ignore:
-  #     # CUDA-linked wheels must match the host driver, so a bot-chosen torch
-  #     # version is a broken GPU host waiting to happen. Bump deliberately.
-  #     - dependency-name: "torch"
-  #       update-types: ["version-update:semver-major", "version-update:semver-minor"]
-  #     - dependency-name: "nvidia-*"
+  # `uv` is the ecosystem GitHub documents for a uv lockfile (Dependabot's
+  # supported-ecosystems table lists `uv` as the YAML value).
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "05:00"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "python"
+    commit-message:
+      prefix: "build"
+      include: "scope"
+    groups:
+      # Patch/minor bumps arrive as one PR to keep the review queue short;
+      # majors stay individual because each one needs a real read.
+      python-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      # CUDA-linked wheels must match the host driver, so a bot-chosen torch
+      # version is a broken GPU host waiting to happen. Bump deliberately.
+      - dependency-name: "torch"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "nvidia-*"
 
   # The workflow files themselves hold production credentials.
   - package-ecosystem: "github-actions"
@@ -72,17 +74,16 @@ updates:
         update-types: ["minor", "patch"]
 
   # Base image bumps (CUDA runtime, python-slim, etc.).
-  #
-  # - package-ecosystem: "docker"
-  #   directory: "/"
-  #   schedule:
-  #     interval: "weekly"
-  #     day: "monday"
-  #     time: "05:00"
-  #     timezone: "Etc/UTC"
-  #   labels:
-  #     - "dependencies"
-  #     - "docker"
-  #   commit-message:
-  #     prefix: "build"
-  #     include: "scope"
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "05:00"
+      timezone: "Etc/UTC"
+    labels:
+      - "dependencies"
+      - "docker"
+    commit-message:
+      prefix: "build"
+      include: "scope"
