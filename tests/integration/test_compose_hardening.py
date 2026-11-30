@@ -137,6 +137,21 @@ ANCHOR_DEFINITION = re.compile(r"(?<![*&\w])&(?P<name>\w[\w-]*)(?=\s|$)(?:\s+(?P
 #: A YAML alias used as the whole written value: ``*name``.
 ALIAS_VALUE = re.compile(r"\*(?P<name>\w[\w-]*)")
 
+#: An anchor definition that writes a literal. An environment entry that aliases
+#: it commits that literal: an alias names the definition in force above it, so a
+#: later mention of the same name — a duplicate anchor or a token inside an
+#: inline comment — does not change what the entry writes.
+LITERAL_ANCHOR_DEFINITIONS = ('x-a: &tok "hunter2"',)
+
+#: The credential entries that alias the literal anchor above, with the two other
+#: credentials declared as bare interpolations so the report has no ``missing``
+#: key to explain.
+LITERAL_ANCHOR_ENTRIES = (
+    "SRH_TOKEN: *tok",
+    "MINIO_ROOT_USER: ${MINIO_ROOT_USER}",
+    "MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}",
+)
+
 #: An immutable image reference: a lowercase 64-hex digest at the end of the name.
 IMMUTABLE_IMAGE_SUFFIX = re.compile(r"@sha256:[0-9a-f]{64}$")
 
@@ -1830,6 +1845,42 @@ def test_an_alias_as_a_credential_value_is_judged_by_the_node_it_names(
 
 
 @pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param("", id="the-definition-in-force"),
+        pytest.param('x-b: &tok ""\n', id="a-later-duplicate-anchor"),
+        pytest.param(
+            'x-b: whatever  # &tok ""\n',
+            id="an-anchor-mentioned-in-a-later-inline-comment",
+        ),
+    ],
+)
+def test_an_alias_is_judged_by_the_definition_in_force(extra: str) -> None:
+    """An alias is judged by the definition in force where it is used.
+
+    The pin is about *which* ``&name`` definition decides, not about how the
+    alias entry is worded: the entry stays ``SRH_TOKEN: *tok`` and only the node
+    behind the name changes. YAML resolves an alias to the definition in force
+    above it, so a duplicate anchor further down the file, or the same token
+    mentioned inside an inline comment, must not replace the node the entry is
+    judged by. An ambiguous name has to fail closed — reported as written —
+    rather than be judged by a node compose never uses.
+    """
+    document = (
+        _compose_document_with_anchors(LITERAL_ANCHOR_DEFINITIONS, LITERAL_ANCHOR_ENTRIES) + extra
+    )
+
+    missing, offenders = _credential_report(document)
+
+    assert missing == [], f"the document must declare every credential: {missing}"
+    assert len(offenders) == 1, (
+        f"the alias must be judged by the definition in force, not the last mention: {offenders}"
+    )
+    assert "SRH_TOKEN" in offenders[0], f"the offending entry must name the key: {offenders[0]}"
+    assert "*tok" in offenders[0], f"the offending entry must quote the alias: {offenders[0]}"
+
+
+@pytest.mark.parametrize(
     ("definitions", "entry", "resolved"),
     [
         pytest.param(
@@ -1878,6 +1929,40 @@ def test_an_alias_value_resolves_in_compose_as_the_pin_judges_it(
     environment = _environment(_service(services, "redis-http"))
 
     assert environment.get("SRH_TOKEN") == resolved
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param("", id="the-definition-in-force"),
+        pytest.param('x-b: &tok ""\n', id="a-later-duplicate-anchor"),
+        pytest.param(
+            'x-b: whatever  # &tok ""\n',
+            id="an-anchor-mentioned-in-a-later-inline-comment",
+        ),
+    ],
+)
+def test_the_definition_in_force_is_the_node_compose_resolves(extra: str, tmp_path: Path) -> None:
+    """Compose resolves every one of these documents to the literal above them.
+
+    Each document carries the same alias entry, so the text pin says each is an
+    offender; this pin resolves the same document with ``docker compose config``,
+    so the verdict is anchored to what compose really does instead of to the
+    pin's own reading. A duplicate anchor below the alias and an anchor mentioned
+    inside an inline comment both leave compose resolving ``hunter2``, which is
+    the literal the entry commits.
+    """
+    document = (
+        _compose_document_with_anchors(LITERAL_ANCHOR_DEFINITIONS, LITERAL_ANCHOR_ENTRIES) + extra
+    )
+    (tmp_path / "docker-compose.yml").write_text(document, encoding="utf-8")
+
+    services = _services(_resolve_compose(tmp_path, _resolution_environment()))
+    environment = _environment(_service(services, "redis-http"))
+
+    assert environment.get("SRH_TOKEN") == "hunter2", (
+        f"compose must resolve the alias to the definition in force: got {environment!r}"
+    )
 
 
 @pytest.mark.parametrize(
