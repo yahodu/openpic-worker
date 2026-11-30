@@ -12,7 +12,8 @@ so the standard can be specified before ``src/openpic_worker`` exists:
 * U9 — the CI merge gate runs the same four commands as I2 (conventions §10.1);
 * U10 — every test module declares the layer marker of its directory (§3);
 * U11 — the lockfile guard tells a dependency edit from a config edit (§10.1 G3).
-* U11 — the secret scan runs on every head, licensed or not (§9, §10.1 G2/G3).
+* U11 — the secret scan runs on every head, licensed or not (§9, §10.1 G2/G3);
+* U12 — the agent-worktree directory stays untracked (conventions §10.2).
 
 Every guard is hermetic: it reads a file or runs a fixed command in the checkout,
 never the network, a container daemon or the wall clock beyond a duration budget.
@@ -1498,6 +1499,50 @@ class TestEnvironmentTemplate:
 
         assert malformed == [], f".env.example keys must be uppercase shell names: {malformed}"
         assert duplicates == [], f".env.example declares these keys twice: {duplicates}"
+
+
+class TestGitignore:
+    """U12 — the local agent-worktree directory stays untracked (conventions §10.2)."""
+
+    @pytest.mark.parametrize(
+        "probe",
+        (".worktrees/probe-lane/probe.txt", ".worktrees/other-lane/nested/probe.txt"),
+    )
+    def test_the_agent_worktree_directory_is_ignored(self, repo_root: Path, probe: str) -> None:
+        """A lane worktree must stay ignored, so ``git add -A`` cannot stage it.
+
+        ``--no-index`` makes the check independent of whether the directory exists
+        and of the checkout's index, so the spec measures the rule in
+        ``.gitignore`` alone instead of the state of the tree. Two lanes are probed
+        so a rule narrowed to one lane name cannot satisfy the spec.
+        """
+        command = ["git", "check-ignore", "--no-index", "-v", "--", probe]
+
+        result = subprocess.run(
+            command,
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=_SUBPROCESS_TIMEOUT_SECONDS,
+            check=False,
+        )
+
+        assert result.returncode == 0, (
+            f"{probe} must be ignored by .gitignore (conventions §10.2), else one "
+            f"'git add -A' in the shared checkout commits another agent's live "
+            f"worktree; exit={result.returncode}\nSTDOUT:\n{result.stdout}\n"
+            f"STDERR:\n{result.stderr}"
+        )
+
+        rule, _, matched = result.stdout.partition("\t")
+        source_and_line, _, pattern = rule.rpartition(":")
+        source = source_and_line.rpartition(":")[0]
+
+        assert matched.strip() == probe, (
+            f"the report must name the probed path, got {matched.strip()!r}"
+        )
+        assert source == ".gitignore", f"{probe} must be ignored by .gitignore, not by {source!r}"
+        assert ".worktrees" in pattern, f"the rule must name .worktrees, got {pattern!r}"
 
 
 class TestTypeChecker:
