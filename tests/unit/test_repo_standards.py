@@ -18,8 +18,9 @@ so the standard can be specified before ``src/openpic_worker`` exists:
 * U14 — the CD image-scan gate keeps its inputs, its digest target and its
   no-allow-list rule (§9);
 * U15 — the Dependabot update ecosystems stay switched on (§9);
-* U16 — the recommended check list equals §10.1 G3, and every gating name is a
-  real workflow and job (§10.1 G3);
+* U16 — the recommended check list equals §10.1 G3, every gating name is a
+  real workflow and job, and every gating job can report on a ``pull_request``
+  head (§10.1 G3);
 * U17 — §10.1 G2 judges the latest run of each workflow-qualified name, and that
   collapse is executed offline against the measured Dependabot rollups (§10.1 G2);
 * U18 — the secret-scan classifier is pinned on synthetic workflow text, not on
@@ -40,7 +41,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -443,6 +444,11 @@ _JOB_KEY = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_-]*)\s*:(?P<value>.*)$")
 
 #: The YAML markers that introduce a block scalar rather than an inline value.
 _BLOCK_SCALAR_MARKERS = frozenset({"|", "|-", "|+", ">", ">-", ">+"})
+
+#: One ``github.event_name`` comparison inside a job-level ``if:`` expression.
+_EVENT_NAME_COMPARISON = re.compile(
+    r"github\.event_name\s*(?P<operator>==|!=)\s*['\"]?(?P<event>[A-Za-z_][A-Za-z0-9_]*)['\"]?"
+)
 
 #: ``sha256sum`` in check mode, and the digest literal it is checked against.
 _SHA256SUM = re.compile(r"\bsha256sum\b")
@@ -855,6 +861,43 @@ def _job_scalar(body: list[str], key: str) -> str | None:
         match = _JOB_KEY.match(stripped)
         if match is not None and match.group("key") == key:
             return _strip_inline_comment(match.group("value").strip())
+    return None
+
+
+def _job_condition(body: list[str]) -> str | None:
+    """Return a job's job-level ``if:`` expression, with its block scalar expanded.
+
+    A job-level ``if:`` decides whether the job runs at all, so it is the second
+    half of a check-run's reachability. ``pr-checks.yml`` writes the bot carve-out
+    as a ``|`` block and ``security.yml`` writes the event filters inline, so both
+    shapes are folded into one expression instead of being read by shape.
+
+    Args:
+        body: Job body lines, original indentation intact.
+
+    Returns:
+        The condition with its continuation lines joined and comments removed, or
+        ``None`` when the job sets no ``if:`` at job level.
+
+    """
+    for index, line in enumerate(body):
+        if len(line) - len(line.lstrip()) != 4:
+            continue
+        match = _WORKFLOW_KEY.match(line.strip())
+        if match is None or match.group("key") != "if":
+            continue
+        value = _strip_inline_comment(match.group("value")).strip()
+        if value not in _BLOCK_SCALAR_MARKERS:
+            return value
+        continuation: list[str] = []
+        for following in body[index + 1 :]:
+            inner = following.strip()
+            if not inner:
+                continue
+            if len(following) - len(following.lstrip()) <= 4:
+                break
+            continuation.append(_strip_inline_comment(inner))
+        return " ".join(continuation)
     return None
 
 
@@ -1916,6 +1959,143 @@ def _workflow_job_names_by_workflow(repo_root: Path) -> dict[str, set[str]]:
     return declarations
 
 
+def _workflow_events(text: str) -> frozenset[str]:
+    """Return the events a workflow's document-root ``on:`` block lists.
+
+    A check-run only appears on a head that triggers its workflow, so the trigger
+    set is the first half of reachability. Only the indentation YAML guarantees is
+    used: ``on:`` at column 0 and one event key at the same next indentation, the
+    way ``_workflow_job_blocks`` reads ``jobs:``. The flow form
+    ``on: [push, pull_request]`` is read as its scalar words.
+
+    Args:
+        text: Workflow YAML as written.
+
+    Returns:
+        The event names; empty when the file declares no ``on:`` block.
+
+    """
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if not line.strip() or line.startswith((" ", "\t", "#")):
+            continue
+        match = _WORKFLOW_KEY.match(line)
+        if match is None or match.group("key") != "on":
+            continue
+        inline = _strip_inline_comment(match.group("value")).strip()
+        if inline:
+            return frozenset(re.findall(r"[A-Za-z_][A-Za-z0-9_-]*", inline))
+        events: set[str] = set()
+        event_indent: int | None = None
+        for following in lines[index + 1 :]:
+            inner = following.strip()
+            if not inner or inner.startswith("#"):
+                continue
+            indent = len(following) - len(following.lstrip(" "))
+            if indent == 0:
+                break
+            if event_indent is None:
+                event_indent = indent
+            if indent != event_indent:
+                continue
+            event = _WORKFLOW_KEY.match(inner)
+            if event is not None:
+                events.add(event.group("key"))
+        return frozenset(events)
+    return frozenset()
+
+
+@dataclass(frozen=True)
+class _WorkflowDeclaration:
+    """When one workflow's jobs can report a check-run.
+
+    Attributes:
+        events: The events named by the document-root ``on:`` block.
+        conditions: One entry per job check-run name, holding the job-level
+            ``if:`` of every job that declares that name — a tuple so two jobs
+            cannot share a name and silently hide one condition behind the other.
+
+    """
+
+    events: frozenset[str]
+    conditions: Mapping[str, tuple[str | None, ...]]
+
+
+def _workflow_declarations(repo_root: Path) -> dict[str, _WorkflowDeclaration]:
+    """Map each workflow's display name to its triggers and job conditions.
+
+    A ``<workflow> / <job>`` gating name is reachable only when the workflow runs
+    on a pull request and the job does not filter itself out, so both halves are
+    read from the same file that owns the check-run.
+
+    Args:
+        repo_root: Repository root.
+
+    Returns:
+        One entry per workflow file that declares a name; a file without a
+        document-root ``name:`` cannot own a check-run and is skipped.
+
+    """
+    directory = repo_root / WORKFLOWS_DIRECTORY
+    declarations: dict[str, _WorkflowDeclaration] = {}
+    for workflow_path in sorted([*directory.glob("*.yml"), *directory.glob("*.yaml")]):
+        text = workflow_path.read_text(encoding="utf-8")
+        workflow_name = _workflow_display_name(text)
+        if workflow_name is None:
+            continue
+        conditions: dict[str, list[str | None]] = {}
+        for block in _workflow_job_blocks(text).values():
+            job_name = _workflow_job_name(block)
+            if job_name is not None:
+                conditions.setdefault(job_name, []).append(_job_condition(block))
+        declarations[workflow_name] = _WorkflowDeclaration(
+            events=_workflow_events(text),
+            conditions={name: tuple(entries) for name, entries in conditions.items()},
+        )
+    return declarations
+
+
+def _pull_request_refusal(condition: str | None) -> str | None:
+    """Say why a job-level ``if:`` cannot report on a ``pull_request`` head.
+
+    Three shapes are in the tree and only one of them excludes a pull request: an
+    event allow-list (``== 'pull_request'``), an event denylist
+    (``!= 'pull_request'``) and a condition that never reads
+    ``github.event_name`` at all — a ``needs:`` gate or the ``dependabot[bot]`` /
+    ``renovate/`` carve-out conventions §10.1 G2 documents. A denylist of other
+    events keeps pull requests in, and any other use of ``github.event_name`` is
+    reported rather than assumed reachable, so a new shape fails closed.
+
+    Args:
+        condition: A job-level ``if:`` expression, or ``None`` when the job has none.
+
+    Returns:
+        Why the job cannot report on a pull request, or ``None`` when it can.
+
+    """
+    if condition is None:
+        return None
+    comparisons = [
+        (match.group("operator"), match.group("event"))
+        for match in _EVENT_NAME_COMPARISON.finditer(condition)
+    ]
+    allowed = sorted({event for operator, event in comparisons if operator == "=="})
+    denied = {event for operator, event in comparisons if operator == "!="}
+    reasons: list[str] = []
+    if "github.event_name" in condition and not comparisons:
+        reasons.append(
+            "its `if:` tests `github.event_name` in a shape this guard cannot read, so "
+            "pull-request reachability is unproven"
+        )
+    if "pull_request" in denied and "pull_request" not in allowed:
+        reasons.append("its `if:` excludes `pull_request`")
+    if allowed and "pull_request" not in allowed:
+        reasons.append(f"its `if:` allow-lists only {allowed} and never `pull_request`")
+    if not reasons:
+        return None
+    return f"{'; '.join(reasons)}: `{condition}`"
+
+
 def _job_scripts(block: list[str]) -> list[str]:
     """Return the shell script of every ``run:`` step inside one job.
 
@@ -1970,35 +2150,71 @@ def _gating_names(text: str) -> list[str]:
     return names
 
 
-def _fenced_block_after_heading(text: str, heading: str) -> list[str]:
-    """Return the non-empty lines of the first fenced block after ``heading``.
+def _fenced_blocks_after_heading(text: str, heading: str) -> list[list[str]]:
+    """Return every fenced block that follows ``heading``, in document order.
 
     The recommended required-check list is fenced, not prose: reading the block
     keeps a sentence that mentions a check out of the set the guard compares.
 
     Args:
         text: Markdown document as written.
-        heading: The heading line that introduces the block.
+        heading: The heading line that introduces the blocks.
 
     Returns:
-        One stripped entry per non-empty line of the block; empty when the
-        heading or its fenced block is absent.
+        One entry per block, each a list of its non-empty stripped lines; empty
+        when the heading is absent or nothing fenced follows it.
 
     """
-    lines = text.splitlines()
+    blocks: list[list[str]] = []
     heading_seen = False
-    opening: int | None = None
-    for index, line in enumerate(lines):
+    block: list[str] | None = None
+    for line in text.splitlines():
         if not heading_seen:
             heading_seen = line.strip() == heading
             continue
-        if not line.strip().startswith("```"):
+        if line.strip().startswith("```"):
+            if block is None:
+                block = []
+            else:
+                blocks.append([entry.strip() for entry in block if entry.strip()])
+                block = None
             continue
-        if opening is None:
-            opening = index
-            continue
-        entries = [entry.strip() for entry in lines[opening + 1 : index]]
-        return [entry for entry in entries if entry]
+        if block is not None:
+            block.append(line)
+    return blocks
+
+
+def _fenced_block_after_heading(
+    text: str, heading: str, *, holding: Collection[str] | None = None
+) -> list[str]:
+    """Return the fenced block after ``heading`` that names a gating check.
+
+    The heading is followed by prose, and an example fence may sit between the
+    two, so the first block after the heading is not necessarily the check list.
+    Selecting the block that holds at least one known check name reads the list
+    itself; an empty result tells the caller no block after this heading is the
+    check list, which is a different failure from a drifted list.
+
+    A caller that reads a section whose first block is the one it wants — the
+    §10.1 merge-gate command block — omits ``holding`` and gets that first block.
+
+    Args:
+        text: Markdown document as written.
+        heading: The heading line that introduces the check list.
+        holding: The check names the block must hold at least one of; ``None``
+            selects the heading's first fenced block.
+
+    Returns:
+        The chosen block's non-empty lines; empty when no block after the heading
+        names one of ``holding``, or when nothing fenced follows the heading.
+
+    """
+    blocks = _fenced_blocks_after_heading(text, heading)
+    if holding is None:
+        return blocks[0] if blocks else []
+    for block in blocks:
+        if any(entry in holding for entry in block):
+            return block
     return []
 
 
@@ -3196,20 +3412,32 @@ class TestRequiredCheckFence:
     would wait on a run that does not exist; and the two detectors share the bare
     job name ``Detect project layout``, which is why the pair is matched rather
     than the job name alone.
+
+    Existence is not reachability, so the third spec checks the runner's side. A
+    gating job that never starts on a ``pull_request`` head is the same failure —
+    the check never reports and every PR waits on it — and that is the only reason
+    ``.github/CI-CD.md`` warns against requiring ``Scorecard`` in prose. A name is
+    reachable when its workflow's ``on:`` block lists ``pull_request`` and the
+    job's own ``if:`` does not filter that event out; the ``dependabot[bot]`` /
+    ``renovate/`` carve-out conventions §10.1 G2 documents is not such a filter.
+    A name that resolves to no workflow or job is the second spec's failure and is
+    not reported here, so a rename reddens the pin that names the missing job.
     """
 
     def test_the_recommended_required_check_list_equals_the_g3_set(self, repo_root: Path) -> None:
         """The CI-CD.md fence and §10.1 G3 must list the same check-run names."""
-        fence = _fenced_block_after_heading(
-            _read(repo_root, CI_CD_DOCUMENT), REQUIRED_CHECK_HEADING
-        )
         gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+        document = _read(repo_root, CI_CD_DOCUMENT)
+        fence = _fenced_block_after_heading(document, REQUIRED_CHECK_HEADING, holding=gating)
+        blocks = _fenced_blocks_after_heading(document, REQUIRED_CHECK_HEADING)
 
+        assert gating, "docs/CONVENTIONS.md §10.1 must keep its G3 gating-name list"
         assert fence, (
             f"{CI_CD_DOCUMENT} must keep its recommended required-check list as a fenced "
-            f"block under '{REQUIRED_CHECK_HEADING}'; the guard compares the block, never prose"
+            f"block under '{REQUIRED_CHECK_HEADING}' that names at least one "
+            f"{CONVENTIONS_DOCUMENT} §10.1 G3 check; that heading introduces "
+            f"{len(blocks)} fenced block(s), none of them the check list: {blocks}"
         )
-        assert gating, "docs/CONVENTIONS.md §10.1 must keep its G3 gating-name list"
         fence_duplicates = sorted({entry for entry in fence if fence.count(entry) > 1})
         gating_duplicates = sorted({entry for entry in gating if gating.count(entry) > 1})
         assert fence_duplicates == [] and gating_duplicates == [], (
@@ -3249,6 +3477,208 @@ class TestRequiredCheckFence:
         assert unresolved == [], (
             "a G3 name no workflow job produces is a required check that can never "
             f"report and would block every merge forever; unresolved: {unresolved}"
+        )
+
+    def test_every_gating_name_is_reachable_on_a_pull_request(self, repo_root: Path) -> None:
+        """Every G3 check must be able to report on a ``pull_request`` head.
+
+        A name the workflow does not trigger on, or a job whose ``if:`` filters the
+        event out, produces no check-run on a PR head, so requiring it blocks every
+        merge forever — the failure ``.github/CI-CD.md`` records as prose.
+        """
+        gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+        declarations = _workflow_declarations(repo_root)
+
+        assert gating, "docs/CONVENTIONS.md §10.1 must keep its G3 gating-name list"
+        unreachable: list[str] = []
+        for name in gating:
+            workflow_name, _, job_name = name.partition(" / ")
+            declaration = declarations.get(workflow_name)
+            conditions = None if declaration is None else declaration.conditions.get(job_name)
+            if declaration is None or conditions is None:
+                # A name that resolves to no workflow or job is the pair spec's failure and
+                # is left to it: there is no job here whose reachability can be judged.
+                continue
+            if "pull_request" not in declaration.events:
+                unreachable.append(
+                    f"{name}: workflow '{workflow_name}' declares no `pull_request:` trigger "
+                    f"(it runs on {sorted(declaration.events)}), so the check never appears on "
+                    "a pull request — add `pull_request:` to that workflow's `on:` block"
+                )
+                continue
+            for condition in conditions:
+                refusal = _pull_request_refusal(condition)
+                if refusal is not None:
+                    unreachable.append(
+                        f"{name}: the job cannot report on a pull request because {refusal} — "
+                        "drop or narrow that `if:` so the check runs on PRs, or remove the "
+                        "name from G3 and the fence"
+                    )
+        assert unreachable == [], (
+            "a gating name whose job cannot run on a `pull_request` head is a required check "
+            f"that never reports, so every PR waits forever on it; unreachable: {unreachable}"
+        )
+
+    def test_the_documented_bot_carve_outs_do_not_read_as_unreachable(
+        self, repo_root: Path
+    ) -> None:
+        """The bot exemption is not an event filter, so it must stay reachable.
+
+        Conventions §10.1 G2 documents that a ``dependabot[bot]`` or ``renovate/``
+        head skips ``Branch name``, ``PR title (conventional commits)`` and
+        ``Env var documentation``; a stricter reading of reachability that treated
+        those ``if:`` conditions as unreachable would turn the carve-out into a red.
+        """
+        gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+        workflow_name = _workflow_display_name(_read(repo_root, PR_CHECKS_WORKFLOW))
+        assert workflow_name is not None, (
+            f"{PR_CHECKS_WORKFLOW} must declare a document-root `name:`; every check-run it "
+            "reports is prefixed with it"
+        )
+        declaration = _workflow_declarations(repo_root)[workflow_name]
+
+        carve_outs = {
+            name: condition
+            for name, conditions in declaration.conditions.items()
+            for condition in conditions
+            if condition is not None and "dependabot[bot]" in condition
+        }
+        refusals = {
+            name: _pull_request_refusal(condition) for name, condition in carve_outs.items()
+        }
+        unreachable = {name: why for name, why in refusals.items() if why is not None}
+        not_gating = sorted(
+            name for name in carve_outs if f"{workflow_name} / {name}" not in gating
+        )
+        renovate_heads = sorted(
+            name for name, condition in carve_outs.items() if "renovate/" in condition
+        )
+
+        assert carve_outs, (
+            f"{PR_CHECKS_WORKFLOW} must keep the bot carve-out conventions §10.1 G2 documents: "
+            "a bot chooses its own branch name, so the check is skipped for it instead of "
+            "demanding a rename; no job-level 'if:' exempts a bot"
+        )
+        assert unreachable == {}, (
+            "a bot carve-out exempts a head from one check; it is not an event filter, so it "
+            f"must never read as unreachable on a pull request: {unreachable}"
+        )
+        assert not_gating == [], (
+            "the carve-out exists so G2 can skip these names on a bot head; a name the "
+            f"carve-out exempts but G3 does not require excuses nothing: {not_gating}"
+        )
+        assert renovate_heads != [], (
+            "conventions §10.1 G2 exempts `renovate/` heads as well as `dependabot[bot]`; no "
+            f"carve-out in {PR_CHECKS_WORKFLOW} names a renovate head: {sorted(carve_outs)}"
+        )
+
+    @pytest.mark.parametrize(
+        ("condition", "refused"),
+        [
+            ("github.event_name == 'pull_request'", False),
+            ("github.event_name == 'pull_request' && github.actor != 'dependabot[bot]'", False),
+            ("github.event_name != 'push'", False),
+            ("needs.project.outputs.python == 'true'", False),
+            ("github.actor != 'dependabot[bot]'", False),
+            (None, False),
+            ("github.event_name != 'pull_request'", True),
+            ("github.event_name == 'push'", True),
+            ("github.event_name == 'schedule'", True),
+            ("github.event_name == 'workflow_dispatch'", True),
+            ("github.event_name == 'push' || github.event_name == 'schedule'", True),
+            ("contains(fromJSON('[\"push\"]'), github.event_name)", True),
+        ],
+    )
+    def test_a_job_condition_is_refused_only_when_it_cannot_report_on_a_pull_request(
+        self, condition: str | None, refused: bool
+    ) -> None:
+        """The rule must read an event filter, not any ``if:``."""
+        refusal = _pull_request_refusal(condition)
+
+        assert (refusal is not None) == refused, (
+            f"a job-level 'if:' of {condition!r}: expected refused={refused}, measured {refusal!r}"
+        )
+
+    def test_the_check_list_is_found_when_an_example_fence_precedes_it(self) -> None:
+        """A fenced example between the heading and the list is not the list."""
+        document = "\n".join(
+            [
+                "### Branch protection",
+                "",
+                "The list has one name per line:",
+                "",
+                "```",
+                "Alpha / Example only",
+                "```",
+                "",
+                "```",
+                "Alpha / One",
+                "Beta / Two",
+                "```",
+            ]
+        )
+        holding = ["Alpha / One", "Beta / Two"]
+
+        fence = _fenced_block_after_heading(document, "### Branch protection", holding=holding)
+
+        assert fence == holding, (
+            "the block that holds the check names is the check list; an example fence before "
+            f"it must not be compared as the list; got {fence}"
+        )
+
+    def test_a_heading_whose_blocks_hold_no_gating_name_yields_no_check_list(self) -> None:
+        """A heading that no longer introduces the list must read as a missing list."""
+        document = "\n".join(
+            [
+                "### Branch protection",
+                "",
+                "```",
+                "Alpha / Example only",
+                "```",
+            ]
+        )
+
+        fence = _fenced_block_after_heading(
+            document, "### Branch protection", holding=["Alpha / One"]
+        )
+        blocks = _fenced_blocks_after_heading(document, "### Branch protection")
+
+        assert fence == [], (
+            "no block under the heading names a G3 check, so the caller must be able to report "
+            f"a missing list instead of a drifted one; got {fence}"
+        )
+        assert blocks == [["Alpha / Example only"]], (
+            "the caller's message names the blocks it saw, so every block after the heading must "
+            f"be returned; got {blocks}"
+        )
+
+    def test_the_check_list_is_the_first_fenced_block_after_the_heading(
+        self, repo_root: Path
+    ) -> None:
+        """An example fence above the list must be named as such, not diffed as names.
+
+        Selection alone would find the list and hide the shape, so this pin holds the
+        document to its own discipline: the block that carries the check names must be
+        the one the heading introduces. An example fence inserted above the list fails
+        here, naming that block, instead of reddening the set comparison with one
+        ``only-in-fence`` entry and every real name as ``only-in-G3``.
+        """
+        gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+        blocks = _fenced_blocks_after_heading(
+            _read(repo_root, CI_CD_DOCUMENT), REQUIRED_CHECK_HEADING
+        )
+        first = blocks[0] if blocks else []
+
+        assert gating, "docs/CONVENTIONS.md §10.1 must keep its G3 gating-name list"
+        assert blocks, (
+            f"{CI_CD_DOCUMENT} must keep its recommended required-check list as a fenced block "
+            f"under '{REQUIRED_CHECK_HEADING}'"
+        )
+        assert any(entry in gating for entry in first), (
+            f"the heading's first fenced block is not the check list: it holds {first}. A "
+            "fenced example placed above the list hides it, and the list's own names are then "
+            f"reported as missing; keep '{REQUIRED_CHECK_HEADING}' immediately followed by the "
+            "list, or move the example below it"
         )
 
 
