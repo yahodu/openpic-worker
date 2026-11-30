@@ -167,6 +167,11 @@ jobs:
       - name: Sync environment
         run: uv sync --frozen
 
+      # The compose file fails closed without the variables it requires and holds
+      # no fallback credential; CI seeds the documented placeholders instead.
+      - name: Seed the compose environment
+        run: cp .env.example .env
+
       - name: Start the compose stack
         run: docker compose up -d --wait
 
