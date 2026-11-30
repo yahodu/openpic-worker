@@ -2593,6 +2593,39 @@ def _split_top_level(expression: str, operator: str) -> list[str]:
     return parts
 
 
+def _matched_paren_inner(text: str) -> str | None:
+    """Return the inside of a parenthesis pair that spans the whole text.
+
+    Only a ``(`` whose matching ``)`` is the last character wraps the whole
+    expression; peeling any other pair would join the head of one group to the
+    tail of another, so ``(A) || (B)`` stays intact and is split at its operator.
+
+    Args:
+        text: A stripped expression that may be wrapped in one parenthesis pair.
+
+    Returns:
+        The text inside the outer pair, or ``None`` when nothing wraps it all.
+
+    """
+    if not text.startswith("("):
+        return None
+    depth = 0
+    quote = ""
+    for index, char in enumerate(text):
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char in "([":
+            depth += 1
+        elif char in ")]":
+            depth -= 1
+            if depth == 0:
+                return text[1:-1].strip() if index == len(text) - 1 else None
+    return None
+
+
 def _atom_value(atom: str) -> bool | None:
     """Return a condition's constant truth value, or ``None`` when it has none.
 
@@ -2612,10 +2645,14 @@ def _atom_value(atom: str) -> bool | None:
 
     """
     text = atom.strip()
-    while text.startswith("${{") and text.find("}}") == len(text) - 2:
-        text = text[3:-2].strip()
-    while text.startswith("(") and text.endswith(")"):
-        text = text[1:-1].strip()
+    while True:
+        if text.startswith("${{") and text.find("}}") == len(text) - 2:
+            text = text[3:-2].strip()
+            continue
+        matched = _matched_paren_inner(text)
+        if matched is None:
+            break
+        text = matched
     lowered = text.lower()
     if lowered in {"true", "false"}:
         return lowered == "true"
