@@ -18,8 +18,11 @@ so the standard can be specified before ``src/openpic_worker`` exists:
 * U13 — the CD image-scan gate keeps its inputs, its digest target and its
   no-allow-list rule (§9);
 * U14 — the Dependabot update ecosystems stay switched on (§9);
-* U15 — the recommended check list equals §10.1 G3, and every gating name is a
-  real workflow and job (§10.1 G3).
+* U15 — the recommended check list equals §10.1 G3, every gating name is a
+  real workflow and job, and every gating job can report on a ``pull_request``
+  head (§10.1 G3);
+* U16 — §10.1 G2 judges the latest run of each workflow-qualified name, and that
+  collapse is executed offline against the measured Dependabot rollups (§10.1 G2).
 
 Every guard is hermetic: it reads a file or runs a fixed command in the checkout,
 never the network, a container daemon or the wall clock beyond a duration budget.
@@ -36,7 +39,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -426,8 +429,24 @@ _PIN_CD_SCAN_CONDITIONAL = "cd-image-scan-conditional"
 #: A workflow scalar or mapping key: ``name: value``, at whatever indentation.
 _WORKFLOW_KEY = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_-]*):(?P<value>.*)$")
 
+#: The indentation of a job's own keys inside the ``jobs:`` mapping.
+_JOB_KEY_INDENT = 4
+
+#: A job-level key. YAML accepts whitespace before the colon, so ``if : false`` is
+#: the same key as ``if: false``, and a job-level reader that matches only the
+#: tight spelling steps over the line — one space then disarms a job silently.
+#: ``_WORKFLOW_KEY`` stays strict for the step parser, whose assertion turns an
+#: unparseable step line into a failure rather than a silence, so only the
+#: job-level read is widened here.
+_JOB_KEY = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_-]*)\s*:(?P<value>.*)$")
+
 #: The YAML markers that introduce a block scalar rather than an inline value.
 _BLOCK_SCALAR_MARKERS = frozenset({"|", "|-", "|+", ">", ">-", ">+"})
+
+#: One ``github.event_name`` comparison inside a job-level ``if:`` expression.
+_EVENT_NAME_COMPARISON = re.compile(
+    r"github\.event_name\s*(?P<operator>==|!=)\s*['\"]?(?P<event>[A-Za-z_][A-Za-z0-9_]*)['\"]?"
+)
 
 #: ``sha256sum`` in check mode, and the digest literal it is checked against.
 _SHA256SUM = re.compile(r"\bsha256sum\b")
@@ -736,11 +755,14 @@ class _WorkflowStep:
     """One entry of a job's ``steps:`` sequence, parsed from the YAML text.
 
     Only the keys the pinned contracts read are kept: the condition, the action,
-    the command, the failure mode, the step id and its ``with:`` inputs. Step
-    names and any other key stay free, so a renamed step is not a failure here.
+    the command, the failure mode, the step id and its ``with:`` inputs. The step
+    name is kept only so an attributed violation can point a maintainer at the
+    line that carries the key; no pin compares it, so a renamed step is not a
+    failure here, and any other key stays free.
     """
 
     position: int
+    name: str | None
     condition: str | None
     uses: str | None
     run: str
@@ -816,6 +838,10 @@ def _workflow_job_body(text: str, job_id: str) -> list[str] | None:
 def _job_scalar(body: list[str], key: str) -> str | None:
     """Return a scalar the job sets at job level, comments removed.
 
+    The key is read with ``_JOB_KEY``, which accepts whitespace before the colon:
+    ``if : ${{ false }}`` is the same YAML key as ``if: ${{ false }}`` and must not
+    be read as an absent key.
+
     Args:
         body: Job body lines, original indentation intact.
         key: The job-level key to read.
@@ -828,11 +854,48 @@ def _job_scalar(body: list[str], key: str) -> str | None:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        if len(line) - len(line.lstrip()) != 4:
+        if len(line) - len(line.lstrip()) != _JOB_KEY_INDENT:
             continue
-        match = _WORKFLOW_KEY.match(stripped)
+        match = _JOB_KEY.match(stripped)
         if match is not None and match.group("key") == key:
             return _strip_inline_comment(match.group("value").strip())
+    return None
+
+
+def _job_condition(body: list[str]) -> str | None:
+    """Return a job's job-level ``if:`` expression, with its block scalar expanded.
+
+    A job-level ``if:`` decides whether the job runs at all, so it is the second
+    half of a check-run's reachability. ``pr-checks.yml`` writes the bot carve-out
+    as a ``|`` block and ``security.yml`` writes the event filters inline, so both
+    shapes are folded into one expression instead of being read by shape.
+
+    Args:
+        body: Job body lines, original indentation intact.
+
+    Returns:
+        The condition with its continuation lines joined and comments removed, or
+        ``None`` when the job sets no ``if:`` at job level.
+
+    """
+    for index, line in enumerate(body):
+        if len(line) - len(line.lstrip()) != 4:
+            continue
+        match = _WORKFLOW_KEY.match(line.strip())
+        if match is None or match.group("key") != "if":
+            continue
+        value = _strip_inline_comment(match.group("value")).strip()
+        if value not in _BLOCK_SCALAR_MARKERS:
+            return value
+        continuation: list[str] = []
+        for following in body[index + 1 :]:
+            inner = following.strip()
+            if not inner:
+                continue
+            if len(following) - len(following.lstrip()) <= 4:
+                break
+            continuation.append(_strip_inline_comment(inner))
+        return " ".join(continuation)
     return None
 
 
@@ -910,6 +973,7 @@ def _parse_step(position: int, lines: list[str]) -> _WorkflowStep:
             blocks[mode].append(stripped)
     return _WorkflowStep(
         position=position,
+        name=scalars.get("name"),
         condition=scalars.get("if"),
         uses=scalars.get("uses"),
         run="\n".join(command_lines).strip(),
@@ -1311,16 +1375,96 @@ def _secret_scan_violations(text: str) -> dict[str, str]:
     return violations
 
 
-def _cd_image_scan_disarm_violations(scan: _WorkflowStep, body: list[str]) -> dict[str, str]:
+def _continue_on_error_step(steps: list[_WorkflowStep]) -> _WorkflowStep | None:
+    """Return the first step of the job that declares ``continue-on-error``.
+
+    Args:
+        steps: The job's parsed steps, in file order.
+
+    Returns:
+        The first step carrying the key, or ``None`` when no step declares one.
+
+    """
+    return next((step for step in steps if step.continue_on_error is not None), None)
+
+
+def _step_absorber_detail(step: _WorkflowStep) -> str:
+    """Describe a step-level ``continue-on-error`` and name the step carrying it.
+
+    A key on a step other than the scanner still fails the pin: the check-run of
+    this job has to redden on any failing step, and the key the scan must not
+    carry is the same key. The detail names that step, so a maintainer is sent to
+    the line that declares the key rather than to the job block, which declares
+    nothing in this shape.
+
+    Args:
+        step: The step that declares the key.
+
+    Returns:
+        The violation detail for the offending step.
+
+    """
+    label = f"step {step.position + 1}"
+    if step.name is not None:
+        label = f"{label} (`{step.name}`)"
+    return (
+        f"{label} declares continue-on-error: the scan step itself declares none, but a "
+        "step of the gating job that may fail without reddening its check-run carries the "
+        "same key one edit away from covering the scan; it declares "
+        f"{step.continue_on_error!r}"
+    )
+
+
+def _continue_on_error_detail(steps: list[_WorkflowStep], body: list[str]) -> str:
+    """Describe the ``continue-on-error`` the gating job declares, at its own level.
+
+    The reader that detects the key matches it at any indentation, so nothing the
+    job declares can go unreported; this function decides only where to point the
+    maintainer. A key at the job's own indentation is a job-level key, a key a
+    step carries is that step's, and anything else is reported without a pointer
+    rather than as a job-level key it is not.
+
+    Args:
+        steps: The job's parsed steps, in file order.
+        body: The job body lines, original indentation intact.
+
+    Returns:
+        The violation detail.
+
+    """
+    job_value = _job_scalar(body, "continue-on-error")
+    if job_value is not None:
+        return (
+            f"the {CD_IMAGE_SCAN_JOB_ID} job must not declare continue-on-error: a "
+            "fixable CRITICAL/HIGH has to redden the gating check-run, and a job-level "
+            "key absorbs the failing step just as a step-level one does; the job block "
+            f"declares {job_value!r}"
+        )
+    absorber = _continue_on_error_step(steps)
+    if absorber is not None:
+        return _step_absorber_detail(absorber)
+    return (
+        "a continue-on-error key sits inside the gating job on a line this pin cannot "
+        "attribute to the job or to one of its steps: the key must not appear anywhere "
+        "inside the gating job"
+    )
+
+
+def _cd_image_scan_disarm_violations(
+    scan: _WorkflowStep, steps: list[_WorkflowStep], body: list[str]
+) -> dict[str, str]:
     """Report every way the scan step or its job is disarmed rather than failing.
 
     The pinned inputs say what the scan does; these two channels decide whether the
     step runs and whether its failure counts. A ``continue-on-error`` on either
     level, or an ``if:`` on either that can be false, keeps every input exactly as
-    pinned and still reports ``CD`` green on a fixable finding.
+    pinned and still reports ``CD`` green on a fixable finding. Each detail names
+    the level the offending key sits at, because that level is where a maintainer
+    has to look.
 
     Args:
         scan: The parsed scanner step.
+        steps: The job's parsed steps, so a key on another step can be attributed.
         body: The job body lines, so the job-level keys can be read.
 
     Returns:
@@ -1337,12 +1481,7 @@ def _cd_image_scan_disarm_violations(scan: _WorkflowStep, body: list[str]) -> di
             f"{scan.continue_on_error!r}"
         )
     elif _job_accepts_failure(body):
-        violations[_PIN_CD_SCAN_CONTINUE_ON_ERROR] = (
-            f"the {CD_IMAGE_SCAN_JOB_ID} job must not declare continue-on-error: a "
-            "fixable CRITICAL/HIGH has to redden the gating check-run, and a job-level "
-            "key absorbs the failing step just as a step-level one does; the job block "
-            "declares one"
-        )
+        violations[_PIN_CD_SCAN_CONTINUE_ON_ERROR] = _continue_on_error_detail(steps, body)
     if scan.condition is not None and _condition_expression(scan.condition) != "true":
         violations[_PIN_CD_SCAN_CONDITIONAL] = (
             "the scan step must run unconditionally (no `if:`, or `if: true`): a "
@@ -1407,7 +1546,7 @@ def _cd_image_scan_violations(text: str) -> dict[str, str]:
     scan = scans[0]
     inputs = scan.with_inputs
     violations: dict[str, str] = {}
-    violations.update(_cd_image_scan_disarm_violations(scan, body))
+    violations.update(_cd_image_scan_disarm_violations(scan, steps, body))
     uses = scan.uses or ""
     if _CD_IMAGE_SCAN_ACTION_SHA.fullmatch(uses) is None:
         violations[_PIN_CD_SCAN_ACTION_NOT_SHA_PINNED] = (
@@ -1818,6 +1957,143 @@ def _workflow_job_names_by_workflow(repo_root: Path) -> dict[str, set[str]]:
     return declarations
 
 
+def _workflow_events(text: str) -> frozenset[str]:
+    """Return the events a workflow's document-root ``on:`` block lists.
+
+    A check-run only appears on a head that triggers its workflow, so the trigger
+    set is the first half of reachability. Only the indentation YAML guarantees is
+    used: ``on:`` at column 0 and one event key at the same next indentation, the
+    way ``_workflow_job_blocks`` reads ``jobs:``. The flow form
+    ``on: [push, pull_request]`` is read as its scalar words.
+
+    Args:
+        text: Workflow YAML as written.
+
+    Returns:
+        The event names; empty when the file declares no ``on:`` block.
+
+    """
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if not line.strip() or line.startswith((" ", "\t", "#")):
+            continue
+        match = _WORKFLOW_KEY.match(line)
+        if match is None or match.group("key") != "on":
+            continue
+        inline = _strip_inline_comment(match.group("value")).strip()
+        if inline:
+            return frozenset(re.findall(r"[A-Za-z_][A-Za-z0-9_-]*", inline))
+        events: set[str] = set()
+        event_indent: int | None = None
+        for following in lines[index + 1 :]:
+            inner = following.strip()
+            if not inner or inner.startswith("#"):
+                continue
+            indent = len(following) - len(following.lstrip(" "))
+            if indent == 0:
+                break
+            if event_indent is None:
+                event_indent = indent
+            if indent != event_indent:
+                continue
+            event = _WORKFLOW_KEY.match(inner)
+            if event is not None:
+                events.add(event.group("key"))
+        return frozenset(events)
+    return frozenset()
+
+
+@dataclass(frozen=True)
+class _WorkflowDeclaration:
+    """When one workflow's jobs can report a check-run.
+
+    Attributes:
+        events: The events named by the document-root ``on:`` block.
+        conditions: One entry per job check-run name, holding the job-level
+            ``if:`` of every job that declares that name — a tuple so two jobs
+            cannot share a name and silently hide one condition behind the other.
+
+    """
+
+    events: frozenset[str]
+    conditions: Mapping[str, tuple[str | None, ...]]
+
+
+def _workflow_declarations(repo_root: Path) -> dict[str, _WorkflowDeclaration]:
+    """Map each workflow's display name to its triggers and job conditions.
+
+    A ``<workflow> / <job>`` gating name is reachable only when the workflow runs
+    on a pull request and the job does not filter itself out, so both halves are
+    read from the same file that owns the check-run.
+
+    Args:
+        repo_root: Repository root.
+
+    Returns:
+        One entry per workflow file that declares a name; a file without a
+        document-root ``name:`` cannot own a check-run and is skipped.
+
+    """
+    directory = repo_root / WORKFLOWS_DIRECTORY
+    declarations: dict[str, _WorkflowDeclaration] = {}
+    for workflow_path in sorted([*directory.glob("*.yml"), *directory.glob("*.yaml")]):
+        text = workflow_path.read_text(encoding="utf-8")
+        workflow_name = _workflow_display_name(text)
+        if workflow_name is None:
+            continue
+        conditions: dict[str, list[str | None]] = {}
+        for block in _workflow_job_blocks(text).values():
+            job_name = _workflow_job_name(block)
+            if job_name is not None:
+                conditions.setdefault(job_name, []).append(_job_condition(block))
+        declarations[workflow_name] = _WorkflowDeclaration(
+            events=_workflow_events(text),
+            conditions={name: tuple(entries) for name, entries in conditions.items()},
+        )
+    return declarations
+
+
+def _pull_request_refusal(condition: str | None) -> str | None:
+    """Say why a job-level ``if:`` cannot report on a ``pull_request`` head.
+
+    Three shapes are in the tree and only one of them excludes a pull request: an
+    event allow-list (``== 'pull_request'``), an event denylist
+    (``!= 'pull_request'``) and a condition that never reads
+    ``github.event_name`` at all — a ``needs:`` gate or the ``dependabot[bot]`` /
+    ``renovate/`` carve-out conventions §10.1 G2 documents. A denylist of other
+    events keeps pull requests in, and any other use of ``github.event_name`` is
+    reported rather than assumed reachable, so a new shape fails closed.
+
+    Args:
+        condition: A job-level ``if:`` expression, or ``None`` when the job has none.
+
+    Returns:
+        Why the job cannot report on a pull request, or ``None`` when it can.
+
+    """
+    if condition is None:
+        return None
+    comparisons = [
+        (match.group("operator"), match.group("event"))
+        for match in _EVENT_NAME_COMPARISON.finditer(condition)
+    ]
+    allowed = sorted({event for operator, event in comparisons if operator == "=="})
+    denied = {event for operator, event in comparisons if operator == "!="}
+    reasons: list[str] = []
+    if "github.event_name" in condition and not comparisons:
+        reasons.append(
+            "its `if:` tests `github.event_name` in a shape this guard cannot read, so "
+            "pull-request reachability is unproven"
+        )
+    if "pull_request" in denied and "pull_request" not in allowed:
+        reasons.append("its `if:` excludes `pull_request`")
+    if allowed and "pull_request" not in allowed:
+        reasons.append(f"its `if:` allow-lists only {allowed} and never `pull_request`")
+    if not reasons:
+        return None
+    return f"{'; '.join(reasons)}: `{condition}`"
+
+
 def _job_scripts(block: list[str]) -> list[str]:
     """Return the shell script of every ``run:`` step inside one job.
 
@@ -1872,35 +2148,71 @@ def _gating_names(text: str) -> list[str]:
     return names
 
 
-def _fenced_block_after_heading(text: str, heading: str) -> list[str]:
-    """Return the non-empty lines of the first fenced block after ``heading``.
+def _fenced_blocks_after_heading(text: str, heading: str) -> list[list[str]]:
+    """Return every fenced block that follows ``heading``, in document order.
 
     The recommended required-check list is fenced, not prose: reading the block
     keeps a sentence that mentions a check out of the set the guard compares.
 
     Args:
         text: Markdown document as written.
-        heading: The heading line that introduces the block.
+        heading: The heading line that introduces the blocks.
 
     Returns:
-        One stripped entry per non-empty line of the block; empty when the
-        heading or its fenced block is absent.
+        One entry per block, each a list of its non-empty stripped lines; empty
+        when the heading is absent or nothing fenced follows it.
 
     """
-    lines = text.splitlines()
+    blocks: list[list[str]] = []
     heading_seen = False
-    opening: int | None = None
-    for index, line in enumerate(lines):
+    block: list[str] | None = None
+    for line in text.splitlines():
         if not heading_seen:
             heading_seen = line.strip() == heading
             continue
-        if not line.strip().startswith("```"):
+        if line.strip().startswith("```"):
+            if block is None:
+                block = []
+            else:
+                blocks.append([entry.strip() for entry in block if entry.strip()])
+                block = None
             continue
-        if opening is None:
-            opening = index
-            continue
-        entries = [entry.strip() for entry in lines[opening + 1 : index]]
-        return [entry for entry in entries if entry]
+        if block is not None:
+            block.append(line)
+    return blocks
+
+
+def _fenced_block_after_heading(
+    text: str, heading: str, *, holding: Collection[str] | None = None
+) -> list[str]:
+    """Return the fenced block after ``heading`` that names a gating check.
+
+    The heading is followed by prose, and an example fence may sit between the
+    two, so the first block after the heading is not necessarily the check list.
+    Selecting the block that holds at least one known check name reads the list
+    itself; an empty result tells the caller no block after this heading is the
+    check list, which is a different failure from a drifted list.
+
+    A caller that reads a section whose first block is the one it wants — the
+    §10.1 merge-gate command block — omits ``holding`` and gets that first block.
+
+    Args:
+        text: Markdown document as written.
+        heading: The heading line that introduces the check list.
+        holding: The check names the block must hold at least one of; ``None``
+            selects the heading's first fenced block.
+
+    Returns:
+        The chosen block's non-empty lines; empty when no block after the heading
+        names one of ``holding``, or when nothing fenced follows the heading.
+
+    """
+    blocks = _fenced_blocks_after_heading(text, heading)
+    if holding is None:
+        return blocks[0] if blocks else []
+    for block in blocks:
+        if any(entry in holding for entry in block):
+            return block
     return []
 
 
@@ -3098,20 +3410,32 @@ class TestRequiredCheckFence:
     would wait on a run that does not exist; and the two detectors share the bare
     job name ``Detect project layout``, which is why the pair is matched rather
     than the job name alone.
+
+    Existence is not reachability, so the third spec checks the runner's side. A
+    gating job that never starts on a ``pull_request`` head is the same failure —
+    the check never reports and every PR waits on it — and that is the only reason
+    ``.github/CI-CD.md`` warns against requiring ``Scorecard`` in prose. A name is
+    reachable when its workflow's ``on:`` block lists ``pull_request`` and the
+    job's own ``if:`` does not filter that event out; the ``dependabot[bot]`` /
+    ``renovate/`` carve-out conventions §10.1 G2 documents is not such a filter.
+    A name that resolves to no workflow or job is the second spec's failure and is
+    not reported here, so a rename reddens the pin that names the missing job.
     """
 
     def test_the_recommended_required_check_list_equals_the_g3_set(self, repo_root: Path) -> None:
         """The CI-CD.md fence and §10.1 G3 must list the same check-run names."""
-        fence = _fenced_block_after_heading(
-            _read(repo_root, CI_CD_DOCUMENT), REQUIRED_CHECK_HEADING
-        )
         gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+        document = _read(repo_root, CI_CD_DOCUMENT)
+        fence = _fenced_block_after_heading(document, REQUIRED_CHECK_HEADING, holding=gating)
+        blocks = _fenced_blocks_after_heading(document, REQUIRED_CHECK_HEADING)
 
+        assert gating, "docs/CONVENTIONS.md §10.1 must keep its G3 gating-name list"
         assert fence, (
             f"{CI_CD_DOCUMENT} must keep its recommended required-check list as a fenced "
-            f"block under '{REQUIRED_CHECK_HEADING}'; the guard compares the block, never prose"
+            f"block under '{REQUIRED_CHECK_HEADING}' that names at least one "
+            f"{CONVENTIONS_DOCUMENT} §10.1 G3 check; that heading introduces "
+            f"{len(blocks)} fenced block(s), none of them the check list: {blocks}"
         )
-        assert gating, "docs/CONVENTIONS.md §10.1 must keep its G3 gating-name list"
         fence_duplicates = sorted({entry for entry in fence if fence.count(entry) > 1})
         gating_duplicates = sorted({entry for entry in gating if gating.count(entry) > 1})
         assert fence_duplicates == [] and gating_duplicates == [], (
@@ -3153,6 +3477,208 @@ class TestRequiredCheckFence:
             f"report and would block every merge forever; unresolved: {unresolved}"
         )
 
+    def test_every_gating_name_is_reachable_on_a_pull_request(self, repo_root: Path) -> None:
+        """Every G3 check must be able to report on a ``pull_request`` head.
+
+        A name the workflow does not trigger on, or a job whose ``if:`` filters the
+        event out, produces no check-run on a PR head, so requiring it blocks every
+        merge forever — the failure ``.github/CI-CD.md`` records as prose.
+        """
+        gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+        declarations = _workflow_declarations(repo_root)
+
+        assert gating, "docs/CONVENTIONS.md §10.1 must keep its G3 gating-name list"
+        unreachable: list[str] = []
+        for name in gating:
+            workflow_name, _, job_name = name.partition(" / ")
+            declaration = declarations.get(workflow_name)
+            conditions = None if declaration is None else declaration.conditions.get(job_name)
+            if declaration is None or conditions is None:
+                # A name that resolves to no workflow or job is the pair spec's failure and
+                # is left to it: there is no job here whose reachability can be judged.
+                continue
+            if "pull_request" not in declaration.events:
+                unreachable.append(
+                    f"{name}: workflow '{workflow_name}' declares no `pull_request:` trigger "
+                    f"(it runs on {sorted(declaration.events)}), so the check never appears on "
+                    "a pull request — add `pull_request:` to that workflow's `on:` block"
+                )
+                continue
+            for condition in conditions:
+                refusal = _pull_request_refusal(condition)
+                if refusal is not None:
+                    unreachable.append(
+                        f"{name}: the job cannot report on a pull request because {refusal} — "
+                        "drop or narrow that `if:` so the check runs on PRs, or remove the "
+                        "name from G3 and the fence"
+                    )
+        assert unreachable == [], (
+            "a gating name whose job cannot run on a `pull_request` head is a required check "
+            f"that never reports, so every PR waits forever on it; unreachable: {unreachable}"
+        )
+
+    def test_the_documented_bot_carve_outs_do_not_read_as_unreachable(
+        self, repo_root: Path
+    ) -> None:
+        """The bot exemption is not an event filter, so it must stay reachable.
+
+        Conventions §10.1 G2 documents that a ``dependabot[bot]`` or ``renovate/``
+        head skips ``Branch name``, ``PR title (conventional commits)`` and
+        ``Env var documentation``; a stricter reading of reachability that treated
+        those ``if:`` conditions as unreachable would turn the carve-out into a red.
+        """
+        gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+        workflow_name = _workflow_display_name(_read(repo_root, PR_CHECKS_WORKFLOW))
+        assert workflow_name is not None, (
+            f"{PR_CHECKS_WORKFLOW} must declare a document-root `name:`; every check-run it "
+            "reports is prefixed with it"
+        )
+        declaration = _workflow_declarations(repo_root)[workflow_name]
+
+        carve_outs = {
+            name: condition
+            for name, conditions in declaration.conditions.items()
+            for condition in conditions
+            if condition is not None and "dependabot[bot]" in condition
+        }
+        refusals = {
+            name: _pull_request_refusal(condition) for name, condition in carve_outs.items()
+        }
+        unreachable = {name: why for name, why in refusals.items() if why is not None}
+        not_gating = sorted(
+            name for name in carve_outs if f"{workflow_name} / {name}" not in gating
+        )
+        renovate_heads = sorted(
+            name for name, condition in carve_outs.items() if "renovate/" in condition
+        )
+
+        assert carve_outs, (
+            f"{PR_CHECKS_WORKFLOW} must keep the bot carve-out conventions §10.1 G2 documents: "
+            "a bot chooses its own branch name, so the check is skipped for it instead of "
+            "demanding a rename; no job-level 'if:' exempts a bot"
+        )
+        assert unreachable == {}, (
+            "a bot carve-out exempts a head from one check; it is not an event filter, so it "
+            f"must never read as unreachable on a pull request: {unreachable}"
+        )
+        assert not_gating == [], (
+            "the carve-out exists so G2 can skip these names on a bot head; a name the "
+            f"carve-out exempts but G3 does not require excuses nothing: {not_gating}"
+        )
+        assert renovate_heads != [], (
+            "conventions §10.1 G2 exempts `renovate/` heads as well as `dependabot[bot]`; no "
+            f"carve-out in {PR_CHECKS_WORKFLOW} names a renovate head: {sorted(carve_outs)}"
+        )
+
+    @pytest.mark.parametrize(
+        ("condition", "refused"),
+        [
+            ("github.event_name == 'pull_request'", False),
+            ("github.event_name == 'pull_request' && github.actor != 'dependabot[bot]'", False),
+            ("github.event_name != 'push'", False),
+            ("needs.project.outputs.python == 'true'", False),
+            ("github.actor != 'dependabot[bot]'", False),
+            (None, False),
+            ("github.event_name != 'pull_request'", True),
+            ("github.event_name == 'push'", True),
+            ("github.event_name == 'schedule'", True),
+            ("github.event_name == 'workflow_dispatch'", True),
+            ("github.event_name == 'push' || github.event_name == 'schedule'", True),
+            ("contains(fromJSON('[\"push\"]'), github.event_name)", True),
+        ],
+    )
+    def test_a_job_condition_is_refused_only_when_it_cannot_report_on_a_pull_request(
+        self, condition: str | None, refused: bool
+    ) -> None:
+        """The rule must read an event filter, not any ``if:``."""
+        refusal = _pull_request_refusal(condition)
+
+        assert (refusal is not None) == refused, (
+            f"a job-level 'if:' of {condition!r}: expected refused={refused}, measured {refusal!r}"
+        )
+
+    def test_the_check_list_is_found_when_an_example_fence_precedes_it(self) -> None:
+        """A fenced example between the heading and the list is not the list."""
+        document = "\n".join(
+            [
+                "### Branch protection",
+                "",
+                "The list has one name per line:",
+                "",
+                "```",
+                "Alpha / Example only",
+                "```",
+                "",
+                "```",
+                "Alpha / One",
+                "Beta / Two",
+                "```",
+            ]
+        )
+        holding = ["Alpha / One", "Beta / Two"]
+
+        fence = _fenced_block_after_heading(document, "### Branch protection", holding=holding)
+
+        assert fence == holding, (
+            "the block that holds the check names is the check list; an example fence before "
+            f"it must not be compared as the list; got {fence}"
+        )
+
+    def test_a_heading_whose_blocks_hold_no_gating_name_yields_no_check_list(self) -> None:
+        """A heading that no longer introduces the list must read as a missing list."""
+        document = "\n".join(
+            [
+                "### Branch protection",
+                "",
+                "```",
+                "Alpha / Example only",
+                "```",
+            ]
+        )
+
+        fence = _fenced_block_after_heading(
+            document, "### Branch protection", holding=["Alpha / One"]
+        )
+        blocks = _fenced_blocks_after_heading(document, "### Branch protection")
+
+        assert fence == [], (
+            "no block under the heading names a G3 check, so the caller must be able to report "
+            f"a missing list instead of a drifted one; got {fence}"
+        )
+        assert blocks == [["Alpha / Example only"]], (
+            "the caller's message names the blocks it saw, so every block after the heading must "
+            f"be returned; got {blocks}"
+        )
+
+    def test_the_check_list_is_the_first_fenced_block_after_the_heading(
+        self, repo_root: Path
+    ) -> None:
+        """An example fence above the list must be named as such, not diffed as names.
+
+        Selection alone would find the list and hide the shape, so this pin holds the
+        document to its own discipline: the block that carries the check names must be
+        the one the heading introduces. An example fence inserted above the list fails
+        here, naming that block, instead of reddening the set comparison with one
+        ``only-in-fence`` entry and every real name as ``only-in-G3``.
+        """
+        gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+        blocks = _fenced_blocks_after_heading(
+            _read(repo_root, CI_CD_DOCUMENT), REQUIRED_CHECK_HEADING
+        )
+        first = blocks[0] if blocks else []
+
+        assert gating, "docs/CONVENTIONS.md §10.1 must keep its G3 gating-name list"
+        assert blocks, (
+            f"{CI_CD_DOCUMENT} must keep its recommended required-check list as a fenced block "
+            f"under '{REQUIRED_CHECK_HEADING}'"
+        )
+        assert any(entry in gating for entry in first), (
+            f"the heading's first fenced block is not the check list: it holds {first}. A "
+            "fenced example placed above the list hides it, and the list's own names are then "
+            f"reported as missing; keep '{REQUIRED_CHECK_HEADING}' immediately followed by the "
+            "list, or move the example below it"
+        )
+
 
 class TestCdImageScan:
     """U13 — the CD image scan stays armed, scoped and traceable to the digest.
@@ -3175,6 +3701,15 @@ class TestCdImageScan:
     channels are pinned here, and the two input properties that had a live pin but
     no control (``scan-type`` and the shipped ignore file) plus the step count now
     have one.
+
+    Both channels are also pinned by the *shape* of the key, not only by its
+    spelling. YAML accepts whitespace before the colon, so a job-level
+    ``if : ${{ false }}`` is the same key as ``if:`` and has to be read as one; and
+    because a single code covers every level, its detail has to name the line that
+    carries ``continue-on-error`` — the job block, the scan step or another step —
+    instead of defaulting to the job block, which declares nothing when a step
+    carries the key. The two codes stay exactly
+    ``cd-image-scan-continue-on-error`` and ``cd-image-scan-conditional``.
     """
 
     def test_the_cd_workflow_declares_the_image_build_job(self, repo_root: Path) -> None:
@@ -3313,6 +3848,41 @@ class TestCdImageScan:
             f"step-level one does, so it must report {_PIN_CD_SCAN_CONTINUE_ON_ERROR}, "
             f"got: {violations}"
         )
+        assert CD_IMAGE_SCAN_JOB_ID in violations[_PIN_CD_SCAN_CONTINUE_ON_ERROR], (
+            "the job block is the line that declares the key in this mutation, so the detail "
+            "must blame the job block rather than a step: the message is what sends a "
+            f"maintainer to the offending line, got: {violations}"
+        )
+
+    def test_the_gate_names_the_step_that_absorbs_its_own_failure(self, repo_root: Path) -> None:
+        """``continue-on-error`` on a non-scan step must be blamed on that step.
+
+        The gating job may not absorb a failure at any level, so the key still fails
+        its pin when a step other than the scanner carries it. The detail is the only
+        pointer a maintainer gets, and this mutation leaves the job block declaring
+        nothing: wording that blames the job block sends the reader to a line that
+        does not carry the key.
+        """
+        anchor = "      - name: Set up Buildx\n"
+        absorbing = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW), anchor, anchor + "        continue-on-error: true\n"
+        )
+
+        violations = _cd_image_scan_violations(absorbing)
+
+        assert _PIN_CD_SCAN_CONTINUE_ON_ERROR in violations, (
+            "a step-level continue-on-error still fails this pin, so it must report "
+            f"{_PIN_CD_SCAN_CONTINUE_ON_ERROR}, got: {violations}"
+        )
+        detail = violations[_PIN_CD_SCAN_CONTINUE_ON_ERROR]
+        assert "Set up Buildx" in detail, (
+            "the detail must name the step that declares continue-on-error, so a maintainer "
+            f"is pointed at the line that absorbs the failure; got: {detail!r}"
+        )
+        assert CD_IMAGE_SCAN_JOB_ID not in detail, (
+            "the job block declares no continue-on-error in this mutation, so the detail "
+            f"must not blame the {CD_IMAGE_SCAN_JOB_ID} job; got: {detail!r}"
+        )
 
     def test_the_gate_rejects_a_job_level_condition(self, repo_root: Path) -> None:
         """A job-level ``if:`` that can be false must report the conditional pin."""
@@ -3327,6 +3897,32 @@ class TestCdImageScan:
             "a job condition that can be false skips the build and the scan while CD "
             f"reports green, so it must report {_PIN_CD_SCAN_CONDITIONAL}, "
             f"got: {violations}"
+        )
+
+    def test_the_gate_rejects_a_job_condition_with_a_space_before_the_colon(
+        self, repo_root: Path
+    ) -> None:
+        """``if : ${{ false }}`` is the same YAML key as ``if:`` and must be caught.
+
+        YAML accepts whitespace before the colon, so a job-level ``if : ${{ false }}``
+        holds the build — and with it the only vulnerability gate in ``CD`` — off a
+        push to ``main`` exactly as the tight spelling does. A job-level reader that
+        only matches the tight spelling steps over the line and reports nothing,
+        while the mirrored job-level ``continue-on-error :`` and the step-level
+        spellings do fail closed.
+        """
+        spaced = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW),
+            f"    if: {CD_IMAGE_SCAN_JOB_GUARD}",
+            "    if : ${{ false }}",
+        )
+
+        violations = _cd_image_scan_violations(spaced)
+
+        assert _PIN_CD_SCAN_CONDITIONAL in violations, (
+            "a one-character edit that spaces the job-level colon skips the build and the "
+            "scan while CD still reports green, so it must report "
+            f"{_PIN_CD_SCAN_CONDITIONAL}, got: {violations}"
         )
 
     def test_the_gate_rejects_a_filesystem_scan(self, repo_root: Path) -> None:
@@ -4284,4 +4880,579 @@ class TestDependabotUpdateEcosystems:
         assert found, (
             "a note that tells the next maintainer to re-enable an ecosystem must be "
             "reported, else the ban is vacuous and the drift can return"
+        )
+
+
+#: The heading of conventions §10.1, whose first fenced block is the gate command
+#: block. G2's collapse is one statement of that block and is pinned in place.
+MERGE_GATE_HEADING = "### 10.1 The merge gate"
+
+#: The line that opens the G2 bullet, and the line that ends it.
+G2_BULLET_MARKER = "- **G2**"
+G3_BULLET_MARKER = "- **G3**"
+
+#: The workflow that fires on both ``opened`` and ``labeled``, so a bot PR spends
+#: two runs of the same names and ``cancel-in-progress`` kills the first.
+PR_CHECKS_WORKFLOW_NAME = "PR Checks"
+
+#: The two ``PR Checks`` jobs the cancelled run leaves ``COMPLETED/CANCELLED``.
+PR_SIZE_JOB_NAME = "PR size"
+
+#: Those two names as G3 spells them, the keys G2's collapse must judge.
+PR_CHECKS_GATING_NAMES = (
+    f"{PR_CHECKS_WORKFLOW_NAME} / {PR_SIZE_JOB_NAME}",
+    LOCKFILE_GATING_NAME,
+)
+
+#: ``startedAt`` of the two runs on the measured heads: one second apart, so the
+#: order never depends on the tie-break. The ids are the measured ones from PR
+#: #48 head ``c508e36``; PR #17 head ``0dbb5b5`` carries the same pair.
+EARLIER_RUN_STARTED_AT = "2026-11-30T16:52:33Z"
+LATER_RUN_STARTED_AT = "2026-11-30T16:52:41Z"
+PR_SIZE_CANCELLED_RUN_ID = 142017891698
+LOCKFILE_CANCELLED_RUN_ID = 142017892164
+PR_SIZE_SURVIVING_RUN_ID = 142017922151
+LOCKFILE_SURVIVING_RUN_ID = 142017921509
+
+#: The two ``Detect project layout`` jobs share the bare job name and started in
+#: the same second on PR #65 head ``e0405f6``; they differ by workflow only.
+DETECT_LAYOUT_STARTED_AT = "2026-11-30T17:49:48Z"
+DETECT_LAYOUT_GATING_NAMES = (
+    "CI / Detect project layout",
+    "CodeQL / Detect project layout",
+)
+
+
+@dataclass(frozen=True)
+class _CheckRun:
+    """One entry of a head's ``statusCheckRollup``, as ``gh`` reports it.
+
+    Only the keys §10.1 G2 reads are kept. ``workflow`` is empty for a
+    ``StatusContext``, which carries no ``workflowName`` and is therefore keyed on
+    its bare ``name`` — the spelling G2 documents.
+    """
+
+    workflow: str
+    name: str
+    status: str
+    conclusion: str | None
+    started_at: str
+    run_id: int
+
+    def rollup_entry(self) -> dict[str, object]:
+        """Return the entry in the shape ``gh pr view --json statusCheckRollup`` writes.
+
+        Returns:
+            One rollup entry, with the camelCase keys the command block reads.
+
+        """
+        entry: dict[str, object] = {
+            "name": self.name,
+            "status": self.status,
+            "conclusion": self.conclusion,
+            "startedAt": self.started_at,
+            "id": self.run_id,
+        }
+        if self.workflow:
+            entry["workflowName"] = self.workflow
+        return entry
+
+
+def _rollup_text(entry: Mapping[str, object], key: str) -> str:
+    """Return a string field of a rollup entry, or ``""`` when it is absent or null.
+
+    Args:
+        entry: One ``statusCheckRollup`` entry.
+        key: Field name, in the camelCase spelling ``gh`` writes.
+
+    Returns:
+        The field as text, empty when the key is missing or carries ``null``.
+
+    """
+    value = entry.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def _rollup_run_id(entry: Mapping[str, object]) -> int:
+    """Return the check-run id of one entry, the tie-break G2 documents.
+
+    Args:
+        entry: One ``statusCheckRollup`` entry.
+
+    Returns:
+        The integer ``id``.
+
+    """
+    value = entry.get("id")
+    assert isinstance(value, int), f"a check-run entry must carry an integer id: {entry!r}"
+    return value
+
+
+def _check_name_key(entry: Mapping[str, object]) -> str:
+    """Return the workflow-qualified name §10.1 G2 groups on.
+
+    Args:
+        entry: One ``statusCheckRollup`` entry.
+
+    Returns:
+        ``"<workflowName> / <name>"``, or the bare ``<name>`` for a
+        ``StatusContext`` that carries no ``workflowName``.
+
+    """
+    workflow = _rollup_text(entry, "workflowName")
+    name = _rollup_text(entry, "name")
+    return f"{workflow} / {name}" if workflow else name
+
+
+def _latest_run_order(entry: Mapping[str, object]) -> tuple[str, int]:
+    """Return the sort key that orders the runs of one name, oldest first.
+
+    Args:
+        entry: One ``statusCheckRollup`` entry.
+
+    Returns:
+        The ``startedAt`` stamp (``createdAt`` for a ``StatusContext``, which has
+        no ``startedAt``) and the check-run id, which breaks a tie.
+
+    """
+    started = _rollup_text(entry, "startedAt") or _rollup_text(entry, "createdAt")
+    return (started, _rollup_run_id(entry))
+
+
+def _per_name_latest(
+    rollup: Sequence[Mapping[str, object]],
+) -> dict[str, Mapping[str, object]]:
+    """Collapse a rollup to the latest run of each workflow-qualified name.
+
+    Args:
+        rollup: The head's ``statusCheckRollup`` entries.
+
+    Returns:
+        One entry per name key, the one with the greatest
+        ``(startedAt, id)`` pair.
+
+    """
+    grouped: dict[str, list[Mapping[str, object]]] = {}
+    for entry in rollup:
+        grouped.setdefault(_check_name_key(entry), []).append(entry)
+    return {key: max(runs, key=_latest_run_order) for key, runs in grouped.items()}
+
+
+def _bare_name_latest(
+    rollup: Sequence[Mapping[str, object]],
+) -> dict[str, Mapping[str, object]]:
+    """Collapse a rollup on the bare ``name`` — the reading G2 forbids.
+
+    This exists only as a negative control: it shows what the retired grouping
+    does to the two same-named ``Detect project layout`` jobs.
+
+    Args:
+        rollup: The head's ``statusCheckRollup`` entries.
+
+    Returns:
+        One entry per bare name, the latest run of that name.
+
+    """
+    grouped: dict[str, list[Mapping[str, object]]] = {}
+    for entry in rollup:
+        grouped.setdefault(_rollup_text(entry, "name"), []).append(entry)
+    return {name: max(runs, key=_latest_run_order) for name, runs in grouped.items()}
+
+
+def _g2_failures(rollup: Sequence[Mapping[str, object]], gating: Sequence[str]) -> dict[str, str]:
+    """Apply §10.1 G2 to a rollup and return the gating names that fail it.
+
+    A gating name passes only when its latest run is ``COMPLETED`` with
+    ``SUCCESS``. A name absent from the rollup is G3's failure, not G2's, so it is
+    not reported here.
+
+    Args:
+        rollup: The head's ``statusCheckRollup`` entries.
+        gating: The G3 gating names, in the ``"<workflow> / <job>"`` spelling.
+
+    Returns:
+        One entry per failing gating name, mapped to the reason it failed.
+
+    """
+    latest = _per_name_latest(rollup)
+    failures: dict[str, str] = {}
+    for key in gating:
+        run = latest.get(key)
+        if run is None:
+            continue
+        status = _rollup_text(run, "status")
+        conclusion = _rollup_text(run, "conclusion")
+        if status != "COMPLETED":
+            failures[key] = f"status {status}"
+        elif conclusion != "SUCCESS":
+            failures[key] = f"conclusion {conclusion}"
+    return failures
+
+
+def _per_entry_failures(rollup: Sequence[Mapping[str, object]], gating: Sequence[str]) -> list[str]:
+    """Judge the rollup per entry — the reading G2 replaces, kept as a control.
+
+    Args:
+        rollup: The head's ``statusCheckRollup`` entries.
+        gating: The G3 gating names, in the ``"<workflow> / <job>"`` spelling.
+
+    Returns:
+        Every gating name with at least one ``CANCELLED`` entry, sorted.
+
+    """
+    cancelled = (
+        _check_name_key(entry)
+        for entry in rollup
+        if _rollup_text(entry, "conclusion") == "CANCELLED"
+    )
+    return sorted(name for name in cancelled if name in gating)
+
+
+def _measured_bot_rollup(*, latest: str) -> list[dict[str, object]]:
+    """Return the measured two-runs-per-name rollup of a Dependabot ``opened`` head.
+
+    ``.github/workflows/pr-checks.yml`` fires on ``opened`` and ``labeled``, and a
+    bot PR arrives already labelled, so two ``PR Checks`` runs start in the same
+    second; concurrency ``pr-checks-<n>`` with ``cancel-in-progress: true`` kills
+    the first mid-flight.
+
+    Args:
+        latest: Conclusion of the later run of each name; the earlier run of the
+            same name gets the opposite one.
+
+    Returns:
+        The four measured entries: two of ``PR size`` and two of
+        ``Lockfile consistency``.
+
+    """
+    superseded = "SUCCESS" if latest == "CANCELLED" else "CANCELLED"
+    runs = (
+        _CheckRun(
+            PR_CHECKS_WORKFLOW_NAME,
+            PR_SIZE_JOB_NAME,
+            "COMPLETED",
+            superseded,
+            EARLIER_RUN_STARTED_AT,
+            PR_SIZE_CANCELLED_RUN_ID,
+        ),
+        _CheckRun(
+            PR_CHECKS_WORKFLOW_NAME,
+            LOCKFILE_JOB_NAME,
+            "COMPLETED",
+            superseded,
+            EARLIER_RUN_STARTED_AT,
+            LOCKFILE_CANCELLED_RUN_ID,
+        ),
+        _CheckRun(
+            PR_CHECKS_WORKFLOW_NAME,
+            PR_SIZE_JOB_NAME,
+            "COMPLETED",
+            latest,
+            LATER_RUN_STARTED_AT,
+            PR_SIZE_SURVIVING_RUN_ID,
+        ),
+        _CheckRun(
+            PR_CHECKS_WORKFLOW_NAME,
+            LOCKFILE_JOB_NAME,
+            "COMPLETED",
+            latest,
+            LATER_RUN_STARTED_AT,
+            LOCKFILE_SURVIVING_RUN_ID,
+        ),
+    )
+    return [run.rollup_entry() for run in runs]
+
+
+def _merge_gate_block(text: str) -> str:
+    """Return conventions §10.1's fenced command block, or ``""`` when it is gone.
+
+    Args:
+        text: ``docs/CONVENTIONS.md`` as written.
+
+    Returns:
+        The first fenced block after the §10.1 heading, joined by newlines.
+
+    """
+    return "\n".join(_fenced_block_after_heading(text, MERGE_GATE_HEADING))
+
+
+def _jq_call_argument(block: str, function: str) -> str:
+    """Return the text between the parentheses of the first ``function(`` call.
+
+    Args:
+        block: The gate command block.
+        function: The jq function whose argument is wanted, e.g. ``group_by``.
+
+    Returns:
+        The argument text without its outer parentheses; empty when the call or
+        its closing parenthesis is absent.
+
+    """
+    marker = f"{function}("
+    start = block.find(marker)
+    if start < 0:
+        return ""
+    depth = 0
+    for index in range(start + len(marker) - 1, len(block)):
+        character = block[index]
+        if character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+            if depth == 0:
+                return block[start + len(marker) : index]
+    return ""
+
+
+def _g2_bullet(text: str) -> str:
+    """Return the §10.1 G2 bullet with its markdown wrapping collapsed.
+
+    Args:
+        text: ``docs/CONVENTIONS.md`` as written.
+
+    Returns:
+        The bullet's text on one line, including its indented continuation
+        paragraphs; empty when the bullet is missing.
+
+    """
+    collected: list[str] = []
+    collecting = False
+    for line in text.splitlines():
+        if line.startswith(G2_BULLET_MARKER):
+            collecting = True
+        elif collecting and line.startswith(G3_BULLET_MARKER):
+            break
+        if collecting:
+            collected.append(line)
+    return " ".join(" ".join(collected).split())
+
+
+class TestPerNameMergeGate:
+    """U16 — §10.1 G2 is a per-name collapse, and its verdict is executed offline.
+
+    G2 was prose plus a shell snippet, so a later edit could restore the
+    per-rollup-entry reading — "no entry in ``statusCheckRollup`` is
+    ``CANCELLED``" — and every other pin stayed green. That reading cannot pass a
+    Dependabot ``opened`` head: ``pr-checks.yml`` fires on ``opened`` and
+    ``labeled``, ``cancel-in-progress`` kills the first run, and its ``PR size``
+    and ``Lockfile consistency`` entries stay ``COMPLETED/CANCELLED`` beside the
+    surviving run's ``SUCCESS`` (measured on PR #48 head ``c508e36`` and PR #17
+    head ``0dbb5b5``).
+
+    The document pins keep the collapse in the command block and the wording in
+    the G2 bullet. The rule pins then apply the documented verdict to those
+    measured rollups, so the bounded half of the carve-out — a name whose
+    *latest* run is ``CANCELLED`` still fails — is executed rather than merely
+    written down. The rule lives in the test tree on purpose: the merge gate is
+    applied by an agent, not by the worker, so it has no runtime module.
+    """
+
+    def test_the_gate_block_collapses_each_run_on_its_workflow_and_check_name(
+        self, repo_root: Path
+    ) -> None:
+        """The §10.1 block must group the rollup on the workflow-qualified name."""
+        block = _merge_gate_block(_read(repo_root, CONVENTIONS_DOCUMENT))
+        group = _jq_call_argument(block, "group_by")
+
+        assert group, (
+            "docs/CONVENTIONS.md §10.1 must keep a fenced merge-gate block whose G2 "
+            "step collapses statusCheckRollup with group_by(...); without that collapse "
+            "the gate is read per rollup entry, and a Dependabot 'opened' head always "
+            "carries a superseded COMPLETED/CANCELLED 'PR size' entry beside the "
+            "surviving run's SUCCESS, so a per-entry reading fails a green head"
+        )
+        assert ".workflowName" in group and ".name" in group, (
+            "G2's group_by must key each run on its workflow-qualified name "
+            "(workflowName + name), the spelling G3 uses, because one bare name can "
+            "carry two gating jobs: grouping on .name alone keeps one of the pair and "
+            "silently drops the other, so a red 'CodeQL / Detect project layout' can "
+            "print as the green 'CI / Detect project layout'. "
+            f"Got: group_by({group})"
+        )
+
+    def test_the_gate_block_keeps_the_latest_run_of_each_name(self, repo_root: Path) -> None:
+        """The §10.1 block must order a name's runs and keep the latest one."""
+        block = _merge_gate_block(_read(repo_root, CONVENTIONS_DOCUMENT))
+        order = _jq_call_argument(block, "sort_by")
+        picks_latest = re.search(r"\|\s*last\b", block) is not None or "max_by(" in block
+
+        assert order and picks_latest, (
+            "§10.1's G2 step must select one run per name — sort_by(...) then '| last', "
+            "or max_by(...) — instead of judging every entry; a collapse that keeps all "
+            f"entries is the per-entry reading G2 rejects. Got: {block!r}"
+        )
+        assert ".startedAt" in order, (
+            "the per-name selection must order by startedAt (createdAt for a "
+            f"StatusContext, which has none), got sort_by({order})"
+        )
+
+    def test_the_gate_block_breaks_a_started_at_tie_on_the_greater_check_run_id(
+        self, repo_root: Path
+    ) -> None:
+        """A tie on ``startedAt`` must resolve on the check-run id, as documented."""
+        block = _merge_gate_block(_read(repo_root, CONVENTIONS_DOCUMENT))
+        order = _jq_call_argument(block, "sort_by")
+
+        assert ".id" in order, (
+            "two runs of the same name can start in the same second — both 'PR Checks' "
+            "runs on PR #48 head c508e36 were created 16:52:33Z — so the collapse must "
+            "break the tie on the greater check-run id (.id). Without it the surviving "
+            f"run is whichever the rollup happens to list last. Got: sort_by({order})"
+        )
+
+    def test_the_g2_bullet_reads_per_check_name_and_keeps_the_bounded_carve_out(
+        self, repo_root: Path
+    ) -> None:
+        """The G2 prose must keep the per-name reading and both halves of the carve-out."""
+        bullet = _g2_bullet(_read(repo_root, CONVENTIONS_DOCUMENT))
+
+        assert bullet, "docs/CONVENTIONS.md §10.1 must keep its G2 bullet"
+        assert "per check name" in bullet and "per rollup entry" in bullet, (
+            "G2 must still say it reads per check name and not per rollup entry; a "
+            "per-entry reading cannot pass a Dependabot 'opened' head, which always "
+            f"carries a superseded CANCELLED duplicate. Got: {bullet}"
+        )
+        assert "superseded" in bullet and "still fails G2" in bullet, (
+            "the superseded-run carve-out must stay stated and bounded: a CANCELLED "
+            "entry left by a run a later run of the same name superseded is excused, "
+            "and a name whose latest run is CANCELLED still fails G2. "
+            f"Got: {bullet}"
+        )
+
+    def test_the_g3_set_still_resolves_the_fixture_names_and_both_detectors(
+        self, repo_root: Path
+    ) -> None:
+        """The names the rule pins judge must still be G3 gating names."""
+        gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+
+        assert gating, "docs/CONVENTIONS.md §10.1 must keep its G3 gating-name list"
+        missing = [name for name in (*PR_CHECKS_GATING_NAMES, *DETECT_LAYOUT_GATING_NAMES)]
+        absent = [name for name in missing if name not in gating]
+        assert absent == [], (
+            "the rule pins judge the names this list names, so each must stay in §10.1 "
+            f"G3, both 'Detect project layout' jobs included; absent: {absent}"
+        )
+
+    def test_a_superseded_cancelled_run_does_not_gate_when_the_latest_run_passed(
+        self,
+    ) -> None:
+        """Fixture A: a later SUCCESS covers the cancelled duplicate of the same name."""
+        rollup = _measured_bot_rollup(latest="SUCCESS")
+
+        failures = _g2_failures(rollup, PR_CHECKS_GATING_NAMES)
+
+        assert failures == {}, (
+            "the later run of each name is COMPLETED/SUCCESS on this measured "
+            f"Dependabot head, so G2 must pass; got failures: {failures}"
+        )
+        assert _per_entry_failures(rollup, PR_CHECKS_GATING_NAMES) == sorted(
+            PR_CHECKS_GATING_NAMES
+        ), (
+            "control: the retired per-entry reading must fail both names on this exact "
+            "rollup, which is why a per-entry gate cannot judge a bot head"
+        )
+
+    def test_a_cancelled_latest_run_fails_even_when_an_earlier_run_passed(self) -> None:
+        """Fixture B: the carve-out excuses only a superseded duplicate, never a latest cancel."""
+        rollup = _measured_bot_rollup(latest="CANCELLED")
+
+        failures = _g2_failures(rollup, PR_CHECKS_GATING_NAMES)
+
+        assert sorted(failures) == sorted(PR_CHECKS_GATING_NAMES), (
+            "a name whose latest run is COMPLETED/CANCELLED must fail G2 even when an "
+            f"earlier run passed; got failures: {failures}"
+        )
+        assert set(failures.values()) == {"conclusion CANCELLED"}, (
+            f"the failure must name the latest run's conclusion, got: {failures}"
+        )
+
+    def test_a_started_at_tie_takes_the_greater_check_run_id_when_it_passed(self) -> None:
+        """Equal ``startedAt``: the greater id is the run that ran, so its SUCCESS wins."""
+        gating = (PR_CHECKS_GATING_NAMES[0],)
+        rollup = [
+            _CheckRun(
+                PR_CHECKS_WORKFLOW_NAME,
+                PR_SIZE_JOB_NAME,
+                "COMPLETED",
+                "CANCELLED",
+                EARLIER_RUN_STARTED_AT,
+                142017891698,
+            ).rollup_entry(),
+            _CheckRun(
+                PR_CHECKS_WORKFLOW_NAME,
+                PR_SIZE_JOB_NAME,
+                "COMPLETED",
+                "SUCCESS",
+                EARLIER_RUN_STARTED_AT,
+                142017922151,
+            ).rollup_entry(),
+        ]
+
+        failures = _g2_failures(rollup, gating)
+
+        assert failures == {}, (
+            "the greater check-run id is the run GitHub's required-check evaluation "
+            f"sees, and it succeeded, so G2 must pass; got failures: {failures}"
+        )
+
+    def test_a_started_at_tie_fails_when_the_greater_check_run_id_was_cancelled(self) -> None:
+        """Equal ``startedAt``: a cancelled run with the greater id is the latest run."""
+        gating = (PR_CHECKS_GATING_NAMES[0],)
+        rollup = [
+            _CheckRun(
+                PR_CHECKS_WORKFLOW_NAME,
+                PR_SIZE_JOB_NAME,
+                "COMPLETED",
+                "SUCCESS",
+                EARLIER_RUN_STARTED_AT,
+                142017891698,
+            ).rollup_entry(),
+            _CheckRun(
+                PR_CHECKS_WORKFLOW_NAME,
+                PR_SIZE_JOB_NAME,
+                "COMPLETED",
+                "CANCELLED",
+                EARLIER_RUN_STARTED_AT,
+                142017922151,
+            ).rollup_entry(),
+        ]
+
+        failures = _g2_failures(rollup, gating)
+
+        assert failures == {gating[0]: "conclusion CANCELLED"}, (
+            "a tie must never fall back to the earlier passing run: the greater id is "
+            f"the latest run and it was cancelled; got failures: {failures}"
+        )
+
+    def test_a_red_detect_project_layout_is_not_masked_by_its_namesake(self) -> None:
+        """Two workflows, one job name: the red one must fail on its qualified name."""
+        rollup = [
+            _CheckRun(
+                "CI",
+                "Detect project layout",
+                "COMPLETED",
+                "SUCCESS",
+                DETECT_LAYOUT_STARTED_AT,
+                142055944446,
+            ).rollup_entry(),
+            _CheckRun(
+                "CodeQL",
+                "Detect project layout",
+                "COMPLETED",
+                "FAILURE",
+                DETECT_LAYOUT_STARTED_AT,
+                142055943462,
+            ).rollup_entry(),
+        ]
+
+        failures = _g2_failures(rollup, DETECT_LAYOUT_GATING_NAMES)
+
+        assert failures == {"CodeQL / Detect project layout": "conclusion FAILURE"}, (
+            "each 'Detect project layout' job is its own gating name, so the red CodeQL "
+            f"one must fail while the green CI one passes; got failures: {failures}"
+        )
+        assert sorted(_bare_name_latest(rollup)) == ["Detect project layout"], (
+            "control: grouping on the bare name collapses the pair to one run, which is "
+            "how a red 'CodeQL / Detect project layout' printed as the green "
+            "'CI / Detect project layout' — the reason G2 keys on the qualified name"
         )
