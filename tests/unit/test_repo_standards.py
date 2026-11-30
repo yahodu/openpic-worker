@@ -1,30 +1,11 @@
 """Guard specs for the repository standard the worker is built on (OP-153).
 
 Every spec in this module reads the artefact it polices instead of importing it,
-so the standard can be specified before ``src/openpic_worker`` exists:
+so the standard can be specified before ``src/openpic_worker`` exists.
 
-* U3 — pytest markers and the default selection (conventions §3);
-* U4 — the coverage floor and its source root (conventions §3);
-* U5 — the ruff rule set, line length, ignore reasons and the absence of a
-  silently ignored rule conflict (conventions §8);
-* U6 — the container contract (conventions §9);
-* U7 — the environment template (conventions §7, §9);
-* U8 — the type-checker strictness and the no-``Any`` rule (conventions §8);
-* U9 — the CI merge gate runs the same four commands as I2 (conventions §10.1);
-* U10 — every test module declares the layer marker of its directory (§3);
-* U11 — the lockfile guard tells a dependency edit from a config edit (§10.1 G3).
-* U12 — the secret scan runs on every head, licensed or not (§9, §10.1 G2/G3);
-* U13 — the agent-worktree directory stays untracked (conventions §10.2);
-* U14 — the CD image-scan gate keeps its inputs, its digest target and its
-  no-allow-list rule (§9);
-* U15 — the Dependabot update ecosystems stay switched on (§9);
-* U16 — the recommended check list equals §10.1 G3, every gating name is a
-  real workflow and job, and every gating job can report on a ``pull_request``
-  head (§10.1 G3);
-* U17 — §10.1 G2 judges the latest run of each workflow-qualified name, and that
-  collapse is executed offline against the measured Dependabot rollups (§10.1 G2);
-* U18 — the secret-scan classifier is pinned on synthetic workflow text, not on
-  the shipped file (§9, §10.1 G2/G3).
+Each spec class owns its own numbered label, declared in its own docstring, so two
+cards that add specs to different classes never share an append anchor.
+Label discipline: ADR-0008; conventions §3.
 
 Every guard is hermetic: it reads a file or runs a fixed command in the checkout,
 never the network, a container daemon or the wall clock beyond a duration budget.
@@ -7577,7 +7558,7 @@ _DISARMED_JOB_GUARD = "  if: ${{ false }}\n"
 
 
 class TestWorkflowMutationHelper:
-    """Pin the contract of ``_mutate_workflow`` itself (OP-153).
+    """U19 — the mutation helper refuses an ambiguous anchor, not guesses (OP-153).
 
     Every negative control in this module replaces one fragment of a shipped
     workflow and then asserts on the code the predicate must report — or, for an
@@ -7643,4 +7624,142 @@ class TestWorkflowMutationHelper:
         assert "dockerfile == 'true'" in str(excinfo.value), (
             "a missing anchor must fail the control and name the fragment it could not "
             f"find, got: {str(excinfo.value)!r}"
+        )
+
+
+# --- Spec-label discipline (ADR-0008, conventions §3)
+
+#: The label that must open a spec class docstring: the number, then an em dash.
+_SPEC_LABEL_PREFIX = re.compile(r"^U([0-9]+) — ")
+
+#: A numbered label anywhere in a docstring, which the module preamble must not carry.
+_SPEC_LABEL_ANYWHERE = re.compile(r"U[0-9]+ — ")
+
+#: The first label this module may use; the two lower numbers belong to ``test_settings.py``.
+_FIRST_SPEC_LABEL = 3
+
+
+def _own_module_tree(repo_root: Path) -> ast.Module:
+    """Parse this spec module's own source, as the running suite loaded it.
+
+    Args:
+        repo_root: Repository root the running suite was loaded from.
+
+    Returns:
+        The parsed module, so every label is read from the source rather than from a
+        hand-maintained copy of it.
+
+    """
+    return ast.parse((repo_root / __file__).read_text(encoding="utf-8"))
+
+
+def _spec_class_nodes(repo_root: Path) -> list[ast.ClassDef]:
+    """Return every top-level spec class of this module, in source order.
+
+    Args:
+        repo_root: Repository root the running suite was loaded from.
+
+    Returns:
+        The ``Test*`` class definitions, in the order the file declares them.
+
+    """
+    return [
+        node
+        for node in _own_module_tree(repo_root).body
+        if isinstance(node, ast.ClassDef) and node.name.startswith("Test")
+    ]
+
+
+def _declared_label(node: ast.ClassDef) -> int | None:
+    """Return the label number a spec class declares, or ``None`` when it declares none.
+
+    Args:
+        node: The spec class definition.
+
+    Returns:
+        The number from the label that opens its docstring, or ``None``.
+
+    """
+    match = _SPEC_LABEL_PREFIX.match(ast.get_docstring(node) or "")
+    return int(cast("str", match.group(1))) if match else None
+
+
+def _label_owners(repo_root: Path) -> dict[int, list[str]]:
+    """Group the spec classes by the label each declares.
+
+    Args:
+        repo_root: Repository root the running suite was loaded from.
+
+    Returns:
+        Every declared label mapped to the classes that declare it, so a shared number
+        keeps every claimant. A class with no label is absent: that is the presence
+        spec's failure, not this grouping's.
+
+    """
+    owners: dict[int, list[str]] = {}
+    for node in _spec_class_nodes(repo_root):
+        label = _declared_label(node)
+        if label is not None:
+            owners.setdefault(label, []).append(node.name)
+    return owners
+
+
+class TestSpecLabelDiscipline:
+    """U20 — labels are class-owned, unique, contiguous and absent from the module preamble.
+
+    ``ADR-0008`` and conventions §3 make every spec class own one label in its own
+    docstring: the module list every card used to append to is gone, so two cards that
+    add specs to different classes no longer share an append anchor. This class is a
+    spec class like any other and declares its own label.
+
+    The specs split their failures on purpose. A class that declares no label is the
+    presence spec's, a number claimed twice is the uniqueness spec's, and a gap above
+    the first usable number is the contiguity spec's. A duplicate therefore keeps the
+    distinct label set — and so contiguity — unchanged, and deleting the highest label
+    keeps contiguity unchanged too, so each break reddens only the spec that names it.
+    """
+
+    def test_every_spec_class_declares_a_u_label(self, repo_root: Path) -> None:
+        """Every ``Test*`` class opens its docstring with its own label."""
+        unlabelled = sorted(
+            node.name for node in _spec_class_nodes(repo_root) if _declared_label(node) is None
+        )
+
+        assert unlabelled == [], (
+            "a spec class must open its docstring with its own label, otherwise a card or a "
+            f"PR body cannot cite it; these classes declare none: {unlabelled}"
+        )
+
+    def test_no_two_spec_classes_share_a_label(self, repo_root: Path) -> None:
+        """One label names exactly one owning class."""
+        shared = {
+            f"U{label}": names
+            for label, names in _label_owners(repo_root).items()
+            if len(names) > 1
+        }
+
+        assert shared == {}, (
+            "a label must name exactly one spec class, otherwise every citation is "
+            f"ambiguous; these labels are claimed more than once: {shared}"
+        )
+
+    def test_the_module_docstring_carries_no_numbered_label(self, repo_root: Path) -> None:
+        """The shared numbered list stays deleted, because it is the merge hotspot."""
+        module_docstring = ast.get_docstring(_own_module_tree(repo_root)) or ""
+        numbered = _SPEC_LABEL_ANYWHERE.findall(module_docstring)
+
+        assert numbered == [], (
+            "the module docstring must carry no numbered label — ownership lives in each "
+            f"class docstring, because the shared list is the merge hotspot; found: {numbered}"
+        )
+
+    def test_the_labels_are_contiguous(self, repo_root: Path) -> None:
+        """The labels are the unbroken run from the first usable number to the highest."""
+        labels = sorted(_label_owners(repo_root))
+        highest = max(labels, default=_FIRST_SPEC_LABEL - 1)
+        expected = list(range(_FIRST_SPEC_LABEL, highest + 1))
+
+        assert labels == expected, (
+            "the spec labels must run from the first number this module may use, with no gap, "
+            f"so the citation scheme stays readable; declared {labels}, expected {expected}"
         )
