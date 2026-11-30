@@ -412,23 +412,31 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
 
 - **G1** `mergeable == "MERGEABLE"` and `mergeStateStatus` ∉ {`DIRTY`, `UNKNOWN`};
   re-poll up to 5 × 3 s when `UNKNOWN`.
-- **G2** every entry in `statusCheckRollup` for the head is `status: COMPLETED`
-  with `conclusion: SUCCESS` — no `FAILURE`, no `PENDING`, no `CANCELLED`, no
-  `SKIPPED` on a gating name.
+- **G2** no entry in `statusCheckRollup` for the head is `FAILURE`, `PENDING` or
+  `CANCELLED`, and every gating name — the G3 set plus any branch-protection
+  required check-run — is `status: COMPLETED` with `conclusion: SUCCESS`. A
+  `SKIPPED` entry fails only on a gating name; `OpenSSF Scorecard` (push,
+  schedule and branch-protection only) and `Dependency audit (dev toolchain,
+  non-blocking)` (deliberately non-blocking, `pip-audit … || true`) are not
+  gating names, so their `SKIPPED` is not a G2 failure. A skipped gating name is
+  never a pass; see the bootstrap carve-out under G3.
 - **G3** the gating name set is present on the head: `CI / Lint & format`,
   `CI / Type check`, `CI / Tests`, `CI / Dependency audit (runtime)`,
   `CI / Secret scan (gitleaks)`, `PR Checks / Branch name`,
   `PR Checks / PR title (conventional commits)`, `PR Checks / Lockfile consistency`,
   `PR Checks / Env var documentation`, `CodeQL / Analyze (python)`,
   `Security / Dependency review`.
-  **Bootstrap carve-out (G2 and G3).** While the head's `Detect project layout`
-  reports no Python project (`pyproject.toml` absent), the five Python names —
-  `CI / Lint & format`, `CI / Type check`, `CI / Tests`,
-  `CI / Dependency audit (runtime)`, `CodeQL / Analyze (python)` — report
+  **Bootstrap carve-out (G2 and G3).** Each Python name follows its own
+  detector. While `CI / Detect project layout` reports no Python project
+  (`pyproject.toml` absent), the four `CI / …` names — `CI / Lint & format`,
+  `CI / Type check`, `CI / Tests`, `CI / Dependency audit (runtime)` — report
   `SKIPPED` and are neither a G2 failure nor required by G3: *not applicable*,
-  never passing. Every other gating name, and `CI / Detect project layout`
-  itself, must still be `SUCCESS`. A head that adds `pyproject.toml` re-enables
-  the five and is evaluated under the full set.
+  never passing. `CodeQL / Analyze (python)` follows `CodeQL / Detect project
+  layout`, which also requires at least one `.py` source, so it is exempt on
+  the same terms while that detector reports no Python project — no
+  `pyproject.toml` or no `.py` file on the head. Every other gating name, and
+  each `Detect project layout`, must still be `SUCCESS`. A head that clears a
+  detector re-enables its names, and they are evaluated under the full set.
 - **G4 (audit freshness)** No commit on `origin/main` in
   `<merge-base>..origin/main` may touch the audit input surface — `uv.lock`,
   `pyproject.toml`, `Dockerfile`, `.github/workflows/ci.yml` — with a commit date
