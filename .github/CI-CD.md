@@ -35,17 +35,18 @@ apply to docs, workflows and config as well as to Python.
   fail_under`, so the policy is next to the code rather than in YAML.
 - **pip-audit** for advisories, split into a blocking runtime audit and a
   non-blocking dev-toolchain audit.
-- **gitleaks**, two arms against one pinned engine. Both scan full history with
-  `GITLEAKS_VERSION` `8.30.1` (the action downloads the binary itself, so
-  pinning only the action SHA would leave the scanner floating; the CLI arm
-  fetches the same release and verifies its sha256 first):
+- **gitleaks**, two arms against one pinned engine, `GITLEAKS_VERSION` `8.30.1`,
+  both fed by a `fetch-depth: 0` checkout (the action downloads the binary
+  itself, so pinning only the action SHA would leave the scanner floating; the
+  CLI arm fetches the same release and verifies its sha256 first):
   - the licensed **`gitleaks-action`** runs whenever `GITLEAKS_LICENSE` is
     present and annotates the offending line in the PR, writes a job summary
     and emits a SARIF artifact;
   - the licence-free **CLI arm** (`gitleaks git . --redact`) runs when the
     licence is absent — every `dependabot[bot]`-triggered run, because
-    repository secrets are not delivered to them. It is log-only, which is the
-    accepted cost of scanning a bot head at all.
+    repository secrets are not delivered to them — and scans every commit
+    reachable from `HEAD`. It is log-only, which is the accepted cost of
+    scanning a bot head at all.
 
   §10.1 G2 is unchanged: `Secret scan (gitleaks)` is still published
   unconditionally and a real leak is still a fatal `FAILURE`; §9's "`gitleaks`
