@@ -438,13 +438,14 @@ def _compose_environment_assignments(text: str) -> list[tuple[str, str]]:
     ``!reset``/``!override`` tag that replaces the whole ``environment:`` value.
     Neither is an alias or a merge key used as the whole ``environment:`` value.
     An alias used as a credential *value* is read and reported: the ``&name
-    VALUE`` definition it names is looked up in the same file, and the node behind
-    the anchor decides, so ``SRH_TOKEN: *tok`` is an offender exactly when
-    ``x-token: &tok "literal"`` is and is accepted when that node writes no value
-    (``&tok ""``, ``&tok "${NAME:-}"``, or a bare ``&tok``). An alias whose
-    definition is not written on one line — no definition at all, or a node
-    continued on the next line — is not resolved and is reported as written, so
-    it fails closed. A tag in front of a credential *value*
+    VALUE`` definition it names is looked up in the same file — an inline comment
+    never defines one — and the node behind the anchor decides, so
+    ``SRH_TOKEN: *tok`` is an offender exactly when ``x-token: &tok "literal"``
+    is and is accepted when that node writes no value (``&tok ""``,
+    ``&tok "${NAME:-}"``, or a bare ``&tok``). An alias whose definition is not
+    written on one line — no definition at all, a node continued on the next
+    line, or a name defined more than once — is not resolved and is reported as
+    written, so it fails closed. A tag in front of a credential *value*
     is read the same way: every leading anchor or tag token is peeled and the
     value behind them decides, so ``SRH_TOKEN: !override "literal"`` is an
     offender exactly as that literal would be, while a value that is only those
@@ -692,21 +693,30 @@ def _anchor_definitions(text: str) -> dict[str, str | None]:
 
     Returns:
         One entry per anchor name: the node as written, ``""`` for a definition
-        with no node, and ``None`` for a node this pin does not read. Every
-        definition in the file is read, and a name defined twice keeps its last
-        definition; an anchor defined below the alias that names it is therefore
-        resolved too, which cannot let a value through because compose rejects
-        such a file outright.
+        with no node, and ``None`` for a node this pin does not read or a name
+        the file defines more than once. An inline comment defines nothing, so it
+        is removed before the line is read. An anchor defined below the alias
+        that names it is resolved too, which cannot let a value through because
+        compose rejects such a file outright. A reused name is ambiguous: compose
+        resolves the nearest definition above the alias, and this pin does not
+        track position, so the alias is reported as written instead of judged by
+        a node compose may not use.
 
     """
     definitions: dict[str, str | None] = {}
+    seen: set[str] = set()
     lines = text.splitlines()
     for index, raw_line in enumerate(lines):
-        line = raw_line.rstrip()
+        line = _INLINE_COMMENT.sub("", raw_line.rstrip())
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         for match in ANCHOR_DEFINITION.finditer(line):
-            definitions[cast("str", match.group("name"))] = _anchor_node(lines, index, line, match)
+            name = cast("str", match.group("name"))
+            if name in seen:
+                definitions[name] = None
+                continue
+            seen.add(name)
+            definitions[name] = _anchor_node(lines, index, line, match)
     return definitions
 
 
