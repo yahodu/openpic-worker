@@ -6330,21 +6330,21 @@ def _dependabot_entry_bodies(lines: list[str], start: int) -> list[list[tuple[in
     return bodies
 
 
-def _starts_quoted_scalar(text: str, index: int) -> bool:
-    """Return whether the quote at ``index`` starts a quoted scalar.
+def _starts_node(text: str, index: int) -> bool:
+    """Return whether a quoted scalar or flow collection starts at ``index``.
 
-    YAML opens a quoted scalar only where a scalar can start: at the first
-    non-space character of a line, after ``[``, ``{`` or ``,``, after a ``:``
-    that a space follows, or after a ``- `` item marker. Everywhere else the
-    quote is text inside a plain scalar, as the apostrophe in
-    ``labels: [dependabot's]`` is.
+    YAML opens one only where a node can start: at the first non-space
+    character of a line, after ``[``, ``{`` or ``,``, after a ``:`` that a space
+    follows, or after a ``- `` item marker. Everywhere else the character is
+    text inside a plain scalar, as the apostrophe in ``labels: [dependabot's]``
+    and the bracket in ``labels: a[b`` are.
 
     Args:
         text: One configuration line, comment and all.
-        index: Index of the quote character.
+        index: Index of the opener character.
 
     Returns:
-        Whether a quoted scalar opens at that quote.
+        Whether a node opens at that character.
 
     """
     before = text[:index]
@@ -6365,7 +6365,8 @@ def _outside_quotes(text: str) -> list[tuple[int, str]]:
     ``#`` or a flow bracket written inside it neither opens a comment nor a
     collection. A quote elsewhere is part of a plain scalar and stays text
     outside any span. A backslash escape inside a double-quoted scalar is
-    skipped, as YAML reads it.
+    skipped, as YAML reads it, and so is a ``''`` pair inside a single-quoted
+    one, which YAML reads as the one quote.
 
     Args:
         text: One configuration line, comment and all.
@@ -6383,9 +6384,12 @@ def _outside_quotes(text: str) -> list[tuple[int, str]]:
             if character == "\\" and quote == '"':
                 index += 2
                 continue
+            if quote == "'" and text.startswith("''", index):
+                index += 2
+                continue
             if character == quote:
                 quote = ""
-        elif character in _QUOTE_CHARACTERS and _starts_quoted_scalar(text, index):
+        elif character in _QUOTE_CHARACTERS and _starts_node(text, index):
             quote = character
         else:
             outside.append((index, character))
@@ -6411,23 +6415,28 @@ def _strip_comment_outside_quotes(text: str) -> str:
 
 
 def _flow_depth(text: str) -> int:
-    """Return how many flow brackets ``text`` opens without closing.
+    """Return how many flow collections ``text`` opens without closing.
+
+    A bracket opens a collection only where a collection can start, so the
+    ``[`` in the plain scalar ``labels: a[b`` counts for nothing.
 
     Args:
         text: One configuration line, with any inline comment already removed.
 
     Returns:
-        The number of ``[``/``{`` characters outside a quoted scalar minus the
-        number of ``]``/``}`` characters outside one. Zero means every flow
-        collection the line carries is complete; a positive value means one is
-        still open, so it continues on a later line.
+        The number of ``[``/``{`` characters that open a collection minus the
+        ``]``/``}`` characters that close one. Zero means every collection the
+        line carries is complete; a positive value means one is still open, so
+        it continues on a later line.
 
     """
-    return sum(
-        1 if character in "[{" else -1
-        for _, character in _outside_quotes(text)
-        if character in "[]{}"
-    )
+    depth = 0
+    for index, character in _outside_quotes(text):
+        if character in "[{" and _starts_node(text, index):
+            depth += 1
+        elif character in "]}" and depth > 0:
+            depth -= 1
+    return depth
 
 
 def _fold_flow_collections(body: list[tuple[int, str]]) -> list[tuple[int, str]]:
@@ -6512,6 +6521,26 @@ def _dependabot_update_record(body: list[tuple[int, str]]) -> _DependabotUpdate:
     )
 
 
+def _unquote_ignore_name(value: str) -> str:
+    """Remove the quotes from one ``dependency-name`` value, as YAML reads it.
+
+    A single-quoted YAML scalar writes ``''`` for one ``'`` inside it, so the
+    name ``'it''s # x'`` is ``it's # x``. ``_unquote_scalar`` only strips the
+    outer pair, and the other parsers that call it have their own specs, so the
+    collapse lives here.
+
+    Args:
+        value: The name as written, one surrounding quote pair included.
+
+    Returns:
+        The name without its quotes and with every doubled ``''`` collapsed.
+
+    """
+    if len(value) >= 2 and value[0] == value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    return _unquote_scalar(value)
+
+
 def _ignore_item_names(text: str) -> list[str]:
     """Return the ``dependency-name`` values one ``ignore:`` item states.
 
@@ -6529,7 +6558,7 @@ def _ignore_item_names(text: str) -> list[str]:
         if plain.group("key") != "dependency-name":
             return []
         value = _strip_comment_outside_quotes(plain.group("value").strip())
-        return [_unquote_scalar(value)]
+        return [_unquote_ignore_name(value)]
     mapping = text.removeprefix("- ").strip()
     if mapping.startswith("{"):
         return _flow_ignore_items(mapping)
