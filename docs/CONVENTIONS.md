@@ -413,10 +413,19 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
 - **G1** `mergeable == "MERGEABLE"` and `mergeStateStatus` ∉ {`DIRTY`, `UNKNOWN`};
   re-poll up to 5 × 3 s when `UNKNOWN`.
 - **G2** reads **per check name**, not per rollup entry: collapse the head's
-  `statusCheckRollup` to one run per name — the latest by `startedAt` (a
-  `StatusContext` carries `createdAt` instead), ties broken on the greater
-  check-run id; that is the run GitHub's own required-check evaluation sees
-  when a name appears more than once. Every gating name — the G3 set plus any
+  `statusCheckRollup` to one run per **workflow-qualified** name —
+  `workflowName` + `" / "` + `name`, the spelling G3 uses; a `StatusContext`
+  carries no `workflowName` and is keyed on its bare `name` — the latest run per
+  key by `startedAt` (a `StatusContext` carries `createdAt` instead), ties broken
+  on the greater check-run id; that is the run GitHub's own required-check
+  evaluation sees when a key appears more than once. Grouping on the bare
+  `name` is wrong: one `name` can carry two gating workflows. `Detect project
+  layout` is the measured case on PR #65 head `e0405f6` — `CI`
+  (runs/46477619948/job/142055944446) and `CodeQL`
+  (runs/46477619922/job/142055943462), both started `2026-11-30T17:49:48Z` — so
+  a per-`name` collapse keeps one and silently drops the other, and a red
+  `CodeQL / Detect project layout` prints as the green
+  `CI / Detect project layout`. Every gating name — the G3 set plus any
   branch-protection required check-run — must have that run `status:
   COMPLETED` with `conclusion: SUCCESS`. A name whose latest run is `FAILURE`,
   `PENDING` or `CANCELLED` fails G2. A `SKIPPED` entry fails only on a gating
@@ -483,12 +492,13 @@ N=<pr>; SHA=$(gh pr view "$N" --json headRefOid -q .headRefOid)
 gh pr view "$N" --json mergeable,mergeStateStatus
 gh pr view "$N" --json statusCheckRollup \
   -q '.statusCheckRollup[] | "\(.name)\t\(.status)\t\(.conclusion)\t\(.completedAt)"'
-# G2 reads the latest run of each name, not every rollup entry (superseded
-# duplicates stay in the raw dump above). This is the collapse G2 judges.
+# G2 reads the latest run of each workflow-qualified name, not every rollup
+# entry (superseded duplicates stay in the raw dump above). This is the
+# collapse G2 judges: group by workflow *and* job, never by .name alone.
 gh pr view "$N" --json statusCheckRollup -q '
-  [.statusCheckRollup | group_by(.name)[]
+  [.statusCheckRollup | group_by([(.workflowName // ""), .name])[]
    | sort_by([(.startedAt // .createdAt // ""), (.id // 0)]) | last]
-  | .[] | "\(.name)\t\(.status)\t\(.conclusion)"'
+  | .[] | "\(if (.workflowName // "") == "" then "" else "\(.workflowName) / " end)\(.name)\t\(.status)\t\(.conclusion)"'
 BASE=$(git merge-base "$SHA" origin/main)
 git log --format='%cI %h %s' "$BASE"..origin/main -- \
   uv.lock pyproject.toml Dockerfile .github/workflows/ci.yml
