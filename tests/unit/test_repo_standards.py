@@ -10,7 +10,8 @@ so the standard can be specified before ``src/openpic_worker`` exists:
 * U7 — the environment template (conventions §7, §9);
 * U8 — the type-checker strictness and the no-``Any`` rule (conventions §8);
 * U9 — the CI merge gate runs the same four commands as I2 (conventions §10.1);
-* U10 — every test module declares the layer marker of its directory (§3).
+* U10 — every test module declares the layer marker of its directory (§3);
+* U11 — the secret scan runs on every head, licensed or not (§9, §10.1 G2/G3).
 
 Every guard is hermetic: it reads a file or runs a fixed command in the checkout,
 never the network, a container daemon or the wall clock beyond a duration budget.
@@ -25,6 +26,7 @@ import shlex
 import subprocess
 import tomllib
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -104,6 +106,40 @@ PINNED_CI_COMMANDS = (
 #: Tools the gate must not substitute for the pinned ones (conventions §8).
 FOREIGN_ANALYSIS_TOOLS = ("mypy", "pyright", "flake8", "pylint", "black", "isort")
 
+#: The job that publishes the gating `Secret scan (gitleaks)` check-run
+#: (conventions §10.1 G3).
+SCAN_JOB_ID = "secret-scan"
+
+#: The check-run name the merge gate pins (conventions §10.1 G3).
+SCAN_JOB_NAME = "Secret scan (gitleaks)"
+
+#: The action that buys inline PR comments, a job summary and SARIF — and that
+#: refuses to run for an organisation-owned repository with no licence. Repository
+#: secrets never reach a `dependabot[bot]`-triggered run, so it cannot be the only
+#: arm on a bot head.
+GITLEAKS_ACTION = "gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e"
+
+#: The one engine version both arms run, so the two arms scan identically.
+PINNED_GITLEAKS_VERSION = "8.30.1"
+
+#: The licence as the job hands it to both arms. `secrets` is not available in a
+#: step `if:`, so both guards test this job-level `env` value instead.
+GITLEAKS_LICENCE = "${{ secrets.GITLEAKS_LICENSE }}"
+
+#: The guard of the arm that may run the licensed action.
+LICENSED_ARM_GUARD = "env.GITLEAKS_LICENSE != ''"
+
+#: The guard of the licence-free CLI arm — complementary, never the same test.
+UNLICENSED_ARM_GUARD = "env.GITLEAKS_LICENSE == ''"
+
+#: The pinned release the licence-free arm downloads.
+GITLEAKS_RELEASE_URL = (
+    "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/"
+)
+
+#: The archive name that release publishes for this runner architecture.
+GITLEAKS_ARCHIVE = "gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+
 _COVERAGE_FLOOR_PERCENT = 90
 _LINE_LENGTH_LIMIT = 100
 _MINIMUM_REASON_WORDS = 2
@@ -133,6 +169,58 @@ def identity(value: Any) -> Any:
     """Return the value unchanged."""
     return value
 '''
+
+#: Violation codes reported by ``_secret_scan_violations``. Each spec names the
+#: codes the contract item it pins owns, so a failure states the broken property.
+_PIN_JOB_MISSING = "secret-scan-job-missing"
+_PIN_STEPS_MISSING = "secret-scan-steps-missing"
+_PIN_JOB_NAME = "secret-scan-job-name"
+_PIN_JOB_CONDITIONAL = "secret-scan-job-conditional"
+_PIN_LICENCE_NOT_JOB_LEVEL = "gitleaks-licence-not-job-level"
+_PIN_LICENCE_IN_STEP = "gitleaks-licence-repeated-in-step"
+_PIN_LICENSED_ARM_COUNT = "gitleaks-licensed-arm-count"
+_PIN_LICENSED_ARM_GUARD = "gitleaks-licensed-arm-guard"
+_PIN_UNLICENSED_ARM_COUNT = "gitleaks-unlicensed-arm-count"
+_PIN_UNLICENSED_ARM_DOWNLOAD = "gitleaks-unlicensed-arm-download"
+_PIN_UNLICENSED_ARM_DIGEST = "gitleaks-unlicensed-arm-digest"
+_PIN_UNLICENSED_ARM_DIGEST_ORDER = "gitleaks-unlicensed-arm-digest-order"
+_PIN_UNLICENSED_ARM_INVOCATION = "gitleaks-unlicensed-arm-invocation"
+_PIN_UNLICENSED_ARM_SOURCE = "gitleaks-unlicensed-arm-source-flag"
+_PIN_UNLICENSED_ARM_REDACT = "gitleaks-unlicensed-arm-redact"
+_PIN_GUARD_NOT_COMPLEMENTARY = "gitleaks-guard-not-complementary"
+_PIN_VERSION_NOT_JOB_LEVEL = "gitleaks-version-not-job-level"
+_PIN_VERSION_VALUE = "gitleaks-version-value"
+_PIN_VERSION_REDECLARED = "gitleaks-version-redeclared"
+_PIN_CONTINUE_ON_ERROR = "gitleaks-arm-continue-on-error"
+_PIN_FORCED_SUCCESS = "gitleaks-arm-forced-success"
+_PIN_EXIT_CODE = "gitleaks-arm-exit-code"
+
+#: A workflow scalar or mapping key: ``name: value``, at whatever indentation.
+_WORKFLOW_KEY = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_-]*):(?P<value>.*)$")
+
+#: The YAML markers that introduce a block scalar rather than an inline value.
+_BLOCK_SCALAR_MARKERS = frozenset({"|", "|-", "|+", ">", ">-", ">+"})
+
+#: ``sha256sum`` in check mode, and the digest literal it is checked against.
+_SHA256SUM = re.compile(r"\bsha256sum\b")
+_SHA256_CHECK_MODE = re.compile(r"(?<![\w-])(?:-c|--check)(?![\w-])")
+_SHA256_LITERAL = re.compile(r"(?<![\w])[0-9a-f]{64}(?![\w])")
+
+#: The extraction command that must come after the digest check.
+_ARCHIVE_EXTRACT = re.compile(r"\btar\b.*(?<![\w-])-[A-Za-z]*x")
+
+#: ``gitleaks git <path>``, where the binary may be bare, relative or an absolute
+#: path in quotes; the repository path is positional, never a flag.
+_GITLEAKS_GIT = re.compile(
+    r"""(?P<binary>"[^"\s]*gitleaks"?|\.?/?[^\s"']*gitleaks)"""
+    r"""\s+git\s+(?P<path>[^\s-]\S*)"""
+)
+
+#: Flags whose absence keeps a finding visible and the exit code meaningful.
+_REDACT_FLAG = re.compile(r"(?<![\w-])--redact(?![\w-])")
+_SOURCE_FLAG = re.compile(r"(?<![\w-])--source(?![\w-])")
+_EXIT_CODE_FLAG = re.compile(r"(?<![\w-])--exit-code(?![\w-])")
+_FORCED_SUCCESS = re.compile(r"\|\|\s*true\b")
 
 
 def _load_toml(path: Path) -> dict[str, object]:
@@ -342,6 +430,492 @@ def _workflow_commands(text: str) -> list[str]:
         kept = [line for line in block if line and not line.startswith("#")]
         commands.append("\n".join(kept))
     return commands
+
+
+@dataclass(frozen=True)
+class _WorkflowStep:
+    """One entry of a job's ``steps:`` sequence, parsed from the YAML text.
+
+    Only the keys the secret-scan contract pins are kept. Step names, ``with:``
+    inputs and any other key stay free, so a renamed step is not a failure here.
+    """
+
+    position: int
+    condition: str | None
+    uses: str | None
+    run: str
+    continue_on_error: str | None
+    environment: Mapping[str, str]
+
+
+def _strip_inline_comment(value: str) -> str:
+    """Drop a trailing ``# comment`` from a workflow scalar.
+
+    Args:
+        value: Scalar text, with any trailing comment still attached.
+
+    Returns:
+        The scalar alone.
+
+    """
+    marker = value.find(" #")
+    return value if marker < 0 else value[:marker].rstrip()
+
+
+def _workflow_job_body(text: str, job_id: str) -> list[str] | None:
+    """Return the body lines of a job, without the job key itself.
+
+    Blank lines are kept so block scalars stay readable; the returned lines keep
+    their original indentation, which is what makes job-level and step-level keys
+    distinguishable.
+
+    Args:
+        text: Workflow YAML as written.
+        job_id: The job key under ``jobs:``.
+
+    Returns:
+        The job's lines, or ``None`` when the workflow declares no such job.
+
+    """
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if line.strip() != f"{job_id}:":
+            continue
+        if len(line) - len(line.lstrip()) != 2:  # a nested key, not a job key
+            continue
+        body: list[str] = []
+        for following in lines[index + 1 :]:
+            inner = following.strip()
+            if inner and len(following) - len(following.lstrip()) <= 2:
+                break
+            body.append(following)
+        return body
+    return None
+
+
+def _job_scalar(body: list[str], key: str) -> str | None:
+    """Return a scalar the job sets at job level, comments removed.
+
+    Args:
+        body: Job body lines, original indentation intact.
+        key: The job-level key to read.
+
+    Returns:
+        The value, or ``None`` when the job does not set the key.
+
+    """
+    for line in body:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if len(line) - len(line.lstrip()) != 4:
+            continue
+        match = _WORKFLOW_KEY.match(stripped)
+        if match is not None and match.group("key") == key:
+            return _strip_inline_comment(match.group("value").strip())
+    return None
+
+
+def _job_environment(body: list[str]) -> dict[str, str]:
+    """Return the job-level ``env:`` mapping.
+
+    Args:
+        body: Job body lines, original indentation intact.
+
+    Returns:
+        The job-level environment, empty when the job declares none.
+
+    """
+    environment: dict[str, str] = {}
+    inside = False
+    for line in body:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 4:
+            inside = stripped == "env:"
+            continue
+        if not inside or indent != 6:
+            continue
+        match = _WORKFLOW_KEY.match(stripped)
+        if match is not None and match.group("key").isupper():
+            environment[match.group("key")] = _strip_inline_comment(match.group("value").strip())
+    return environment
+
+
+def _parse_step(position: int, lines: list[str]) -> _WorkflowStep:
+    """Parse one step of a ``steps:`` sequence.
+
+    The first line arrives already stripped of ``- `` and every continuation line
+    is dedented by the step's own indentation, so a key at relative indentation 0
+    belongs to the step and anything deeper belongs to that key's block.
+
+    Args:
+        position: Zero-based position of the step in the sequence.
+        lines: The step's lines, relative indentation preserved.
+
+    Returns:
+        The parsed step.
+
+    """
+    scalars: dict[str, str] = {}
+    environment: dict[str, str] = {}
+    command_lines: list[str] = []
+    mode: str | None = None
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            if mode == "run" and command_lines:
+                command_lines.append("")
+            continue
+        if len(line) - len(line.lstrip()) == 0:
+            match = _WORKFLOW_KEY.match(stripped)
+            assert match is not None, (
+                f"step {position + 1} has a line that is not a 'key: value' pair: {stripped!r}"
+            )
+            key = str(match.group("key"))
+            value = _strip_inline_comment(match.group("value").strip())
+            mode = key
+            if key == "run":
+                command_lines = [] if value in _BLOCK_SCALAR_MARKERS else [value]
+            elif key == "env":
+                environment = {}
+            else:
+                scalars[key] = value
+            continue
+        if mode == "run":
+            command_lines.append(stripped)
+        elif mode == "env":
+            entry = _WORKFLOW_KEY.match(stripped)
+            if entry is not None:
+                environment[entry.group("key")] = _strip_inline_comment(
+                    entry.group("value").strip()
+                )
+    return _WorkflowStep(
+        position=position,
+        condition=scalars.get("if"),
+        uses=scalars.get("uses"),
+        run="\n".join(command_lines).strip(),
+        continue_on_error=scalars.get("continue-on-error"),
+        environment=environment,
+    )
+
+
+def _workflow_steps(body: list[str]) -> list[_WorkflowStep] | None:
+    """Parse the ``steps:`` sequence of a job.
+
+    Args:
+        body: Job body lines, original indentation intact.
+
+    Returns:
+        The steps in file order, or ``None`` when the job declares none.
+
+    """
+    starts = [index for index, line in enumerate(body) if line.strip() == "steps:"]
+    if not starts:
+        return None
+    chunks: list[list[str]] = []
+    current: list[str] | None = None
+    key_indent = 0
+    for line in body[starts[0] + 1 :]:
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip())
+        if not stripped or stripped.startswith("#"):
+            if current is not None:
+                current.append("")
+            continue
+        if indent <= 4:
+            break
+        if indent == 6 and stripped.startswith("- "):
+            key_indent = indent + 2
+            current = [stripped[2:]]
+            chunks.append(current)
+            continue
+        assert current is not None, "a steps: sequence cannot start with an unkeyed line"
+        current.append(line[key_indent:])
+    if not chunks:
+        return None
+    return [_parse_step(position, chunk) for position, chunk in enumerate(chunks)]
+
+
+def _condition_expression(condition: str | None) -> str:
+    """Normalize a step ``if:`` into the expression it evaluates.
+
+    Args:
+        condition: The ``if:`` value as written, ``None`` when the step has none.
+
+    Returns:
+        The expression with the ``${{ }}`` wrapper and all whitespace runs removed.
+
+    """
+    if condition is None:
+        return ""
+    text = condition.strip()
+    if text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2]
+    return " ".join(text.split())
+
+
+def _command_lines(command: str) -> list[str]:
+    """Split a run body into its non-empty, stripped lines.
+
+    Args:
+        command: The run body.
+
+    Returns:
+        The lines that carry a command.
+
+    """
+    return [line.strip() for line in command.splitlines() if line.strip()]
+
+
+def _unlicensed_arm_violations(step: _WorkflowStep) -> dict[str, str]:
+    """Report every way the licence-free CLI arm breaks the pinned contract.
+
+    Args:
+        step: The step guarded by ``env.GITLEAKS_LICENSE == ''``.
+
+    Returns:
+        Violation code to detail; empty when the arm is exactly as pinned.
+
+    """
+    violations: dict[str, str] = {}
+    assert step.run, "the caller only inspects a step that has a run body"
+    command = step.run
+    if GITLEAKS_RELEASE_URL not in command or GITLEAKS_ARCHIVE not in command:
+        violations[_PIN_UNLICENSED_ARM_DOWNLOAD] = (
+            f"the licence-free arm must download {GITLEAKS_ARCHIVE} from "
+            f"{GITLEAKS_RELEASE_URL}, got: {command!r}"
+        )
+    lines = _command_lines(command)
+    verified = [
+        position
+        for position, line in enumerate(lines)
+        if _SHA256SUM.search(line)
+        and _SHA256_CHECK_MODE.search(line)
+        and _SHA256_LITERAL.search(line)
+    ]
+    extracted = [position for position, line in enumerate(lines) if _ARCHIVE_EXTRACT.search(line)]
+    invoked = [position for position, line in enumerate(lines) if _GITLEAKS_GIT.search(line)]
+    if not verified:
+        violations[_PIN_UNLICENSED_ARM_DIGEST] = (
+            "the licence-free arm must verify the archive against a 64-lowercase-hex "
+            f"sha256 literal with `sha256sum -c` before extracting it, got: {command!r}"
+        )
+    elif (extracted and verified[0] > extracted[0]) or (invoked and verified[0] > invoked[0]):
+        violations[_PIN_UNLICENSED_ARM_DIGEST_ORDER] = (
+            "the licence-free arm must verify the sha256 before it extracts or runs "
+            f"the archive, got: {command!r}"
+        )
+    if not invoked:
+        violations[_PIN_UNLICENSED_ARM_INVOCATION] = (
+            "the licence-free arm must run the binary in git mode as "
+            f"`gitleaks git <path>`, got: {command!r}"
+        )
+    else:
+        invocation = _GITLEAKS_GIT.search(command)
+        assert invocation is not None, f"the gitleaks git invocation vanished from {command!r}"
+        if invocation.group("path").startswith("-"):
+            violations[_PIN_UNLICENSED_ARM_INVOCATION] = (
+                "the repository path must be positional after `gitleaks git`; it may "
+                f"not be a flag, got: {command!r}"
+            )
+    if not _REDACT_FLAG.search(command):
+        violations[_PIN_UNLICENSED_ARM_REDACT] = (
+            "the licence-free arm must pass --redact so a finding is never printed "
+            f"in clear, got: {command!r}"
+        )
+    if _SOURCE_FLAG.search(command):
+        violations[_PIN_UNLICENSED_ARM_SOURCE] = (
+            "`--source` is not a flag of the git subcommand in "
+            f"{PINNED_GITLEAKS_VERSION}; the repository path is positional: {command!r}"
+        )
+    return violations
+
+
+def _version_violations(
+    environment: Mapping[str, str], steps: list[_WorkflowStep]
+) -> dict[str, str]:
+    """Report every way the engine version is declared twice or at the wrong level.
+
+    Args:
+        environment: The job-level ``env:`` mapping.
+        steps: The job's parsed steps.
+
+    Returns:
+        Violation code to detail; empty when the version is pinned once.
+
+    """
+    violations: dict[str, str] = {}
+    declared = environment.get("GITLEAKS_VERSION")
+    if declared is None:
+        violations[_PIN_VERSION_NOT_JOB_LEVEL] = (
+            "the job must declare GITLEAKS_VERSION once at job level, so both arms "
+            "run the same engine; it is declared at step level or not at all"
+        )
+    elif declared.strip("\"'") != PINNED_GITLEAKS_VERSION:
+        violations[_PIN_VERSION_VALUE] = (
+            f"GITLEAKS_VERSION must be {PINNED_GITLEAKS_VERSION!r}, got {declared!r}"
+        )
+    redeclared = [
+        str(step.position + 1) for step in steps if "GITLEAKS_VERSION" in step.environment
+    ]
+    if redeclared:
+        violations[_PIN_VERSION_REDECLARED] = (
+            "GITLEAKS_VERSION must be declared once, at job level; step(s) "
+            f"{', '.join(redeclared)} declare a second engine version"
+        )
+    return violations
+
+
+def _arm_violations(steps: list[_WorkflowStep]) -> dict[str, str]:
+    """Report every way the two secret-scan arms break their pinned guards.
+
+    Args:
+        steps: The job's parsed steps.
+
+    Returns:
+        Violation code to detail; empty when one licensed and one licence-free arm
+        exist and their guards are complementary.
+
+    """
+    violations: dict[str, str] = {}
+    licensed = [step for step in steps if step.uses == GITLEAKS_ACTION]
+    unlicensed = [
+        step
+        for step in steps
+        if step.run and _condition_expression(step.condition) == UNLICENSED_ARM_GUARD
+    ]
+    if len(licensed) != 1:
+        violations[_PIN_LICENSED_ARM_COUNT] = (
+            "exactly one step must run the licensed gitleaks action "
+            f"({GITLEAKS_ACTION} # v3), found {len(licensed)}"
+        )
+    elif _condition_expression(licensed[0].condition) != LICENSED_ARM_GUARD:
+        violations[_PIN_LICENSED_ARM_GUARD] = (
+            "the licensed arm must run only when the licence is present "
+            f"(`if: {LICENSED_ARM_GUARD}`), got {licensed[0].condition!r}"
+        )
+    if len(unlicensed) != 1:
+        violations[_PIN_UNLICENSED_ARM_COUNT] = (
+            "the job must run exactly one licence-free gitleaks CLI step, guarded by "
+            f"`if: {UNLICENSED_ARM_GUARD}`, so a head without the licence still "
+            f"scans; found {len(unlicensed)}"
+        )
+    else:
+        violations.update(_unlicensed_arm_violations(unlicensed[0]))
+    stray = [
+        str(step.position + 1)
+        for step in steps
+        if "GITLEAKS_LICENSE" in _condition_expression(step.condition)
+        and _condition_expression(step.condition) not in {LICENSED_ARM_GUARD, UNLICENSED_ARM_GUARD}
+    ]
+    if stray:
+        violations[_PIN_GUARD_NOT_COMPLEMENTARY] = (
+            "the two arms must guard the licence in opposite directions "
+            f"({LICENSED_ARM_GUARD} / {UNLICENSED_ARM_GUARD}); step(s) "
+            f"{', '.join(stray)} test it some other way"
+        )
+    return violations
+
+
+def _strictness_violations(steps: list[_WorkflowStep]) -> dict[str, str]:
+    """Report every way the job could turn a leak into a passing check-run.
+
+    Args:
+        steps: The job's parsed steps.
+
+    Returns:
+        Violation code to detail; empty when a leak still fails the job.
+
+    """
+    violations: dict[str, str] = {}
+    ignoring = [
+        str(step.position + 1)
+        for step in steps
+        if _condition_expression(step.continue_on_error) == "true"
+    ]
+    if ignoring:
+        violations[_PIN_CONTINUE_ON_ERROR] = (
+            "no secret-scan step may set continue-on-error: true — a leak must "
+            f"publish a failed check-run; step(s) {', '.join(ignoring)} do"
+        )
+    forcing = [str(step.position + 1) for step in steps if _FORCED_SUCCESS.search(step.run)]
+    if forcing:
+        violations[_PIN_FORCED_SUCCESS] = (
+            "no secret-scan step may end its command with `|| true`, which turns a "
+            f"leak into a passing check-run; step(s) {', '.join(forcing)} do"
+        )
+    overriding = [str(step.position + 1) for step in steps if _EXIT_CODE_FLAG.search(step.run)]
+    if overriding:
+        violations[_PIN_EXIT_CODE] = (
+            "the gitleaks CLI exit code must stay at its default (1) so a leak fails "
+            f"the job; step(s) {', '.join(overriding)} override --exit-code"
+        )
+    return violations
+
+
+def _secret_scan_violations(text: str) -> dict[str, str]:
+    """Report every way a workflow breaks the two-arm secret-scan contract.
+
+    The contract is fixed by the OP-153 decision card: the ``secret-scan`` job
+    stays unconditional, carries the licence and the engine version once at job
+    level, and runs one licensed action arm plus one licence-free CLI arm whose
+    guards are complementary. Repository secrets never reach a
+    ``dependabot[bot]``-triggered run, so an action-only job cannot scan a bot head.
+
+    Args:
+        text: Workflow YAML as written, so a synthetic workflow can be checked too.
+
+    Returns:
+        Violation code to detail; empty when every pin holds.
+
+    """
+    body = _workflow_job_body(text, SCAN_JOB_ID)
+    if body is None:
+        return {
+            _PIN_JOB_MISSING: (
+                f"the workflow must define the {SCAN_JOB_ID} job: its "
+                f"{SCAN_JOB_NAME!r} check-run is a gating name (conventions §10.1 G3)"
+            )
+        }
+    steps = _workflow_steps(body)
+    if steps is None:
+        return {
+            _PIN_STEPS_MISSING: (f"the {SCAN_JOB_ID} job must declare a non-empty steps: sequence")
+        }
+    violations: dict[str, str] = {}
+    name = _job_scalar(body, "name")
+    if name != SCAN_JOB_NAME:
+        violations[_PIN_JOB_NAME] = (
+            f"the job name must be {SCAN_JOB_NAME!r} so the gating check-run "
+            f"keeps its name (conventions §10.1 G3), got {name!r}"
+        )
+    condition = _job_scalar(body, "if")
+    if condition is not None:
+        violations[_PIN_JOB_CONDITIONAL] = (
+            "the job must carry no job-level if:, so the check-run is published on "
+            f"every head (conventions §10.1 G2/G3), got `if: {condition}`"
+        )
+    environment = _job_environment(body)
+    licence = environment.get("GITLEAKS_LICENSE")
+    if licence != GITLEAKS_LICENCE:
+        violations[_PIN_LICENCE_NOT_JOB_LEVEL] = (
+            f"the job must define GITLEAKS_LICENSE: {GITLEAKS_LICENCE} at job level, "
+            "because `secrets` is not available in a step if:; got "
+            f"{licence!r} (the licence must be one job-level env value)"
+        )
+    repeated = [str(step.position + 1) for step in steps if "GITLEAKS_LICENSE" in step.environment]
+    if repeated:
+        violations[_PIN_LICENCE_IN_STEP] = (
+            "the licence must stay one job-level env value; step(s) "
+            f"{', '.join(repeated)} declare GITLEAKS_LICENSE again"
+        )
+    violations.update(_version_violations(environment, steps))
+    violations.update(_arm_violations(steps))
+    violations.update(_strictness_violations(steps))
+    return violations
 
 
 def _is_placeholder(value: str) -> bool:
@@ -781,3 +1355,144 @@ class TestContinuousIntegration:
             f"(conventions §8 pins ruff and ty): {offenders}; the local gates would pass "
             "while the pull request check fails"
         )
+
+
+def _assert_no_violations(violations: Mapping[str, str], *codes: str) -> None:
+    """Fail with the recorded detail when one of this spec's pins is broken.
+
+    Args:
+        violations: The code-to-detail map returned by ``_secret_scan_violations``.
+        *codes: The violation codes the calling spec owns.
+
+    """
+    reported = [f"{code}: {violations[code]}" for code in codes if code in violations]
+    assert reported == [], "; ".join(reported)
+
+
+class TestSecretScanWorkflow:
+    """U11 — the secret scan runs on every head, with or without the licence.
+
+    A ``dependabot[bot]`` head never receives repository secrets, so the licensed
+    action refuses to run there and the ``Secret scan (gitleaks)`` check-run — a
+    gating name under conventions §10.1 G3 — fails on exactly the heads that edit
+    ``.github/workflows``. These pins keep that check-run unconditional and give it
+    a licence-free arm, so §9's "``gitleaks`` scans every PR" still holds, and a
+    real leak still fails the job.
+    """
+
+    def test_the_secret_scan_job_keeps_the_gating_check_run_name(self, repo_root: Path) -> None:
+        """The job must stay ``Secret scan (gitleaks)``, the name §10.1 G3 pins."""
+        violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_JOB_MISSING, _PIN_JOB_NAME)
+
+    def test_the_secret_scan_job_has_no_job_level_if(self, repo_root: Path) -> None:
+        """No job-level ``if:`` may hide the check-run from a bot head."""
+        violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_JOB_MISSING, _PIN_JOB_CONDITIONAL)
+
+    def test_the_licence_is_a_job_level_environment_value(self, repo_root: Path) -> None:
+        """Both arms must test one job-level ``GITLEAKS_LICENSE`` value."""
+        violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_LICENCE_NOT_JOB_LEVEL)
+
+    def test_no_step_declares_the_licence_itself(self, repo_root: Path) -> None:
+        """The licence must stay one value, not be repeated inside a step."""
+        violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_LICENCE_IN_STEP)
+
+    def test_exactly_one_step_runs_the_licensed_gitleaks_action(self, repo_root: Path) -> None:
+        """Exactly one step may use the pinned ``gitleaks-action``."""
+        violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_LICENSED_ARM_COUNT)
+
+    def test_the_licensed_arm_runs_only_when_the_licence_is_present(self, repo_root: Path) -> None:
+        """The action step must be guarded by ``env.GITLEAKS_LICENSE != ''``."""
+        violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_LICENSED_ARM_GUARD)
+
+    def test_exactly_one_licence_free_arm_runs_without_the_licence(self, repo_root: Path) -> None:
+        """Exactly one run step must be guarded by ``env.GITLEAKS_LICENSE == ''``."""
+        violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_STEPS_MISSING, _PIN_UNLICENSED_ARM_COUNT)
+
+    def test_the_two_arms_guard_the_licence_in_opposite_directions(self, repo_root: Path) -> None:
+        """No third step may test the licence some other way."""
+        violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_GUARD_NOT_COMPLEMENTARY)
+
+    def test_the_licence_free_arm_downloads_the_pinned_release(self, repo_root: Path) -> None:
+        """The fallback must fetch the archive from the ``v${GITLEAKS_VERSION}`` release."""
+        violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
+
+        _assert_no_violations(
+            violations,
+            _PIN_UNLICENSED_ARM_COUNT,
+            _PIN_UNLICENSED_ARM_DOWNLOAD,
+        )
+
+    def test_the_licence_free_arm_verifies_the_sha256_before_extracting(
+        self, repo_root: Path
+    ) -> None:
+        """The archive must be checked against a 64-hex literal before extraction."""
+        violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
+
+        _assert_no_violations(
+            violations,
+            _PIN_UNLICENSED_ARM_COUNT,
+            _PIN_UNLICENSED_ARM_DIGEST,
+            _PIN_UNLICENSED_ARM_DIGEST_ORDER,
+        )
+
+    def test_the_licence_free_arm_runs_gitleaks_git_with_redaction(self, repo_root: Path) -> None:
+        """The fallback must scan the repository as ``gitleaks git <path> --redact``."""
+        violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
+
+        _assert_no_violations(
+            violations,
+            _PIN_UNLICENSED_ARM_COUNT,
+            _PIN_UNLICENSED_ARM_INVOCATION,
+            _PIN_UNLICENSED_ARM_SOURCE,
+            _PIN_UNLICENSED_ARM_REDACT,
+        )
+
+    def test_the_engine_version_is_declared_once_at_job_level(self, repo_root: Path) -> None:
+        """``GITLEAKS_VERSION: "8.30.1"`` must be a job-level value."""
+        violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
+
+        _assert_no_violations(
+            violations,
+            _PIN_VERSION_NOT_JOB_LEVEL,
+            _PIN_VERSION_VALUE,
+        )
+
+    def test_the_licensed_arm_does_not_redeclare_the_engine_version(self, repo_root: Path) -> None:
+        """No step may pin a second engine version of its own."""
+        violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_VERSION_REDECLARED)
+
+    def test_no_secret_scan_step_sets_continue_on_error(self, repo_root: Path) -> None:
+        """A leak must never be absorbed by ``continue-on-error``."""
+        violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_CONTINUE_ON_ERROR)
+
+    def test_no_secret_scan_step_forces_success(self, repo_root: Path) -> None:
+        """A leak must never be absorbed by a trailing ``|| true``."""
+        violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_FORCED_SUCCESS)
+
+    def test_the_gitleaks_exit_code_stays_at_its_default(self, repo_root: Path) -> None:
+        """The CLI must keep exit code 1 for a finding, so the job fails."""
+        violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_EXIT_CODE)
