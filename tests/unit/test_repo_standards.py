@@ -5404,7 +5404,7 @@ class TestRequiredCheckFence:
         ``((false) && (true))`` pairs an outer ``(`` with the ``)`` that closes the
         first conjunct, which leaves ``false) && (true``: the ``&&`` that joins the
         two conjuncts is then read inside a bracket, the compound reaches no
-        literal and the disarm is missed. Both conjuncts there are the same
+        literal and the disarm is missed. Both spellings above are the same
         constant false, so the condition never runs, with or without a ``${{ }}``
         wrapper around the pair.
         """
