@@ -34,14 +34,16 @@ YAML anchor or tag tokens, in either order (``&a "${NAME}"``,
 ``!!str "${NAME}"``, ``!!str &a "${NAME}"``), each of which decorates the node
 and leaves compose interpolating what follows it, a value that is only those
 tokens (``KEY: &a``, ``KEY: !!str``), which has no node behind it and writes
-nothing, a quoted key (``"KEY": ${NAME}``), a block list entry (``- KEY``,
+nothing, an alias whose ``&name`` anchor writes no value (``KEY: *tok`` with
+``x-token: &tok ""``, which compose resolves to ``""``), a quoted empty scalar
+(``KEY: ""``), a quoted key (``"KEY": ${NAME}``), a block list entry (``- KEY``,
 quoted or not), which passes the shell environment through, an
 interpolation whose ``:-`` default is empty (``${NAME:-}``, which compose
 resolves to ``""``), or a flow mapping (``environment: {KEY: value, …}``),
 whether it fits on one line, spans several, quotes its keys or carries a
 trailing comment. A shape that *does* commit a value — a ``:-`` default that
-supplies one, or a literal, with or without an anchor or tag token in front of
-it — is an offender. ``.env.example``
+supplies one, or a non-empty literal, with or without an anchor or tag token in
+front of it — is an offender. ``.env.example``
 is stricter than a sentinel word: its values are empty or one
 ``<angle-bracketed>`` token once compose's env parser has stripped one matching
 quote pair and an unquoted `` #…`` comment, because ``example-password-2026``
@@ -113,6 +115,14 @@ LEADING_NODE_PROPERTY = re.compile(r"(?P<property>[&!][^\s]*)\s+(?P<value>.*)", 
 #: resolves such a value to ``""`` or to null, so it writes no credential; the
 #: same fail-closed pass-through a bare ``KEY:`` gets.
 NODE_PROPERTY_ONLY = re.compile(r"[&!]\S*(?:\s+[&!]\S*)*")
+
+#: One anchor definition written on a single line: the ``&name`` token and the node
+#: it decorates. The name has to end at whitespace or the line end, so a token
+#: glued to a value (``&a:hunter2``) is not read as a definition of ``a``.
+ANCHOR_DEFINITION = re.compile(r"(?<![*&\w])&(?P<name>\w[\w-]*)(?=\s|$)(?:\s+(?P<node>.*))?$")
+
+#: A YAML alias used as the whole written value: ``*name``.
+ALIAS_VALUE = re.compile(r"\*(?P<name>\w[\w-]*)")
 
 #: An immutable image reference: a lowercase 64-hex digest at the end of the name.
 IMMUTABLE_IMAGE_SUFFIX = re.compile(r"@sha256:[0-9a-f]{64}$")
@@ -399,9 +409,14 @@ def _compose_environment_assignments(text: str) -> list[tuple[str, str]]:
     reference writes no value at this level and is not parsed, and so does a
     ``!reset``/``!override`` tag that replaces the whole ``environment:`` value.
     Neither is an alias or a merge key used as the whole ``environment:`` value.
-    An alias used as a credential *value* is read and reported, because the
-    anchored node decides the verdict: the entry commits the literal the alias
-    names, exactly as that literal would. A tag in front of a credential *value*
+    An alias used as a credential *value* is read and reported: the ``&name
+    VALUE`` definition it names is looked up in the same file, and the node behind
+    the anchor decides, so ``SRH_TOKEN: *tok`` is an offender exactly when
+    ``x-token: &tok "literal"`` is and is accepted when that node writes no value
+    (``&tok ""``, ``&tok "${NAME:-}"``, or a bare ``&tok``). An alias whose
+    definition is not written on one line — no definition at all, or a node
+    continued on the next line — is not resolved and is reported as written, so
+    it fails closed. A tag in front of a credential *value*
     is read the same way: every leading anchor or tag token is peeled and the
     value behind them decides, so ``SRH_TOKEN: !override "literal"`` is an
     offender exactly as that literal would be, while a value that is only those
@@ -521,7 +536,10 @@ def _writes_no_value(value: str) -> bool:
     A bare interpolation and an interpolation with an *empty* fallback both
     resolve to ``""`` when the variable is not set: compose reads ``${NAME:-}``
     as "no default", so neither shape can seed a working credential. Any other
-    default, and any literal, supplies a value.
+    default, and any non-empty literal, supplies a value. A written *empty*
+    scalar (``KEY: ""`` or ``KEY: ''``) writes nothing either: compose strips the
+    quotes and resolves ``""``, so it seeds no credential where a sentinel word
+    would.
 
     The value may carry any number of leading YAML anchor (``&a``) or tag
     (``!!str``, ``!foo``) tokens, in either order. Those tokens decorate the node
@@ -532,25 +550,121 @@ def _writes_no_value(value: str) -> bool:
     What is behind the tokens is still judged on its own, because compose
     resolves a default or a literal there too.
 
+    An alias (``KEY: *tok``) never reaches this predicate as an alias: the caller
+    resolves it to the node its anchor defines, so an alias is judged exactly as
+    that node would be.
+
     Args:
-        value: The value as written after ``:`` or ``=``.
+        value: The value as written after ``:`` or ``=``, with any alias already
+            resolved.
 
     Returns:
-        True when the value is one bare interpolation or one interpolation whose
-        ``:-``/``-`` fallback is empty, behind any number of anchor and tag
-        tokens, or is nothing but those tokens.
+        True when the value is a written empty scalar, one bare interpolation or
+        one interpolation whose ``:-``/``-`` fallback is empty, behind any number
+        of anchor and tag tokens, or is nothing but those tokens.
 
     """
     scalar = _peel_node_property(value)
     if NODE_PROPERTY_ONLY.fullmatch(scalar) is not None:
+        return True
+    if not _unquote(scalar):
         return True
     if _is_bare_interpolation(scalar):
         return True
     return EMPTY_DEFAULT_INTERPOLATION.fullmatch(_unquote(scalar)) is not None
 
 
+def _anchor_node(lines: Sequence[str], index: int, line: str, match: re.Match[str]) -> str | None:
+    """Return the node written by one anchor definition.
+
+    A definition's node is the rest of its own line, with an inline comment
+    removed. A definition with nothing after the token may still have a node: YAML
+    lets it continue on a following, more-indented line. This pin reads one line
+    at a time, so that node is not read — the definition reports ``None`` and the
+    alias that names it is reported as written, which keeps the shape fail-closed.
+
+    Args:
+        lines: The file's lines.
+        index: Position of the definition's line in ``lines``.
+        line: The definition's line, right-stripped.
+        match: The anchor definition matched on that line.
+
+    Returns:
+        The node as written, ``""`` when the definition writes no node at all, and
+        ``None`` when the node is not written on the definition's own line.
+
+    """
+    node = _INLINE_COMMENT.sub("", cast("str", match.group("node") or "")).strip()
+    if node:
+        return node
+    indent = len(line) - len(line.lstrip())
+    for raw_line in lines[index + 1 :]:
+        candidate = raw_line.rstrip()
+        if not candidate.strip() or candidate.lstrip().startswith("#"):
+            continue
+        return None if len(candidate) - len(candidate.lstrip()) > indent else ""
+    return ""
+
+
+def _anchor_definitions(text: str) -> dict[str, str | None]:
+    """Read every ``&name`` anchor definition written on one line of the file.
+
+    Compose replaces an alias with the node its anchor decorates, so the pin has
+    to see that node to judge an alias entry by what compose commits. Definitions
+    are read as text from the whole file, because YAML requires the anchor before
+    the alias and a file is free to define it anywhere above.
+
+    Args:
+        text: Contents of ``docker-compose.yml``.
+
+    Returns:
+        One entry per anchor name: the node as written, ``""`` for a definition
+        with no node, and ``None`` for a node this pin does not read. Every
+        definition in the file is read, and a name defined twice keeps its last
+        definition; an anchor defined below the alias that names it is therefore
+        resolved too, which cannot let a value through because compose rejects
+        such a file outright.
+
+    """
+    definitions: dict[str, str | None] = {}
+    lines = text.splitlines()
+    for index, raw_line in enumerate(lines):
+        line = raw_line.rstrip()
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        for match in ANCHOR_DEFINITION.finditer(line):
+            definitions[cast("str", match.group("name"))] = _anchor_node(lines, index, line, match)
+    return definitions
+
+
+def _alias_node(value: str, definitions: Mapping[str, str | None]) -> str:
+    """Return the node an alias names, or the value as written.
+
+    Args:
+        value: The value as written after ``:`` or ``=``.
+        definitions: Every anchor definition the file writes.
+
+    Returns:
+        The node the alias names, or the value unchanged when it is not an alias
+        or its definition is not read. An unresolved alias stays visible, so the
+        caller reports it as written instead of accepting a value it never read.
+
+    """
+    scalar = _peel_node_property(value)
+    match = ALIAS_VALUE.fullmatch(scalar)
+    if match is None:
+        return value
+    node = definitions.get(cast("str", match.group("name")))
+    return value if node is None else node
+
+
 def _credential_report(text: str) -> tuple[list[str], list[str]]:
     """Report the credential pin's verdict over a compose file's text.
+
+    An alias entry is judged by the node its ``&name`` anchor defines, because
+    that node is what compose commits; the report always quotes the entry as
+    written. An alias this pin cannot resolve is reported as written, so an
+    unread value is never accepted.
 
     Args:
         text: Contents of ``docker-compose.yml``.
@@ -561,12 +675,15 @@ def _credential_report(text: str) -> tuple[list[str], list[str]]:
 
     """
     assignments = _compose_environment_assignments(text)
+    definitions = _anchor_definitions(text)
     declared = {key for key, _ in assignments}
     missing = [key for key in CREDENTIAL_ENVIRONMENT_KEYS if key not in declared]
     offenders = [
         f"{key}: {value}"
         for key, value in assignments
-        if key in CREDENTIAL_ENVIRONMENT_KEYS and value.strip() and not _writes_no_value(value)
+        if key in CREDENTIAL_ENVIRONMENT_KEYS
+        and value.strip()
+        and not _writes_no_value(_alias_node(value, definitions))
     ]
     return missing, offenders
 
@@ -715,6 +832,24 @@ def _compose_document(entries: Sequence[str]) -> str:
         *(f"      {entry}" for entry in entries),
     ]
     return "\n".join(lines) + "\n"
+
+
+def _compose_document_with_anchors(definitions: Sequence[str], entries: Sequence[str]) -> str:
+    """Build a compose document whose environment entries may alias an anchor.
+
+    YAML defines an anchor before the alias that names it, so the definitions are
+    written above ``services:`` as top-level ``x-`` extension fields, which compose
+    reads and then ignores as configuration.
+
+    Args:
+        definitions: Lines written at the top level, each defining one anchor.
+        entries: Environment entries, written as they would appear in the file.
+
+    Returns:
+        The compose document as text.
+
+    """
+    return "".join(f"{definition}\n" for definition in definitions) + _compose_document(entries)
 
 
 def _compose_flow_environment_document(token: str) -> str:
@@ -1042,6 +1177,49 @@ CREDENTIAL_FREE_SHAPES = (
         ),
         id="flow-mapping-with-stacked-tokens",
     ),
+    pytest.param(
+        _compose_document_with_anchors(
+            ('x-token: &tok ""',),
+            (
+                "SRH_TOKEN: *tok",
+                "MINIO_ROOT_USER: ${MINIO_ROOT_USER}",
+                "MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}",
+            ),
+        ),
+        id="alias-to-an-empty-literal",
+    ),
+    pytest.param(
+        _compose_document_with_anchors(
+            ('x-token: &tok "${UPSTASH_REDIS_REST_TOKEN:-}"',),
+            (
+                "SRH_TOKEN: *tok",
+                "MINIO_ROOT_USER: ${MINIO_ROOT_USER}",
+                "MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}",
+            ),
+        ),
+        id="alias-to-an-empty-default",
+    ),
+    pytest.param(
+        _compose_document_with_anchors(
+            ("x-token: &tok ${UPSTASH_REDIS_REST_TOKEN}",),
+            (
+                "SRH_TOKEN: *tok",
+                "MINIO_ROOT_USER: ${MINIO_ROOT_USER}",
+                "MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}",
+            ),
+        ),
+        id="alias-to-a-bare-interpolation",
+    ),
+    pytest.param(
+        _compose_document(
+            (
+                'SRH_TOKEN: ""',
+                "MINIO_ROOT_USER: ${MINIO_ROOT_USER}",
+                "MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}",
+            )
+        ),
+        id="empty-literal-value",
+    ),
 )
 
 
@@ -1175,10 +1353,11 @@ def test_a_credential_free_shape_is_accepted(document: str) -> None:
     """A shape that names every credential and writes no value is accepted.
 
     Compose reads each of these as the same empty interpolation: a quoted key, a
-    quoted value, a value behind one anchor or tag token or behind both at once,
-    a comment after the flow mapping's closing brace, a flow mapping spread over
-    several lines, and an empty ``:-`` default. Reporting one of them as a
-    missing credential would pin a shape the file does pass.
+    quoted value, an empty quoted scalar, a value behind one anchor or tag token
+    or behind both at once, an alias whose anchor writes nothing, a comment after
+    the flow mapping's closing brace, a flow mapping spread over several lines,
+    and an empty ``:-`` default. Reporting one of them as a missing credential
+    would pin a shape the file does pass.
     """
     assert _credential_report(document) == ([], [])
 
@@ -1220,6 +1399,13 @@ def test_a_credential_free_shape_resolves_to_no_value(document: str, tmp_path: P
             "SRH_TOKEN: '${UPSTASH_REDIS_REST_TOKEN}'",
             ([], []),
             id="single-quoted-mapping",
+        ),
+        pytest.param('SRH_TOKEN: ""', ([], []), id="empty-double-quoted-literal"),
+        pytest.param("SRH_TOKEN: ''", ([], []), id="empty-single-quoted-literal"),
+        pytest.param(
+            'SRH_TOKEN: "   "',
+            ([], ['SRH_TOKEN: "   "']),
+            id="whitespace-literal",
         ),
         pytest.param("SRH_TOKEN:", ([], []), id="null-mapping-pass-through"),
         pytest.param("SRH_TOKEN: &a", ([], []), id="anchor-only-value"),
@@ -1313,9 +1499,11 @@ def test_credential_environment_verdict(entry: str, expected: tuple[list[str], l
     """Each shape compose accepts is judged by what it writes, not how it is quoted.
 
     A shape that names the variable and commits nothing passes, whether it is a
-    mapping interpolation, the same value in YAML quotes, a quoted key, or a bare
+    mapping interpolation, the same value in YAML quotes, a quoted key, a quoted
+    empty scalar (``""`` or ``''``, which compose resolves to ``""``), or a bare
     list entry that passes the shell environment through. A shape that supplies a
-    ``:-`` fallback or writes a literal is reported with the offending line.
+    ``:-`` fallback or writes a non-empty literal is reported with the offending
+    line.
     """
     entries = (
         entry,
@@ -1324,6 +1512,143 @@ def test_credential_environment_verdict(entry: str, expected: tuple[list[str], l
     )
 
     assert _credential_report(_compose_document(entries)) == expected
+
+
+@pytest.mark.parametrize(
+    ("definitions", "entry", "expected"),
+    [
+        pytest.param(
+            'x-token: &tok "supersecretliteral"',
+            "SRH_TOKEN: *tok",
+            ([], ["SRH_TOKEN: *tok"]),
+            id="alias-to-a-literal",
+        ),
+        pytest.param(
+            'x-token: &tok "${UPSTASH_REDIS_REST_TOKEN:-dev-token}"',
+            "SRH_TOKEN: *tok",
+            ([], ["SRH_TOKEN: *tok"]),
+            id="alias-to-a-non-empty-default",
+        ),
+        pytest.param(
+            'x-token: &tok ""',
+            "SRH_TOKEN: *tok",
+            ([], []),
+            id="alias-to-an-empty-literal",
+        ),
+        pytest.param(
+            'x-token: &tok "${UPSTASH_REDIS_REST_TOKEN:-}"',
+            "SRH_TOKEN: *tok",
+            ([], []),
+            id="alias-to-an-empty-default",
+        ),
+        pytest.param(
+            "x-token: &tok ${UPSTASH_REDIS_REST_TOKEN}",
+            "SRH_TOKEN: *tok",
+            ([], []),
+            id="alias-to-a-bare-interpolation",
+        ),
+        pytest.param(
+            "x-token: &tok",
+            "SRH_TOKEN: *tok",
+            ([], []),
+            id="alias-to-a-null-node",
+        ),
+        pytest.param(
+            'x-token: &tok !!str ""',
+            "SRH_TOKEN: *tok",
+            ([], []),
+            id="alias-to-a-tagged-empty-node",
+        ),
+        pytest.param(
+            "",
+            "SRH_TOKEN: *tok",
+            ([], ["SRH_TOKEN: *tok"]),
+            id="alias-with-no-definition",
+        ),
+        pytest.param(
+            'x-token: &tok\n  "hunter2"',
+            "SRH_TOKEN: *tok",
+            ([], ["SRH_TOKEN: *tok"]),
+            id="alias-to-a-node-continued-on-the-next-line",
+        ),
+    ],
+)
+def test_an_alias_as_a_credential_value_is_judged_by_the_node_it_names(
+    definitions: str, entry: str, expected: tuple[list[str], list[str]]
+) -> None:
+    """An alias is judged by the node its anchor defines, not by the alias name.
+
+    The alias itself writes nothing, so the ``&name VALUE`` definition it names
+    decides what compose commits and therefore whether the entry is an offender.
+    An empty literal, an empty ``:-`` default, a bare interpolation, a tagged
+    empty node and a node that is nothing at all write nothing: the entry that
+    aliases them passes. A literal or a non-empty default behind the anchor is
+    reported, exactly as the written literal would be, and the report quotes the
+    entry as written, not the node.
+
+    An alias this pin cannot resolve is reported as written, which is the
+    fail-closed direction: an undefined anchor is a file compose rejects, and a
+    node continued on the next line is a value the pin has not read, so neither
+    may pass as accepted.
+    """
+    entries = (
+        entry,
+        "MINIO_ROOT_USER: ${MINIO_ROOT_USER}",
+        "MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}",
+    )
+
+    assert _credential_report(_compose_document_with_anchors((definitions,), entries)) == expected
+
+
+@pytest.mark.parametrize(
+    ("definitions", "entry", "resolved"),
+    [
+        pytest.param(
+            'x-token: &tok "supersecretliteral"',
+            "SRH_TOKEN: *tok",
+            "supersecretliteral",
+            id="alias-to-a-literal",
+        ),
+        pytest.param('x-token: &tok ""', "SRH_TOKEN: *tok", "", id="alias-to-an-empty-literal"),
+        pytest.param(
+            'x-token: &tok "${UPSTASH_REDIS_REST_TOKEN:-}"',
+            "SRH_TOKEN: *tok",
+            "",
+            id="alias-to-an-empty-default",
+        ),
+        pytest.param("x-token: &tok", "SRH_TOKEN: *tok", None, id="alias-to-a-null-node"),
+        pytest.param(
+            'x-token: &tok\n  "hunter2"',
+            "SRH_TOKEN: *tok",
+            "hunter2",
+            id="alias-to-a-node-continued-on-the-next-line",
+        ),
+    ],
+)
+def test_an_alias_value_resolves_in_compose_as_the_pin_judges_it(
+    definitions: str, entry: str, resolved: str | None, tmp_path: Path
+) -> None:
+    """Compose commits what the aliased node writes, which is what the pin reads.
+
+    The text pin reports an alias entry by the node its anchor defines; this pin
+    resolves the same document with ``docker compose config``, so a verdict that
+    stops matching what compose commits fails here instead of passing silently.
+    A node that is only a token resolves to ``None``, the same pass-through a
+    bare ``KEY:`` gets.
+    """
+    entries = (
+        entry,
+        "MINIO_ROOT_USER: ${MINIO_ROOT_USER}",
+        "MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}",
+    )
+    (tmp_path / "docker-compose.yml").write_text(
+        _compose_document_with_anchors((definitions,), entries), encoding="utf-8"
+    )
+
+    services = _services(_resolve_compose(tmp_path, _resolution_environment()))
+    environment = _environment(_service(services, "redis-http"))
+
+    assert environment.get("SRH_TOKEN") == resolved
 
 
 @pytest.mark.parametrize(
