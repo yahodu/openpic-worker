@@ -6505,6 +6505,61 @@ updates:
       - dependency-name: "nvidia-*"
 """
 
+#: One ``ignore:`` item written as a flow mapping whose single-quoted value
+#: carries both a doubled quote and a `` #``. YAML reads the name as
+#: ``it's # x``. ``_DEPENDABOT_FLOW_ITEM``'s ``'[^']*'`` alternative closes on
+#: the first quote of the pair and the `` #`` then starts a comment, so the
+#: record carries the name ``it``, which the file does not state.
+DEPENDABOT_FLOW_ITEM_DOUBLED_QUOTE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      - {dependency-name: 'it''s # x'}
+"""
+
+#: The same doubling in the ``directory`` value, which sits outside every
+#: ``ignore:`` list. YAML reads ``/it's # 1``; the collapse of a doubled ``''``
+#: that the ignore items apply does not reach this key, so the record keeps the
+#: pair and names a directory the file does not state.
+DEPENDABOT_DIRECTORY_DOUBLED_QUOTE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: '/it''s # 1'
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+#: A ``labels:`` value that is the plain scalar ``a[[b``. The second bracket
+#: follows the first, so a scanner that opens a collection at any character
+#: after a flow indicator counts a depth of one and folds the ``ignore:`` block
+#: below it into that value. YAML reads one label plus the ``torch`` name.
+DEPENDABOT_PLAIN_SCALAR_AFTER_BRACKET_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels: a[[b
+    ignore:
+      - dependency-name: 'torch'
+"""
+
+#: The same shape with the bracket after a ``,`` instead of after a ``[``, so
+#: the escape the previous row leaves open is not the only one a flow indicator
+#: in plain-scalar text can open.
+DEPENDABOT_PLAIN_SCALAR_AFTER_COMMA_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels: a,{b
+    ignore:
+      - dependency-name: 'torch'
+"""
+
 
 @dataclass(frozen=True)
 class _DependabotUpdate:
@@ -7366,6 +7421,16 @@ class TestDependabotUpdateEcosystems:
                 GPU_SENSITIVE_DEPENDENCIES,
             ),
             (
+                "plain-scalar-after-bracket",
+                DEPENDABOT_PLAIN_SCALAR_AFTER_BRACKET_ENTRY,
+                ("torch",),
+            ),
+            (
+                "plain-scalar-after-comma",
+                DEPENDABOT_PLAIN_SCALAR_AFTER_COMMA_ENTRY,
+                ("torch",),
+            ),
+            (
                 "single-quote-doubled-hash",
                 DEPENDABOT_SINGLE_QUOTE_DOUBLED_HASH_ENTRY,
                 GPU_SENSITIVE_DEPENDENCIES,
@@ -7374,6 +7439,11 @@ class TestDependabotUpdateEcosystems:
                 "block-item-doubled-single-quote",
                 DEPENDABOT_BLOCK_ITEM_DOUBLED_SINGLE_QUOTE_ENTRY,
                 ("it's # x", "nvidia-*"),
+            ),
+            (
+                "flow-item-doubled-quote",
+                DEPENDABOT_FLOW_ITEM_DOUBLED_QUOTE_ENTRY,
+                ("it's # x",),
             ),
             (
                 "dash-item-quoted",
@@ -7411,8 +7481,11 @@ class TestDependabotUpdateEcosystems:
             "quoted-hash-in-block-ignore-item",
             "quoted-scalar-on-wrapped-flow",
             "plain-scalar-bracket",
+            "plain-scalar-after-bracket",
+            "plain-scalar-after-comma",
             "single-quote-doubled-hash",
             "block-item-doubled-single-quote",
+            "flow-item-doubled-quote",
             "dash-item-quoted",
             "colon-no-space",
         ),
@@ -7456,7 +7529,18 @@ class TestDependabotUpdateEcosystems:
         ``ignore:`` block below it keeps its two names; a depth that counts that
         bracket folds the block into the ``labels`` value. The ``[`` in
         ``labels: [dependabot's]`` is a real opener because it follows ``: ``,
-        which is the difference the plain-scalar rows pin.
+        which is the difference the plain-scalar rows pin. The same holds for a
+        bracket *after* another flow indicator character inside the scalar:
+        ``labels: a[[b`` and ``labels: a,{b`` are one plain scalar each, because
+        YAML opens a collection only where a node starts and the scalar already
+        started at the ``: ``. A rule that opens a collection after any ``[``,
+        ``{`` or ``,`` reads a depth of one there and swallows the ``ignore:``
+        block below it as well.
+
+        The doubling applies on the ``ignore:`` side in both spellings. A block
+        item (``- dependency-name: 'it''s # x'``) and a flow-mapping item
+        (``- {dependency-name: 'it''s # x'}``) are the same name, so both rows
+        expect ``it's # x`` and both used to arrive cut at the `` #``.
 
         The other two rows pin where a quote does and does not open a scalar. A
         quoted item after a ``- `` marker is a scalar (``- "deps"``), while
@@ -7472,6 +7556,41 @@ class TestDependabotUpdateEcosystems:
             package_ecosystem="uv",
             directory="/",
             ignored_dependencies=ignored,
+        )
+
+        parsed = _dependabot_updates(config)
+
+        assert parsed == [expected], (
+            f"the {shape} spelling is valid YAML for the same entry, so it must parse "
+            f"to {[expected]}, got: {parsed}"
+        )
+
+    @pytest.mark.parametrize(
+        ("shape", "config", "directory"),
+        (
+            (
+                "directory-doubled-quote",
+                DEPENDABOT_DIRECTORY_DOUBLED_QUOTE_ENTRY,
+                "/it's # 1",
+            ),
+        ),
+        ids=("directory-doubled-quote",),
+    )
+    def test_the_parser_collapses_a_doubled_quote_in_a_directory_value(
+        self, shape: str, config: str, directory: str
+    ) -> None:
+        """A ``directory`` value is read as YAML reads it, doubled quotes included.
+
+        The ignore items collapse a doubled ``''`` to one quote; that collapse
+        lives on the item path, so the entry's own keys never used it and a
+        ``directory: '/it''s # 1'`` arrived with the pair still in it. The
+        ignore list here is the shared control, so this spec owns the
+        ``directory`` value alone.
+        """
+        expected = _DependabotUpdate(
+            package_ecosystem="uv",
+            directory=directory,
+            ignored_dependencies=GPU_SENSITIVE_DEPENDENCIES,
         )
 
         parsed = _dependabot_updates(config)
