@@ -7,13 +7,12 @@ name = "openpic-worker"
 description = "The OpenPic background worker (OP-153 skeleton; docs/CONVENTIONS.md)."
 requires-python = ">=3.12,<3.13"
 dynamic = ["version"]
-dependencies = []
+dependencies = ["pydantic>=2.11"]
 
 [dependency-groups]
 # The toolchain the gates of conventions §8 and §10 pin. `ty` is Astral's
 # checker; `pytest-asyncio` carries `asyncio_mode = "auto"` below.
 dev = [
-    "pydantic>=2.11",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
