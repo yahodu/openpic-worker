@@ -11,7 +11,9 @@ so the standard can be specified before ``src/openpic_worker`` exists:
 * U8 — the type-checker strictness and the no-``Any`` rule (conventions §8);
 * U9 — the CI merge gate runs the same four commands as I2 (conventions §10.1);
 * U10 — every test module declares the layer marker of its directory (§3);
-* U11 — the secret scan runs on every head, licensed or not (§9, §10.1 G2/G3).
+* U11 — the lockfile guard tells a dependency edit from a config edit (§10.1 G3).
+* U11 — the secret scan runs on every head, licensed or not (§9, §10.1 G2/G3);
+* U12 — the agent-worktree directory stays untracked (conventions §10.2).
 
 Every guard is hermetic: it reads a file or runs a fixed command in the checkout,
 never the network, a container daemon or the wall clock beyond a duration budget.
@@ -24,7 +26,9 @@ import importlib.util
 import json
 import re
 import shlex
+import shutil
 import subprocess
+import sys
 import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -107,6 +111,44 @@ PINNED_CI_COMMANDS = (
 #: Tools the gate must not substitute for the pinned ones (conventions §8).
 FOREIGN_ANALYSIS_TOOLS = ("mypy", "pyright", "flake8", "pylint", "black", "isort")
 
+#: The workflow that carries the pull-request hygiene guards (conventions §10.1).
+PR_CHECKS_WORKFLOW = ".github/workflows/pr-checks.yml"
+
+#: The document that names the merge-gate conditions and the G3 gating set.
+CONVENTIONS_DOCUMENT = "docs/CONVENTIONS.md"
+
+#: The workflow job, and its check-run name, whose lock judgement is pinned (G3).
+LOCKFILE_JOB_NAME = "Lockfile consistency"
+LOCKFILE_GATING_NAME = f"PR Checks / {LOCKFILE_JOB_NAME}"
+
+#: The tool's own staleness test: it fails exactly when ``uv.lock`` is stale and
+#: never rewrites the lock. ``--locked`` is the documented equivalent.
+STALE_LOCK_CHECK_PATTERN = re.compile(r"uv\s+lock\s+--(?:check|locked)\b")
+
+#: The early exit the guard must keep while the project has no lock (bootstrap).
+ABSENT_LOCKFILE_PATTERN = re.compile(r"(?:\[\s*!\s*-f\s+uv\.lock\s*\]|test\s+!\s*-f\s+uv\.lock)")
+
+#: The name comparison the guard must no longer decide on: it cannot see whether
+#: a ``pyproject.toml`` edit touched a dependency.
+FILE_NAME_COMPARISON_FLAG = "--name-only"
+
+#: A pyproject table no tool reads, so appending it cannot move the lock.
+#: The mirror of PR #33's lint-only edit, which `uv lock --check` accepts.
+DEPENDENCY_NEUTRAL_EDIT = '\n[tool.probe]\nnote = "a dependency-neutral pyproject edit"\n'
+
+#: Timeout for one ``uv lock --check`` probe run.
+_PROBE_TIMEOUT_SECONDS = 180
+
+#: Paths a probe copy must not inherit: VCS state, the venv and tool caches.
+_PROBE_IGNORED_PATHS = (
+    ".git",
+    ".venv",
+    ".worktrees",
+    ".pytest_cache",
+    ".ruff_cache",
+    "__pycache__",
+)
+
 #: The job that publishes the gating `Secret scan (gitleaks)` check-run
 #: (conventions §10.1 G3).
 SCAN_JOB_ID = "secret-scan"
@@ -140,6 +182,71 @@ GITLEAKS_RELEASE_URL = (
 
 #: The archive name that release publishes for this runner architecture.
 GITLEAKS_ARCHIVE = "gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+
+#: The digest the release archives are checked against. A synthetic arm uses this
+#: literal; the shipped workflow carries its own, which the pins never compare.
+_GITLEAKS_ARCHIVE_DIGEST = "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+
+#: A minimal workflow whose ``secret-scan`` job is the accepted two-arm shape, so
+#: the classifier can be pinned on text instead of on the file the repository
+#: ships. ``%(arm)s`` is the licence-free arm's run body, already indented.
+_SYNTHETIC_WORKFLOW = """\
+name: ci
+on: pull_request
+jobs:
+  secret-scan:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      GITLEAKS_LICENSE: %(licence)s
+      GITLEAKS_VERSION: "%(version)s"
+    steps:
+      - name: Checkout (full history)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: gitleaks (licensed action)
+        if: env.GITLEAKS_LICENSE != ''
+        uses: %(action)s # v3
+
+      - name: gitleaks (licence-free CLI)
+        if: env.GITLEAKS_LICENSE == ''
+        run: |
+%(arm)s
+"""
+
+#: The reference licence-free arm, as the shipped workflow writes it: check the
+#: archive against an inline digest, extract it, scan with full redaction, and end
+#: on the scan so its exit code is the step's exit code.
+_REFERENCE_ARM = (
+    "set -euo pipefail\n"
+    "curl --fail --silent --show-error --location \\\n"
+    '  -o "$RUNNER_TEMP/gitleaks.tar.gz" \\\n'
+    f'  "{GITLEAKS_RELEASE_URL}{GITLEAKS_ARCHIVE}"\n'
+    f'echo "{_GITLEAKS_ARCHIVE_DIGEST}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -\n'
+    'tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks\n'
+    '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner\n'
+)
+
+#: The same arm written the other legitimate way: the digest goes to a checksum
+#: file, and ``sha256sum --check`` reads it back. The literal and the check are on
+#: different lines, which is still a verification done before the extraction.
+_CHECKSUM_FILE_ARM = (
+    "set -euo pipefail\n"
+    "curl --fail --silent --show-error --location \\\n"
+    '  -o "$RUNNER_TEMP/gitleaks.tar.gz" \\\n'
+    f'  "{GITLEAKS_RELEASE_URL}{GITLEAKS_ARCHIVE}"\n'
+    f'echo "{_GITLEAKS_ARCHIVE_DIGEST}  $RUNNER_TEMP/gitleaks.tar.gz"'
+    ' > "$RUNNER_TEMP/gitleaks.sha256"\n'
+    'sha256sum --check "$RUNNER_TEMP/gitleaks.sha256"\n'
+    'tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks\n'
+    '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner\n'
+)
 
 _COVERAGE_FLOOR_PERCENT = 90
 _LINE_LENGTH_LIMIT = 100
@@ -215,6 +322,8 @@ _PIN_VERSION_REDECLARED = "gitleaks-version-redeclared"
 _PIN_CONTINUE_ON_ERROR = "gitleaks-arm-continue-on-error"
 _PIN_FORCED_SUCCESS = "gitleaks-arm-forced-success"
 _PIN_EXIT_CODE = "gitleaks-arm-exit-code"
+_PIN_ABSORBER_TRAILER = "gitleaks-arm-absorber-trailer"
+_PIN_UNLICENSED_ARM_REDACT_PARTIAL = "gitleaks-unlicensed-arm-redact-partial"
 
 #: A workflow scalar or mapping key: ``name: value``, at whatever indentation.
 _WORKFLOW_KEY = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_-]*):(?P<value>.*)$")
@@ -242,6 +351,16 @@ _REDACT_FLAG = re.compile(r"(?<![\w-])--redact(?![\w-])")
 _SOURCE_FLAG = re.compile(r"(?<![\w-])--source(?![\w-])")
 _EXIT_CODE_FLAG = re.compile(r"(?<![\w-])--exit-code(?![\w-])")
 _FORCED_SUCCESS = re.compile(r"\|\|\s*true\b")
+
+#: ``--redact`` carrying a percentage (gitleaks v8.30.1: bare ``--redact`` means
+#: 100 %, ``--redact <n>`` and ``--redact=<n>`` mean ``n`` %). Anything below 100
+#: prints a share of the findings in clear, so only the value form can weaken it.
+_REDACT_PERCENTAGE = re.compile(r"(?<![\w-])--redact(?:=|\s+)(?P<percent>\d+)(?![.\w])")
+
+#: What may follow the gitleaks invocation on its own line: flags and their
+#: values. A shell control operator there (``;``, ``|``, ``&``, ``||``, ``&&``)
+#: links a second command, and that command is what absorbs the exit code.
+_INVOCATION_TRAILER = re.compile(r"(?:\s*--[A-Za-z0-9][A-Za-z0-9-]*(?:=\S+)?(?:\s+[^\s;|&]+)?)*\s*")
 
 
 def _load_toml(path: Path) -> dict[str, object]:
@@ -691,6 +810,35 @@ def _command_lines(command: str) -> list[str]:
     return [line.strip() for line in command.splitlines() if line.strip()]
 
 
+def _absorber_trailer(command: str) -> str | None:
+    """Return the exit-code absorber appended after a gitleaks invocation.
+
+    The arm must end on the gitleaks invocation: a shell control operator after it
+    (``;``, ``||``, ``&&``, ``|``, ``&``) links a second command whose status
+    replaces the scan's, so a real leak would publish a passing check-run. ``true``,
+    ``:``, ``exit 0`` and ``/bin/true`` are only the spellings seen in review; the
+    rule is positional, so any spelling is caught.
+
+    Args:
+        command: The step's run body.
+
+    Returns:
+        The offending text, or ``None`` when the invocation is the last command.
+
+    """
+    lines = _command_lines(command)
+    invocations = [position for position, line in enumerate(lines) if _GITLEAKS_GIT.search(line)]
+    if not invocations:
+        return None
+    last = invocations[-1]
+    if last != len(lines) - 1:
+        return "\n".join(lines[last + 1 :])
+    invocation = _GITLEAKS_GIT.search(lines[last])
+    assert invocation is not None, f"the gitleaks invocation vanished from {lines[last]!r}"
+    trailing = lines[last][invocation.end() :].strip()
+    return None if _INVOCATION_TRAILER.fullmatch(trailing) is not None else trailing
+
+
 def _unlicensed_arm_violations(step: _WorkflowStep) -> dict[str, str]:
     """Report every way the licence-free CLI arm breaks the pinned contract.
 
@@ -710,21 +858,22 @@ def _unlicensed_arm_violations(step: _WorkflowStep) -> dict[str, str]:
             f"{GITLEAKS_RELEASE_URL}, got: {command!r}"
         )
     lines = _command_lines(command)
-    verified = [
+    literals = [position for position, line in enumerate(lines) if _SHA256_LITERAL.search(line)]
+    checks = [
         position
         for position, line in enumerate(lines)
-        if _SHA256SUM.search(line)
-        and _SHA256_CHECK_MODE.search(line)
-        and _SHA256_LITERAL.search(line)
+        if _SHA256SUM.search(line) and _SHA256_CHECK_MODE.search(line)
     ]
     extracted = [position for position, line in enumerate(lines) if _ARCHIVE_EXTRACT.search(line)]
     invoked = [position for position, line in enumerate(lines) if _GITLEAKS_GIT.search(line)]
-    if not verified:
+    verified = checks[0] if checks and any(position <= checks[0] for position in literals) else None
+    if verified is None:
         violations[_PIN_UNLICENSED_ARM_DIGEST] = (
             "the licence-free arm must verify the archive against a 64-lowercase-hex "
-            f"sha256 literal with `sha256sum -c` before extracting it, got: {command!r}"
+            "sha256 literal with `sha256sum -c` or `sha256sum --check`, inline or from a "
+            f"checksum file, before extracting it; got: {command!r}"
         )
-    elif (extracted and verified[0] > extracted[0]) or (invoked and verified[0] > invoked[0]):
+    elif (extracted and verified > extracted[0]) or (invoked and verified > invoked[0]):
         violations[_PIN_UNLICENSED_ARM_DIGEST_ORDER] = (
             "the licence-free arm must verify the sha256 before it extracts or runs "
             f"the archive, got: {command!r}"
@@ -746,6 +895,24 @@ def _unlicensed_arm_violations(step: _WorkflowStep) -> dict[str, str]:
         violations[_PIN_UNLICENSED_ARM_REDACT] = (
             "the licence-free arm must pass --redact so a finding is never printed "
             f"in clear, got: {command!r}"
+        )
+    partial = [
+        match.group(0)
+        for match in _REDACT_PERCENTAGE.finditer(command)
+        if int(match.group("percent")) < 100
+    ]
+    if partial:
+        violations[_PIN_UNLICENSED_ARM_REDACT_PARTIAL] = (
+            "`--redact` must redact everything: a percentage below 100 prints findings "
+            "in clear, so pass bare `--redact` (100 %) or `--redact=100`; got "
+            f"{partial[0]!r} in {command!r}"
+        )
+    absorber = _absorber_trailer(command)
+    if absorber is not None:
+        violations[_PIN_ABSORBER_TRAILER] = (
+            "the licence-free arm must end on the gitleaks invocation: anything "
+            "appended after it absorbs the scan's exit code and turns a leak into a "
+            f"passing check-run; found {absorber!r} in {command!r}"
         )
     if _SOURCE_FLAG.search(command):
         violations[_PIN_UNLICENSED_ARM_SOURCE] = (
@@ -960,6 +1127,32 @@ def _template_value(value: str) -> str:
     return stripped
 
 
+def _synthetic_scan_workflow(arm: str | None = None) -> str:
+    """Return workflow text whose ``secret-scan`` job is the accepted two-arm shape.
+
+    The text never reaches the filesystem: it is handed straight to
+    ``_secret_scan_violations``, so the classifier is pinned independently of the
+    workflow the repository ships and stays pinned when that file changes.
+
+    Args:
+        arm: The licence-free arm's run body; the reference body when omitted.
+
+    Returns:
+        Workflow YAML as text, indented like a real workflow file.
+
+    """
+    body = _REFERENCE_ARM if arm is None else arm
+    indented = "\n".join(
+        f"          {line}" if line else "" for line in body.strip("\n").splitlines()
+    )
+    return _SYNTHETIC_WORKFLOW % {
+        "action": GITLEAKS_ACTION,
+        "licence": GITLEAKS_LICENCE,
+        "version": PINNED_GITLEAKS_VERSION,
+        "arm": indented,
+    }
+
+
 def _is_placeholder(value: str) -> bool:
     """Report whether an environment value is a documented placeholder.
 
@@ -1069,6 +1262,211 @@ def _declared_markers(module: str, text: str) -> list[str]:
         if any(target.id == "pytestmark" for target in targets):
             return _marker_names(module, node.value)
     return []
+
+
+def _workflow_job_blocks(text: str) -> dict[str, list[str]]:
+    """Group a workflow file into ``job id -> its raw lines``.
+
+    Only the indentation YAML guarantees is used: ``jobs:`` at column 0 and each
+    job id at column 2. That is enough to scope a guard to one job without a YAML
+    parser, and it keeps the pinned text readable when a reviewer compares it by
+    hand.
+
+    Args:
+        text: Workflow YAML as written.
+
+    Returns:
+        One entry per job, in file order, each including its id line.
+
+    """
+    blocks: dict[str, list[str]] = {}
+    job_id: str | None = None
+    buffer: list[str] = []
+    collecting = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(" "))
+        if not collecting:
+            collecting = stripped == "jobs:" and indent == 0
+            continue
+        if stripped and not stripped.startswith("#") and indent == 0:
+            break
+        if stripped and not stripped.startswith("#") and indent == 2 and stripped.endswith(":"):
+            if job_id is not None:
+                blocks[job_id] = buffer
+            job_id = stripped[:-1]
+            buffer = [line]
+            continue
+        if job_id is not None:
+            buffer.append(line)
+    if job_id is not None:
+        blocks[job_id] = buffer
+    return blocks
+
+
+def _workflow_job_name(block: list[str]) -> str | None:
+    """Return the ``name:`` a job block declares, if any.
+
+    Args:
+        block: Raw lines of one job, as ``_workflow_job_blocks`` returns them.
+
+    Returns:
+        The job's check-run name, or ``None`` when it declares none.
+
+    """
+    for line in block[1:]:
+        stripped = line.strip()
+        if stripped.startswith("name:") and len(line) - len(line.lstrip(" ")) == 4:
+            return stripped[len("name:") :].strip().strip("\"'")
+    return None
+
+
+def _job_block_by_name(text: str, name: str) -> list[str]:
+    """Return the job block whose check-run name is ``name``.
+
+    Args:
+        text: Workflow YAML as written.
+        name: The check-run name the job must declare.
+
+    Returns:
+        The job's raw lines.
+
+    """
+    blocks = _workflow_job_blocks(text)
+    declared: list[str] = []
+    for block in blocks.values():
+        job_name = _workflow_job_name(block)
+        if job_name == name:
+            return block
+        if job_name is not None:
+            declared.append(job_name)
+    message = (
+        f"{PR_CHECKS_WORKFLOW} must declare a job named '{name}'; it declares {sorted(declared)}"
+    )
+    raise AssertionError(message)
+
+
+def _job_scripts(block: list[str]) -> list[str]:
+    """Return the shell script of every ``run:`` step inside one job.
+
+    Args:
+        block: Raw lines of one job.
+
+    Returns:
+        One entry per ``run:`` step, with comment lines removed.
+
+    """
+    return _workflow_commands("\n".join(block))
+
+
+def _job_accepts_failure(block: list[str]) -> bool:
+    """Report whether any step of the job swallows a failure.
+
+    Args:
+        block: Raw lines of one job.
+
+    Returns:
+        True when a step sets ``continue-on-error: true``.
+
+    """
+    return re.search(r"continue-on-error:\s*true", "\n".join(block)) is not None
+
+
+def _gating_names(text: str) -> list[str]:
+    """Return the check-run names the G3 bullet of conventions §10.1 lists.
+
+    Args:
+        text: ``docs/CONVENTIONS.md`` as written.
+
+    Returns:
+        The names written as ``<workflow> / <job>`` inside the G3 bullet; empty
+        when the bullet is missing.
+
+    """
+    names: list[str] = []
+    collecting = False
+    for line in text.splitlines():
+        if line.startswith("- **G3**"):
+            collecting = True
+        elif collecting and (line.startswith("- **G") or line.strip().startswith("**Bootstrap")):
+            break
+        if collecting:
+            names.extend(re.findall(r"`([^`]* / [^`]*)`", line))
+    return names
+
+
+def _copy_checkout(repo_root: Path, destination: Path) -> Path:
+    """Copy the checkout into ``destination`` without VCS or tool state.
+
+    The probes edit and lock a throw-away tree, so neither the checkout nor its
+    ``uv.lock`` is at risk, and one probe cannot leak into the next.
+
+    Args:
+        repo_root: Checkout to copy.
+        destination: Directory to create, which must not exist yet.
+
+    Returns:
+        The copied project root.
+
+    """
+    shutil.copytree(
+        repo_root,
+        destination,
+        ignore=shutil.ignore_patterns(*_PROBE_IGNORED_PATHS),
+    )
+    return destination
+
+
+def _run_uv_lock_check(
+    project: Path, environment: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    """Ask ``uv`` whether a probe project's lock is stale, without the network.
+
+    ``--offline`` keeps the probe hermetic; every package the probe needs is in
+    the lock and therefore in the cache the gate's ``uv sync --frozen`` warmed.
+    ``--python`` names the interpreter the gate already runs on, because the copy
+    carries no ``.venv`` and a CI runner has no uv-managed Python to discover.
+
+    Args:
+        project: Probe project root holding ``pyproject.toml`` and ``uv.lock``.
+        environment: Scrubbed environment from the ``tool_environment`` fixture.
+
+    Returns:
+        The completed process, with stdout and stderr captured as text.
+
+    """
+    uv = shutil.which("uv")
+
+    assert uv is not None, "uv must be installed to probe the lockfile guard"
+    return subprocess.run(
+        [uv, "lock", "--check", "--offline", "--python", sys.executable],
+        cwd=project,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=_PROBE_TIMEOUT_SECONDS,
+        check=False,
+    )
+
+
+def _assert_probe_project_is_lockable(project: Path, environment: dict[str, str]) -> None:
+    """Fail loudly when the probe copy itself cannot be locked.
+
+    An unedited copy must pass, so a later failure can only come from the edit the
+    probe applies, never from a broken copy or a cold cache.
+
+    Args:
+        project: Probe project root.
+        environment: Scrubbed environment from the ``tool_environment`` fixture.
+
+    """
+    result = _run_uv_lock_check(project, environment)
+
+    assert result.returncode == 0, (
+        "the unedited probe copy must pass 'uv lock --check --offline' before an edit "
+        f"is applied, so the probe cannot be blamed on a broken copy; exit={result.returncode}\n"
+        f"STDOUT:\n{_tail(result.stdout)}\nSTDERR:\n{_tail(result.stderr)}"
+    )
 
 
 class TestPytestConfiguration:
@@ -1350,6 +1748,50 @@ class TestEnvironmentTemplate:
         assert duplicates == [], f".env.example declares these keys twice: {duplicates}"
 
 
+class TestGitignore:
+    """U12 — the local agent-worktree directory stays untracked (conventions §10.2)."""
+
+    @pytest.mark.parametrize(
+        "probe",
+        (".worktrees/probe-lane/probe.txt", ".worktrees/other-lane/nested/probe.txt"),
+    )
+    def test_the_agent_worktree_directory_is_ignored(self, repo_root: Path, probe: str) -> None:
+        """A lane worktree must stay ignored, so ``git add -A`` cannot stage it.
+
+        ``--no-index`` makes the check independent of whether the directory exists
+        and of the checkout's index, so the spec measures the rule in
+        ``.gitignore`` alone instead of the state of the tree. Two lanes are probed
+        so a rule narrowed to one lane name cannot satisfy the spec.
+        """
+        command = ["git", "check-ignore", "--no-index", "-v", "--", probe]
+
+        result = subprocess.run(
+            command,
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=_SUBPROCESS_TIMEOUT_SECONDS,
+            check=False,
+        )
+
+        assert result.returncode == 0, (
+            f"{probe} must be ignored by .gitignore (conventions §10.2), else one "
+            f"'git add -A' in the shared checkout commits another agent's live "
+            f"worktree; exit={result.returncode}\nSTDOUT:\n{result.stdout}\n"
+            f"STDERR:\n{result.stderr}"
+        )
+
+        rule, _, matched = result.stdout.partition("\t")
+        source_and_line, _, pattern = rule.rpartition(":")
+        source = source_and_line.rpartition(":")[0]
+
+        assert matched.strip() == probe, (
+            f"the report must name the probed path, got {matched.strip()!r}"
+        )
+        assert source == ".gitignore", f"{probe} must be ignored by .gitignore, not by {source!r}"
+        assert ".worktrees" in pattern, f"the rule must name .worktrees, got {pattern!r}"
+
+
 class TestTypeChecker:
     """U8 — ty strictness over src and tests, and the no-``Any`` rule."""
 
@@ -1450,6 +1892,157 @@ class TestContinuousIntegration:
             f"{CI_WORKFLOW} runs a tool the standard does not pin "
             f"(conventions §8 pins ruff and ty): {offenders}; the local gates would pass "
             "while the pull request check fails"
+        )
+
+
+class TestLockfileConsistencyGuard:
+    """U11 — the lockfile guard judges the lock, not the files that changed.
+
+    ``PR Checks / Lockfile consistency`` is a G3 gating name (conventions §10.1),
+    so a false positive blocks every merge. It used to redden on any
+    ``pyproject.toml`` change without a matching ``uv.lock`` change, which a
+    config-only edit can never produce because the lock carries no hash of the
+    project file (measured on PR #33, head ``d58ee22``). The pins below keep the
+    job, its gating name and its bootstrap skip, and require it to ask the tool
+    which owns the invariant — ``uv lock --check`` — instead.
+    """
+
+    def test_the_guard_is_a_gating_job_on_pull_requests(self, repo_root: Path) -> None:
+        """The job must keep its name, run on PRs, and stay a G3 gating name."""
+        workflow = _read(repo_root, PR_CHECKS_WORKFLOW)
+        gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+
+        _job_block_by_name(workflow, LOCKFILE_JOB_NAME)
+        assert "pull_request:" in workflow, (
+            f"{PR_CHECKS_WORKFLOW} must run the lockfile guard on pull_request; "
+            "a push-only guard cannot gate a merge"
+        )
+        assert gating, "docs/CONVENTIONS.md §10.1 must keep its G3 gating-name list"
+        assert LOCKFILE_GATING_NAME in gating, (
+            f"'{LOCKFILE_GATING_NAME}' must stay a G3 gating name (conventions §10.1); "
+            f"G3 lists: {gating}"
+        )
+
+    def test_the_guard_skips_cleanly_while_the_lockfile_is_absent(self, repo_root: Path) -> None:
+        """A checkout with no ``uv.lock`` must still pass, not fail."""
+        block = _job_block_by_name(_read(repo_root, PR_CHECKS_WORKFLOW), LOCKFILE_JOB_NAME)
+        guarding = [
+            script for script in _job_scripts(block) if ABSENT_LOCKFILE_PATTERN.search(script)
+        ]
+
+        assert guarding, (
+            f"the '{LOCKFILE_JOB_NAME}' job must keep an early exit keyed on a missing "
+            "uv.lock ([ ! -f uv.lock ]); a lock cannot be enforced before one exists"
+        )
+        assert any(re.search(r"^\s*exit 0\s*$", script, re.MULTILINE) for script in guarding), (
+            f"the missing-lock branch of '{LOCKFILE_JOB_NAME}' must exit 0, not fail the PR"
+        )
+
+    def test_the_guard_asks_uv_whether_the_lock_is_stale(self, repo_root: Path) -> None:
+        """The guard must delegate the decision to ``uv lock --check``."""
+        block = _job_block_by_name(_read(repo_root, PR_CHECKS_WORKFLOW), LOCKFILE_JOB_NAME)
+        scripts = _job_scripts(block)
+        invoking = [script for script in scripts if STALE_LOCK_CHECK_PATTERN.search(script)]
+
+        assert invoking, (
+            f"the '{LOCKFILE_JOB_NAME}' job must judge the lock with 'uv lock --check' "
+            "(or its documented equivalent 'uv lock --locked'): that command fails "
+            "exactly when uv.lock is stale and passes on a dependency-neutral "
+            f"pyproject.toml edit; the job runs: {scripts}"
+        )
+
+    def test_the_guard_does_not_decide_from_changed_file_names(self, repo_root: Path) -> None:
+        """A name comparison cannot tell a dependency edit from a config edit."""
+        block = _job_block_by_name(_read(repo_root, PR_CHECKS_WORKFLOW), LOCKFILE_JOB_NAME)
+        offenders = [
+            script for script in _job_scripts(block) if FILE_NAME_COMPARISON_FLAG in script
+        ]
+
+        assert offenders == [], (
+            f"'{FILE_NAME_COMPARISON_FLAG}' only reports that pyproject.toml changed, not "
+            "whether a dependency did, so it reddens every lint/config-only PR (PR #33); "
+            f"the job must judge the lock instead, it still runs: {offenders}"
+        )
+
+    def test_a_stale_lock_fails_the_guard_job(self, repo_root: Path) -> None:
+        """The staleness check must not be swallowed: a stale lock has to be red.
+
+        This is the true-positive arm, pinned over the workflow instead of by
+        shelling out. A dependency edit forces uv to re-resolve, which needs the
+        registry and the project's ``hatchling`` build backend, so an executed
+        red-arm probe cannot be hermetic; delegation (the pin above) plus this
+        failure mode is what keeps a dependency edit without a re-lock red.
+        """
+        block = _job_block_by_name(_read(repo_root, PR_CHECKS_WORKFLOW), LOCKFILE_JOB_NAME)
+        invoking = [
+            script for script in _job_scripts(block) if STALE_LOCK_CHECK_PATTERN.search(script)
+        ]
+
+        assert invoking, (
+            f"the '{LOCKFILE_JOB_NAME}' job must invoke 'uv lock --check' before its "
+            "failure mode can be pinned"
+        )
+        assert not _job_accepts_failure(block), (
+            f"'{LOCKFILE_JOB_NAME}' must not set 'continue-on-error: true': a dependency "
+            "edit without a re-lock has to redden the gating name"
+        )
+        swallowing = [script for script in invoking if "|| true" in script or "|| :" in script]
+
+        assert swallowing == [], (
+            "the staleness check must not be followed by '|| true': a swallowed failure "
+            f"reports a stale lock as green; offending scripts: {swallowing}"
+        )
+        missing_errexit = [
+            script for script in invoking if not re.search(r"set\s+-[a-z]*e", script)
+        ]
+
+        assert missing_errexit == [], (
+            "the script that runs 'uv lock --check' must stop on its failure "
+            f"('set -euo pipefail'); it does not: {missing_errexit}"
+        )
+
+    def test_the_guard_never_relocks_the_project(self, repo_root: Path) -> None:
+        """A guard that rewrites the lock would pass by hiding the staleness."""
+        block = _job_block_by_name(_read(repo_root, PR_CHECKS_WORKFLOW), LOCKFILE_JOB_NAME)
+        offenders = [
+            script
+            for script in _job_scripts(block)
+            if re.search(r"^\s*uv\s+lock(?![^\n]*--(?:check|locked))", script, re.MULTILINE)
+        ]
+
+        assert offenders == [], (
+            f"'{LOCKFILE_JOB_NAME}' must not run a bare 'uv lock': it rewrites the lock, "
+            "so the check would pass by hiding exactly the staleness it exists to report; "
+            f"offending scripts: {offenders}"
+        )
+
+    def test_a_dependency_neutral_pyproject_edit_keeps_the_lock_valid(
+        self,
+        repo_root: Path,
+        tmp_path: Path,
+        tool_environment: dict[str, str],
+    ) -> None:
+        """The lint-only edit that reddened PR #33 must leave the lock valid."""
+        project = _copy_checkout(repo_root, tmp_path / "neutral")
+        _assert_probe_project_is_lockable(project, tool_environment)
+        pyproject = project / "pyproject.toml"
+        lock_before = (project / "uv.lock").read_bytes()
+        pyproject.write_text(
+            pyproject.read_text(encoding="utf-8") + DEPENDENCY_NEUTRAL_EDIT,
+            encoding="utf-8",
+        )
+
+        result = _run_uv_lock_check(project, tool_environment)
+
+        assert result.returncode == 0, (
+            "a pyproject.toml edit that moves no dependency must leave the lock valid, "
+            "or the guard reddens every config-only PR (PR #33, head d58ee22, where "
+            f"'uv lock --check' passed); exit={result.returncode}\n"
+            f"STDOUT:\n{_tail(result.stdout)}\nSTDERR:\n{_tail(result.stderr)}"
+        )
+        assert (project / "uv.lock").read_bytes() == lock_before, (
+            "checking the lock must never rewrite it: a rewritten lock makes the working "
+            "tree dirty and the check meaningless"
         )
 
 
@@ -1592,3 +2185,135 @@ class TestSecretScanWorkflow:
         violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
 
         _assert_no_violations(violations, _PIN_EXIT_CODE)
+
+    def test_the_licence_free_arm_ends_with_the_gitleaks_invocation(self, repo_root: Path) -> None:
+        """Nothing may follow the scan, because anything appended absorbs its status."""
+        violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_ABSORBER_TRAILER)
+
+    def test_the_licence_free_arm_redacts_every_finding_in_full(self, repo_root: Path) -> None:
+        """``--redact`` may not carry a percentage below 100, or a finding prints in clear."""
+        violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_UNLICENSED_ARM_REDACT_PARTIAL)
+
+
+class TestSecretScanClassifier:
+    """U11 — the classifier is pinned on synthetic workflow text, not on the file.
+
+    Every other U11 spec reads ``.github/workflows/ci.yml``, so a rewrite of the
+    parser could relax the guard while the shipped file still passes every pin.
+    These specs hand ``_secret_scan_violations`` text alone — no file, no temporary
+    directory — and assert both the accepted shapes and one rejected case per
+    property, so the acceptance and the rejection are pinned on their own.
+    """
+
+    def test_the_two_arm_reference_shape_reports_no_violation(self) -> None:
+        """The accepted two-arm shape must report nothing at all."""
+        violations = _secret_scan_violations(_synthetic_scan_workflow())
+
+        assert violations == {}, f"the reference two-arm shape must be accepted, got: {violations}"
+
+    @pytest.mark.parametrize(
+        "absorber",
+        ["|| true", "|| :", "|| exit 0", "; true", "; exit 0", "|| /bin/true"],
+    )
+    def test_an_absorber_appended_after_the_scan_is_a_violation(self, absorber: str) -> None:
+        """Any exit-code absorber after the invocation must be reported, not just ``|| true``."""
+        arm = _REFERENCE_ARM.replace(
+            '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner',
+            f'"$RUNNER_TEMP/gitleaks" git . --redact --no-banner {absorber}',
+        )
+
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=arm))
+
+        assert _PIN_ABSORBER_TRAILER in violations, (
+            f"an arm ending in {absorber!r} must report {_PIN_ABSORBER_TRAILER} "
+            f"(a leak would be absorbed), got: {violations}"
+        )
+
+    def test_an_absorber_on_the_line_after_the_scan_is_a_violation(self) -> None:
+        """The rule is positional: a separate command after the scan is still an absorber."""
+        arm = f"{_REFERENCE_ARM}true\n"
+
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=arm))
+
+        assert _PIN_ABSORBER_TRAILER in violations, (
+            f"a command on the line after the scan must report {_PIN_ABSORBER_TRAILER}, "
+            f"got: {violations}"
+        )
+
+    @pytest.mark.parametrize("flags", ["--redact 0", "--redact=0", "--redact 50", "--redact=99"])
+    def test_a_partial_redaction_percentage_is_a_violation(self, flags: str) -> None:
+        """A ``--redact`` value below 100 prints a share of the findings in clear."""
+        arm = _REFERENCE_ARM.replace("--redact --no-banner", f"{flags} --no-banner")
+
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=arm))
+
+        assert _PIN_UNLICENSED_ARM_REDACT_PARTIAL in violations, (
+            f"`{flags}` must report {_PIN_UNLICENSED_ARM_REDACT_PARTIAL}, got: {violations}"
+        )
+
+    @pytest.mark.parametrize("flags", ["--redact", "--redact=100", "--redact 100"])
+    def test_a_full_redaction_is_accepted(self, flags: str) -> None:
+        """Bare ``--redact`` (100 %) and an explicit 100 % are both full redaction."""
+        arm = _REFERENCE_ARM.replace("--redact --no-banner", f"{flags} --no-banner")
+
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=arm))
+
+        assert _PIN_UNLICENSED_ARM_REDACT_PARTIAL not in violations, (
+            f"`{flags}` is full redaction and must not report "
+            f"{_PIN_UNLICENSED_ARM_REDACT_PARTIAL}, got: {violations}"
+        )
+        assert _PIN_UNLICENSED_ARM_REDACT not in violations, (
+            f"`{flags}` passes --redact and must not report {_PIN_UNLICENSED_ARM_REDACT}, "
+            f"got: {violations}"
+        )
+
+    def test_a_checksum_file_checked_before_extracting_is_accepted(self) -> None:
+        """A digest written to a file and checked with ``--check`` is a valid verification."""
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=_CHECKSUM_FILE_ARM))
+
+        assert violations == {}, (
+            "a checksum file verified with `sha256sum --check` before the extraction is "
+            f"the same guarantee as the inline form and must be accepted, got: {violations}"
+        )
+
+    def test_a_digest_literal_after_the_check_is_a_violation(self) -> None:
+        """The literal must be findable before the check, or the check verified nothing."""
+        arm = _CHECKSUM_FILE_ARM.replace(
+            f'echo "{_GITLEAKS_ARCHIVE_DIGEST}  $RUNNER_TEMP/gitleaks.tar.gz"'
+            ' > "$RUNNER_TEMP/gitleaks.sha256"\n'
+            'sha256sum --check "$RUNNER_TEMP/gitleaks.sha256"\n',
+            'sha256sum --check "$RUNNER_TEMP/gitleaks.sha256"\n'
+            f'echo "{_GITLEAKS_ARCHIVE_DIGEST}  $RUNNER_TEMP/gitleaks.tar.gz"'
+            ' > "$RUNNER_TEMP/gitleaks.sha256"\n',
+        )
+
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=arm))
+
+        assert _PIN_UNLICENSED_ARM_DIGEST in violations, (
+            "a digest literal that only appears after the check verified nothing and must "
+            f"report {_PIN_UNLICENSED_ARM_DIGEST}, got: {violations}"
+        )
+
+    def test_a_checksum_checked_after_extracting_is_an_order_violation(self) -> None:
+        """The check must precede the extraction, whatever form it takes."""
+        arm = _CHECKSUM_FILE_ARM.replace(
+            'sha256sum --check "$RUNNER_TEMP/gitleaks.sha256"\n'
+            'tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks\n',
+            'tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks\n'
+            'sha256sum --check "$RUNNER_TEMP/gitleaks.sha256"\n',
+        )
+
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=arm))
+
+        assert _PIN_UNLICENSED_ARM_DIGEST_ORDER in violations, (
+            "a check that runs after the extraction must report "
+            f"{_PIN_UNLICENSED_ARM_DIGEST_ORDER}, got: {violations}"
+        )
+        assert _PIN_UNLICENSED_ARM_DIGEST not in violations, (
+            "the digest is present, only out of order: this must not be reported as a "
+            f"missing digest, got: {violations}"
+        )
