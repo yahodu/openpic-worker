@@ -371,10 +371,12 @@ def _compose_environment_assignments(text: str) -> list[tuple[str, str]]:
     the key bare or quoted), a block list entry (``- KEY``, ``- KEY=value``,
     quoted or not) and a flow mapping that opens on the ``environment:`` line
     (``environment: {KEY: value, …}``), whether it fits on one line, spans
-    several lines, quotes its keys or is followed by a comment. Two shapes
-    compose accepts are not read: a flow collection must open on the
-    ``environment:`` line, so one written on the following line is missed, and
-    an anchored flow collection (``environment: &env {…}``) is missed too. An
+    several lines, quotes its keys or is followed by a comment. Shapes compose
+    accepts that this pin does not read include a flow collection that opens on
+    the line after ``environment:``, even when it carries an anchor there, a
+    flow sequence (``environment: [KEY, …]``), and a flow collection that opens
+    on the ``environment:`` line behind an anchor or a tag
+    (``environment: &env {…}``, ``environment: !!map {…}``). An
     ``env_file:`` reference, an alias or a merge key, and a ``!reset``/``!override``
     tag write no value at this level and are not parsed.
 
