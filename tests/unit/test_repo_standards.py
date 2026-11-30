@@ -6341,9 +6341,10 @@ _DEPENDABOT_ITEM = re.compile(r"^-\s+(?P<key>[A-Za-z][A-Za-z0-9_-]*):(?P<value>.
 #: One ``dependency-name`` value inside a flow-style ``ignore:`` list, e.g.
 #: ``[{dependency-name: "torch"}, {dependency-name: "nvidia-*"}]``. A
 #: single-quoted value reads a ``''`` pair as the one quote it stands for, so
-#: the span runs to the quote that actually closes it.
+#: the span runs to the quote that actually closes it; a double-quoted value
+#: reads a backslash escape the same way, so an escaped quote does not close it.
 _DEPENDABOT_FLOW_ITEM = re.compile(
-    r"""dependency-name:\s*(?P<value>"[^"]*"|'(?:[^']|'')*'|[^,}\]]+)"""
+    r"""dependency-name:\s*(?P<value>"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^,}\]]+)"""
 )
 
 #: A minimal configuration in the state this pin protects. The negative controls
@@ -6735,6 +6736,33 @@ updates:
       - {dependency-name: 'it''s # x'}
 """
 
+#: One ``ignore:`` item written as a flow mapping whose double-quoted value
+#: carries a backslash-escaped quote and a `` #``. YAML reads the escape as one
+#: ``"``, so the name is ``it"s # x`` and the hash stays scalar text. The flow
+#: regex closes on the escaped quote, and the unquote keeps the backslash, so
+#: the record names ``it\``, which the file does not state.
+DEPENDABOT_FLOW_ITEM_ESCAPED_QUOTE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      - {dependency-name: "it\\"s # x"}
+"""
+
+#: The same escape on a block-style ``ignore:`` item. The span reader already
+#: keeps the `` #`` inside the quoted value here, so the item is not cut at the
+#: hash; the value then arrives as ``it\"s # x`` because the unquote strips the
+#: quotes and decodes nothing, and names a dependency the file does not state.
+DEPENDABOT_BLOCK_ITEM_ESCAPED_QUOTE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      - dependency-name: "it\\"s # x"
+"""
+
 #: The same doubling in the ``directory`` value, which sits outside every
 #: ``ignore:`` list. YAML reads ``/it's # 1``; the collapse of a doubled ``''``
 #: that the ignore items apply does not reach this key, so the record keeps the
@@ -6744,6 +6772,20 @@ version: 2
 updates:
   - package-ecosystem: "uv"
     directory: '/it''s # 1'
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+#: The same key written as a double-quoted scalar with a backslash escape. YAML
+#: reads ``\"`` as one ``"``, so the directory is ``/a"b``. The value path
+#: strips the outer quotes and decodes nothing, so the record keeps the
+#: backslash and names a directory the file does not state.
+DEPENDABOT_DIRECTORY_ESCAPED_QUOTE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/a\\"b"
     ignore:
       - dependency-name: "torch"
       - dependency-name: "nvidia-*"
@@ -7168,23 +7210,57 @@ def _dependabot_update_record(body: list[tuple[int, str]]) -> _DependabotUpdate:
     )
 
 
+def _decode_double_quoted(text: str) -> str:
+    """Decode the backslash escapes of a double-quoted YAML scalar's text.
+
+    YAML reads a backslash before a quote or before another backslash as the
+    one character it stands for, so ``it`` + backslash + ``"`` + ``s`` is the
+    name with a quote in it. A backslash that escapes anything else is left
+    alone here: those escapes are outside this reader's subset, and dropping the
+    backslash would name a dependency the file does not state.
+
+    Args:
+        text: The scalar's text, its surrounding quotes already removed.
+
+    Returns:
+        The text with every escaped quote and escaped backslash decoded.
+
+    """
+    decoded: list[str] = []
+    index = 0
+    while index < len(text):
+        following = text[index + 1 : index + 2]
+        if text[index] == "\\" and following in {"\\", '"'}:
+            decoded.append(following)
+            index += 2
+            continue
+        decoded.append(text[index])
+        index += 1
+    return "".join(decoded)
+
+
 def _unquote_dependabot_scalar(value: str) -> str:
     """Remove the quotes from one ``.github/dependabot.yml`` scalar, as YAML reads it.
 
     A single-quoted YAML scalar writes ``''`` for one ``'`` inside it, so the
     value ``'it''s # x'`` is ``it's # x`` whether it sits on an ``ignore:`` item
-    or on an entry key. ``_unquote_scalar`` only strips the outer pair, and the
-    other parsers that call it have their own specs, so the collapse lives here.
+    or on an entry key. A double-quoted one writes a quote or a backslash inside
+    it as a backslash escape, so it is the same name in the other quoting style.
+    ``_unquote_scalar`` only strips the outer pair, and the other parsers that
+    call it have their own specs, so both decodes live here.
 
     Args:
         value: The value as written, one surrounding quote pair included.
 
     Returns:
-        The value without its quotes and with every doubled ``''`` collapsed.
+        The value without its quotes, every doubled ``''`` collapsed and every
+        escaped quote or backslash in a double-quoted value decoded.
 
     """
     if len(value) >= 2 and value[0] == value[-1] == "'":
         return value[1:-1].replace("''", "'")
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        return _decode_double_quoted(value[1:-1])
     return _unquote_scalar(value)
 
 
@@ -7708,6 +7784,16 @@ class TestDependabotUpdateEcosystems:
                 ("it's # x",),
             ),
             (
+                "flow-item-double-quote-escape",
+                DEPENDABOT_FLOW_ITEM_ESCAPED_QUOTE_ENTRY,
+                ('it"s # x',),
+            ),
+            (
+                "block-item-double-quote-escape",
+                DEPENDABOT_BLOCK_ITEM_ESCAPED_QUOTE_ENTRY,
+                ('it"s # x',),
+            ),
+            (
                 "dash-item-quoted",
                 DEPENDABOT_QUOTED_ITEM_ENTRY,
                 GPU_SENSITIVE_DEPENDENCIES,
@@ -7748,6 +7834,8 @@ class TestDependabotUpdateEcosystems:
             "single-quote-doubled-hash",
             "block-item-doubled-single-quote",
             "flow-item-doubled-quote",
+            "flow-item-double-quote-escape",
+            "block-item-double-quote-escape",
             "dash-item-quoted",
             "colon-no-space",
         ),
@@ -7804,6 +7892,15 @@ class TestDependabotUpdateEcosystems:
         (``- {dependency-name: 'it''s # x'}``) are the same name, so both rows
         expect ``it's # x`` and both used to arrive cut at the `` #``.
 
+        A double-quoted scalar writes a quote inside it as a backslash escape,
+        and YAML reads that pair as the one quote it stands for. The escape
+        therefore keeps the span open past the `` #``, and the value has to
+        lose its backslash on the way out. So a flow-mapping item and a block
+        item spelled that way both name the dependency whose name carries the
+        quote; a record that closes the span on the escaped quote, or that
+        keeps the backslash in the value, names a dependency the file does not
+        state.
+
         The other two rows pin where a quote does and does not open a scalar. A
         quoted item after a ``- `` marker is a scalar (``- "deps"``), while
         ``note:"draft"`` after a value's own text is not: YAML needs a space
@@ -7848,6 +7945,42 @@ class TestDependabotUpdateEcosystems:
         ``directory: '/it''s # 1'`` arrived with the pair still in it. The
         ignore list here is the shared control, so this spec owns the
         ``directory`` value alone.
+        """
+        expected = _DependabotUpdate(
+            package_ecosystem="uv",
+            directory=directory,
+            ignored_dependencies=GPU_SENSITIVE_DEPENDENCIES,
+        )
+
+        parsed = _dependabot_updates(config)
+
+        assert parsed == [expected], (
+            f"the {shape} spelling is valid YAML for the same entry, so it must parse "
+            f"to {[expected]}, got: {parsed}"
+        )
+
+    @pytest.mark.parametrize(
+        ("shape", "config", "directory"),
+        (
+            (
+                "directory-double-quote-escape",
+                DEPENDABOT_DIRECTORY_ESCAPED_QUOTE_ENTRY,
+                '/a"b',
+            ),
+        ),
+        ids=("directory-double-quote-escape",),
+    )
+    def test_the_parser_decodes_an_escape_in_a_directory_value(
+        self, shape: str, config: str, directory: str
+    ) -> None:
+        """A ``directory`` value is read as YAML reads it, escaped quotes included.
+
+        A double-quoted scalar writes a quote inside it as a backslash escape,
+        and YAML reads that pair as the one quote it stands for. This value sits
+        on the entry's own key path, outside every ``ignore:`` list, so neither
+        the doubled-quote spec above nor the item rows cover it. The ignore list
+        here is the shared control, so this spec owns the ``directory`` value
+        alone.
         """
         expected = _DependabotUpdate(
             package_ecosystem="uv",
