@@ -240,6 +240,11 @@ API_URL_ACCEPTED_CASES = (
     "http://localhost",
     "http://127.0.0.1:3000",
     "http://127.0.0.1",
+    # the inclusive upper bound of the port range, and a legal host carrying an
+    # explicit port: the refusal of the table below is a host/port rule, not a
+    # blanket ban on the ``:port`` syntax
+    "http://127.0.0.1:65535",
+    "https://api.openpic.test:443",
 )
 
 API_URL_REFUSED_CASES = (
@@ -261,6 +266,17 @@ API_URL_UNUSABLE_CASES = (
     "https:// api.example.test",
     # a port outside 1-65535
     "http://127.0.0.1:0",
+    # The cross-products below (OP-154 review F-1) carry two of the shapes above
+    # in one URL, so a validator that special-cases the four rows above as
+    # literal strings cannot pass this table.
+    # an empty host with a port present, and with the port at zero
+    "https://:8443",
+    "https://:0",
+    # a port past the inclusive upper bound: ``urlsplit(...).port`` raises
+    # ``ValueError`` here, which must become a refusal and not a crash
+    "http://127.0.0.1:65536",
+    # a whitespace host with a port present
+    "https:// api.openpic.test:443",
 )
 
 #: U7 — a storage allow-list entry is a bare host: no scheme, no path, no port,
@@ -689,7 +705,9 @@ class TestApiBaseUrl:
         """An https URL with no usable host, or a port outside 1-65535, is refused.
 
         The scheme test alone passes these, and the worker then boots and dies at
-        its first heartbeat; the boot error must name the key instead.
+        its first heartbeat; the boot error must name the key instead. The
+        cross-product rows exist so a literal alternation of the four named rows
+        cannot pass.
         """
         worker_environment["INTERNAL_API_BASE_URL"] = base_url
 

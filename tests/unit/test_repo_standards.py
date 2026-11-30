@@ -125,6 +125,14 @@ FOREIGN_ANALYSIS_TOOLS = ("mypy", "pyright", "flake8", "pylint", "black", "isort
 #: The workflow that carries the pull-request hygiene guards (conventions §10.1).
 PR_CHECKS_WORKFLOW = ".github/workflows/pr-checks.yml"
 
+#: The gating job whose job-level ``if:`` is an inline event filter, so a mutation
+#: of that key's spelling has a real reachability reader to trip (§10.1 G3).
+PR_TITLE_JOB_NAME = "PR title (conventional commits)"
+
+#: The gating job whose job-level ``if:`` is a ``|`` block scalar, the shape a
+#: reader must keep expanding while it learns the other key spellings.
+BRANCH_NAME_JOB_NAME = "Branch name"
+
 #: The workflow that publishes the deployable image on every push to main.
 CD_WORKFLOW = ".github/workflows/cd.yml"
 
@@ -441,12 +449,17 @@ _WORKFLOW_KEY = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_-]*):(?P<value>.*)$")
 _JOB_KEY_INDENT = 4
 
 #: A job-level key. YAML accepts whitespace before the colon, so ``if : false`` is
-#: the same key as ``if: false``, and a job-level reader that matches only the
-#: tight spelling steps over the line — one space then disarms a job silently.
-#: ``_WORKFLOW_KEY`` stays strict for the step parser, whose assertion turns an
-#: unparseable step line into a failure rather than a silence, so only the
-#: job-level read is widened here.
-_JOB_KEY = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_-]*)\s*:(?P<value>.*)$")
+#: the same key as ``if: false``, and a quoted key is the same key again:
+#: ``"if":`` and ``'if':`` both parse as ``if``. A job-level reader that matches
+#: only the tight, bare spelling steps over the line — one space or one quote
+#: pair then disarms a job silently. The quote group is optional but must close:
+#: an unbalanced ``"if:`` is not a YAML key and stays unread rather than being
+#: guessed at. ``_WORKFLOW_KEY`` stays strict for the step parser, whose
+#: assertion turns an unparseable step line into a failure rather than a silence,
+#: so only the job-level read is widened here.
+_JOB_KEY = re.compile(
+    r"^(?P<quote>[\"']?)(?P<key>[A-Za-z_][A-Za-z0-9_-]*)(?P=quote)\s*:(?P<value>.*)$"
+)
 
 #: The YAML markers that introduce a block scalar rather than an inline value.
 _BLOCK_SCALAR_MARKERS = frozenset({"|", "|-", "|+", ">", ">-", ">+"})
@@ -939,21 +952,27 @@ def _workflow_job_body(text: str, job_id: str) -> list[str] | None:
     return None
 
 
-def _job_scalar(body: list[str], key: str) -> str | None:
-    """Return a scalar the job sets at job level, comments removed.
+def _job_scalars(body: list[str], key: str) -> list[str]:
+    """Return every value the job sets for a job-level key, comments removed.
 
-    The key is read with ``_JOB_KEY``, which accepts whitespace before the colon:
-    ``if : ${{ false }}`` is the same YAML key as ``if: ${{ false }}`` and must not
-    be read as an absent key.
+    The key is read with ``_JOB_KEY``, which accepts whitespace before the colon
+    and a matching quote pair: ``if : ${{ false }}`` and ``"if": ${{ false }}``
+    are the same YAML key as ``if: ${{ false }}`` and must not be read as an
+    absent key.
+
+    Every occurrence is returned, in body order: a mapping key is unique in YAML,
+    so a repeated key is malformed and the caller must see both values instead of
+    a first match that hides the one a parser keeps.
 
     Args:
         body: Job body lines, original indentation intact.
         key: The job-level key to read.
 
     Returns:
-        The value, or ``None`` when the job does not set the key.
+        The values, in the order the job declares them; empty when it sets none.
 
     """
+    values: list[str] = []
     for line in body:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -962,8 +981,26 @@ def _job_scalar(body: list[str], key: str) -> str | None:
             continue
         match = _JOB_KEY.match(stripped)
         if match is not None and match.group("key") == key:
-            return _strip_inline_comment(match.group("value").strip())
-    return None
+            values.append(_strip_inline_comment(match.group("value").strip()))
+    return values
+
+
+def _job_scalar(body: list[str], key: str) -> str | None:
+    """Return a scalar the job sets at job level, comments removed.
+
+    The key is read with ``_JOB_KEY``, so the spelling the reader accepts is the
+    one ``_job_scalars`` documents.
+
+    Args:
+        body: Job body lines, original indentation intact.
+        key: The job-level key to read.
+
+    Returns:
+        The first value, or ``None`` when the job does not set the key.
+
+    """
+    values = _job_scalars(body, key)
+    return values[0] if values else None
 
 
 def _job_condition(body: list[str]) -> str | None:
@@ -974,6 +1011,13 @@ def _job_condition(body: list[str]) -> str | None:
     as a ``|`` block and ``security.yml`` writes the event filters inline, so both
     shapes are folded into one expression instead of being read by shape.
 
+    The key is read with ``_JOB_KEY`` at ``_JOB_KEY_INDENT``, the same reader and
+    indentation ``_job_scalars`` uses, so every spelling that is the YAML key
+    ``if`` (spaced colon, quoted key) is read here too. Reading only the tight,
+    bare spelling turns a job filtered to ``push`` into an unconditional one,
+    which is the reading the reachability spec treats as reporting on a pull
+    request.
+
     Args:
         body: Job body lines, original indentation intact.
 
@@ -983,9 +1027,9 @@ def _job_condition(body: list[str]) -> str | None:
 
     """
     for index, line in enumerate(body):
-        if len(line) - len(line.lstrip()) != 4:
+        if len(line) - len(line.lstrip()) != _JOB_KEY_INDENT:
             continue
-        match = _WORKFLOW_KEY.match(line.strip())
+        match = _JOB_KEY.match(line.strip())
         if match is None or match.group("key") != "if":
             continue
         value = _strip_inline_comment(match.group("value")).strip()
@@ -996,7 +1040,7 @@ def _job_condition(body: list[str]) -> str | None:
             inner = following.strip()
             if not inner:
                 continue
-            if len(following) - len(following.lstrip()) <= 4:
+            if len(following) - len(following.lstrip()) <= _JOB_KEY_INDENT:
                 break
             continuation.append(_strip_inline_comment(inner))
         return " ".join(continuation)
@@ -1566,6 +1610,12 @@ def _cd_image_scan_disarm_violations(
     the level the offending key sits at, because that level is where a maintainer
     has to look.
 
+    A job-level ``if:`` declared more than once is reported as well: the key may
+    appear once in a YAML mapping, and the condition that takes effect is chosen
+    by the parser's duplicate rule, so neither a first-match nor a last-match read
+    of the body can say whether the job runs. The check is scoped to ``if:``, the
+    key this channel reads; a repeated key elsewhere in the job is out of scope.
+
     Args:
         scan: The parsed scanner step.
         steps: The job's parsed steps, so a key on another step can be attributed.
@@ -1593,8 +1643,18 @@ def _cd_image_scan_disarm_violations(
             "reports the check-run as skipped, which is never a pass; it declares "
             f"{scan.condition!r}"
         )
-    job_condition = _job_scalar(body, "if")
-    if job_condition is not None and _condition_expression(job_condition) not in {
+    job_conditions = _job_scalars(body, "if")
+    if len(job_conditions) > 1:
+        violations[_PIN_CD_SCAN_CONDITIONAL] = (
+            f"the {CD_IMAGE_SCAN_JOB_ID} job must not declare a job-level `if:` more "
+            "than once: YAML makes a mapping key unique, so a repeated key is "
+            "malformed and the condition that takes effect is decided by the "
+            "parser's duplicate rule, not by this reader — a first match reports the "
+            "Dockerfile probe while the build and its scan never run. The rule is "
+            "scoped to a repeated `if:`; it declares "
+            f"{job_conditions!r}"
+        )
+    elif job_conditions and _condition_expression(job_conditions[0]) not in {
         "true",
         CD_IMAGE_SCAN_JOB_GUARD,
     }:
@@ -1602,7 +1662,7 @@ def _cd_image_scan_disarm_violations(
             f"the {CD_IMAGE_SCAN_JOB_ID} job may keep only the Dockerfile probe "
             f"(`if: {CD_IMAGE_SCAN_JOB_GUARD}`) or no condition at all: any other "
             "job-level `if:` can hold the build — and with it the scan — off a push to "
-            f"main while CD still reports green; it declares {job_condition!r}"
+            f"main while CD still reports green; it declares {job_conditions[0]!r}"
         )
     return violations
 
@@ -4084,6 +4144,16 @@ class TestRequiredCheckFence:
     ``needs:`` gate, a bot carve-out, a ``branches:`` filter and a ``types:`` list
     with ``opened`` reachable, which is what stops the repair from becoming "any
     ``if:``, or any trigger option block, is a refusal".
+
+    Reachability is judged through the *spelling* of the job-level key as well as
+    its value. YAML accepts whitespace before a colon and reads a quoted key as the
+    bare one, so ``if :`` and ``"if":`` carry the same condition as ``if:``; a
+    reader that matches only the tight, bare spelling reports such a job as
+    unconditional, and a one-character edit filters a required check off every pull
+    request while this class stays green. The tree's own conditions are read two
+    ways, an inline value and the ``|`` block scalar of the bot carve-out, so the
+    block scalar's joined reading is pinned too: widening the reader must not
+    change what the shipped workflows already read as.
     """
 
     def test_the_recommended_required_check_list_equals_the_g3_set(self, repo_root: Path) -> None:
@@ -4402,6 +4472,122 @@ class TestRequiredCheckFence:
             f"a job-level 'if:' of {condition!r}: expected refused={refused}, measured {refusal!r}"
         )
 
+    @pytest.mark.parametrize(
+        "condition_line",
+        [
+            "    if : github.event_name == 'push'",
+            "    \"if\": github.event_name == 'push'",
+            "    'if': github.event_name == 'push'",
+            "    \"if\" : github.event_name == 'push'",
+            "    'if' : github.event_name == 'push'",
+        ],
+        ids=[
+            "spaced-colon",
+            "double-quoted-key",
+            "single-quoted-key",
+            "double-quoted-key-and-spaced-colon",
+            "single-quoted-key-and-spaced-colon",
+        ],
+    )
+    def test_a_job_condition_is_read_through_every_job_key_spelling(
+        self, condition_line: str
+    ) -> None:
+        """``_job_condition`` must read the job keys its sibling reader reads.
+
+        ``job_scalars`` reads a job-level key with ``_JOB_KEY``, which accepts
+        whitespace before the colon and a matching quote pair; ``_job_condition`` is
+        the other job-level reader and matched only the tight, bare spelling. A
+        gating job whose ``if:`` is written ``if :`` then reads as no condition at
+        all, which is exactly what the reachability spec treats as unconditional.
+        The two widenings are independent, so the combined spellings are pinned.
+        """
+        body = [condition_line, "    runs-on: ubuntu-latest"]
+
+        condition = _job_condition(body)
+
+        assert condition == "github.event_name == 'push'", (
+            "a spaced colon or a quoted key is the same YAML key as `if:`, so the reader "
+            f"must return the expression the line carries; got {condition!r}"
+        )
+
+    def test_a_spaced_job_condition_on_a_gating_job_reads_as_unreachable(
+        self, repo_root: Path, tmp_path: Path
+    ) -> None:
+        """A gating job filtered to ``push`` must not read as unconditional.
+
+        The reachability spec judges each gating job's job-level ``if:``; a reader
+        that misses the spaced spelling reports the job as unconditional, so a
+        one-character edit filters a required check off every pull request while
+        the pin stays green. The control drives the real declarations reader over a
+        copy of the shipped workflow, so it measures the reachability reading and
+        not only the helper.
+        """
+        text = _read(repo_root, PR_CHECKS_WORKFLOW)
+        gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+        spaced = _mutate_workflow(
+            text,
+            f"    name: {PR_TITLE_JOB_NAME}\n    if: github.actor != 'dependabot[bot]'",
+            f"    name: {PR_TITLE_JOB_NAME}\n    if : github.event_name == 'push'",
+        )
+        workflows = tmp_path / WORKFLOWS_DIRECTORY
+        workflows.mkdir(parents=True)
+        (workflows / "pr-checks.yml").write_text(spaced, encoding="utf-8")
+        workflow_name = _workflow_display_name(spaced)
+
+        declarations = _workflow_declarations(tmp_path)
+
+        assert workflow_name is not None, (
+            f"{PR_CHECKS_WORKFLOW} must keep its document-root `name:`"
+        )
+        assert f"{workflow_name} / {PR_TITLE_JOB_NAME}" in gating, (
+            f"{PR_TITLE_JOB_NAME} must stay a G3 gating name, or this control says nothing "
+            f"about a required check; G3 lists {gating}"
+        )
+        conditions = declarations[workflow_name].conditions[PR_TITLE_JOB_NAME]
+        assert len(conditions) == 1, (
+            f"the control declares one job of that name, measured {len(conditions)}: {conditions}"
+        )
+        refusal = _pull_request_refusal(conditions[0])
+        assert refusal is not None, (
+            "a job-level `if :` that allow-lists only `push` filters the required check off "
+            "every pull request, so the reachability reading must refuse it; the spaced key "
+            f"was read as {conditions[0]!r}, which refuses nothing"
+        )
+        assert "push" in refusal, (
+            f"the refusal must name the event the job is limited to; got {refusal!r}"
+        )
+
+    def test_a_block_scalar_job_condition_keeps_its_joined_reading(self, repo_root: Path) -> None:
+        """The ``|`` carve-out must keep the exact reading the reachability spec judges.
+
+        ``_job_condition`` expands a block scalar as well as an inline value, and
+        the ``Branch name`` carve-out is the tree's only job-level ``if:`` written
+        that way. Teaching the reader the other key spellings must not change what
+        it returns for this job, because that value is what the reachability spec
+        reads.
+        """
+        blocks = _workflow_job_blocks(_read(repo_root, PR_CHECKS_WORKFLOW))
+        carve_out = next(
+            (
+                block
+                for block in blocks.values()
+                if _workflow_job_name(block) == BRANCH_NAME_JOB_NAME
+            ),
+            None,
+        )
+
+        assert carve_out is not None, (
+            f"{PR_CHECKS_WORKFLOW} must keep the '{BRANCH_NAME_JOB_NAME}' job: its block "
+            "scalar is the only job-level `if:` in the tree written that way"
+        )
+        condition = _job_condition(carve_out)
+
+        assert condition == (
+            "github.actor != 'dependabot[bot]' && "
+            "!startsWith(github.head_ref, 'dependabot/') && "
+            "!startsWith(github.head_ref, 'renovate/')"
+        ), f"the block scalar must keep its joined reading; got {condition!r}"
+
     def test_the_check_list_is_found_when_an_example_fence_precedes_it(self) -> None:
         """A fenced example between the heading and the list is not the list."""
         document = "\n".join(
@@ -4515,6 +4701,17 @@ class TestCdImageScan:
     instead of defaulting to the job block, which declares nothing when a step
     carries the key. The two codes stay exactly
     ``cd-image-scan-continue-on-error`` and ``cd-image-scan-conditional``.
+
+    Two further shapes of the same key are pinned here. A quoted key is the bare
+    one to a YAML parser, so ``"if":`` and ``'if':`` must be read as ``if:`` — and
+    the Dockerfile probe behind a quoted key must stay accepted, so the tolerance
+    is not bought by rejecting every quoted key. A job-level key may appear once,
+    so a repeated ``if:`` has no single meaning; the conditional pin owns it in
+    either order (this class pins "false last", the earlier job-level control pins
+    "false first"), because a first-match read hides the one GitHub honours and a
+    last-match read would hide the shape the earlier control already demanded.
+    The duplicate rule is scoped to a repeated ``if:``, the key this guard reads;
+    it is not a general "no repeated job-level key" rule.
     """
 
     def test_the_cd_workflow_declares_the_image_build_job(self, repo_root: Path) -> None:
@@ -4728,6 +4925,121 @@ class TestCdImageScan:
             "a one-character edit that spaces the job-level colon skips the build and the "
             "scan while CD still reports green, so it must report "
             f"{_PIN_CD_SCAN_CONDITIONAL}, got: {violations}"
+        )
+
+    @pytest.mark.parametrize(
+        "quoted_condition",
+        [
+            '"if": ${{ false }}',
+            "'if': ${{ false }}",
+            '"if" : ${{ false }}',
+            "'if' : ${{ false }}",
+        ],
+        ids=[
+            "double-quoted-key",
+            "single-quoted-key",
+            "double-quoted-key-and-spaced-colon",
+            "single-quoted-key-and-spaced-colon",
+        ],
+    )
+    def test_the_gate_rejects_a_quoted_job_condition(
+        self, repo_root: Path, quoted_condition: str
+    ) -> None:
+        """A quoted job-level key is the same YAML key as ``if:`` and must be caught.
+
+        YAML reads ``"if":`` and ``'if':`` as the key ``if``, so either spelling
+        holds the build — and with it the only vulnerability gate in ``CD`` — off a
+        push to ``main`` exactly as the tight spelling does. A reader that matches
+        only a bare key steps over the line and returns ``None``, which the pin
+        then reads as "no condition": the scan is disabled while every input pin
+        stays green. Quoting the key and spacing the colon are independent edits, so
+        the combined spellings are pinned too: a fix that tolerates each on its own
+        but not both is the same silence with one more character in it.
+        """
+        disarmed = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW),
+            f"    if: {CD_IMAGE_SCAN_JOB_GUARD}",
+            f"    {quoted_condition}",
+        )
+
+        violations = _cd_image_scan_violations(disarmed)
+
+        assert _PIN_CD_SCAN_CONDITIONAL in violations, (
+            "a quoted `if:` key is valid YAML, so the build never runs and CD reports "
+            "green; it must report "
+            f"{_PIN_CD_SCAN_CONDITIONAL}, got: {violations}"
+        )
+        assert _PIN_CD_SCAN_CONTINUE_ON_ERROR not in violations, (
+            f"only the key's spelling was mutated here, got: {violations}"
+        )
+
+    def test_the_gate_accepts_the_dockerfile_guard_under_a_quoted_job_key(
+        self, repo_root: Path
+    ) -> None:
+        """Reading a quoted key must not turn the allowed guard into a violation.
+
+        The one job-level ``if:`` the build may keep is the Dockerfile probe, and
+        quoting its key changes the spelling, not the condition. A reader that
+        reports every quoted key would fail a correct workflow, so the tolerance
+        and the value read behind it are pinned together.
+        """
+        quoted = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW),
+            f"    if: {CD_IMAGE_SCAN_JOB_GUARD}",
+            f'    "if": {CD_IMAGE_SCAN_JOB_GUARD}',
+        )
+
+        violations = _cd_image_scan_violations(quoted)
+
+        assert _PIN_CD_SCAN_CONDITIONAL not in violations, (
+            "the Dockerfile probe is the only job-level `if:` the build may keep; quoting "
+            f"its key leaves that condition in force, got: {violations}"
+        )
+
+    @pytest.mark.parametrize(
+        "second_condition",
+        ["if: ${{ false }}", "if : ${{ false }}", '"if": ${{ false }}', "'if' : ${{ false }}"],
+        ids=[
+            "tight-second-key",
+            "spaced-second-key",
+            "double-quoted-second-key",
+            "single-quoted-and-spaced-second-key",
+        ],
+    )
+    def test_the_gate_rejects_a_repeated_job_condition(
+        self, repo_root: Path, second_condition: str
+    ) -> None:
+        """A repeated job-level ``if:`` must be reported, in either order.
+
+        YAML makes a mapping key unique and a parser keeps one of the duplicates,
+        so a job that declares ``if:`` twice has no single condition: the shape
+        GitHub runs is decided by the duplicate rule the reader does not own. A
+        first-match read returns the Dockerfile probe and treats the job as
+        conditional for the right reason, so the shape that never runs the build
+        reports nothing. Neither a first-match nor a last-match read can be
+        correct either — #75's control inserts ``if: ${{ false }}`` *before* the
+        shipped probe and must keep reporting it — so the duplicate itself is the
+        violation and this pin owns the "false last" order while that control owns
+        the other. A duplicate is reported whatever the second key's spelling, so
+        the quoted rows prove the rule does not depend on the widened reader
+        recognizing only the bare form.
+        """
+        repeated = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW),
+            f"    if: {CD_IMAGE_SCAN_JOB_GUARD}",
+            f"    if: {CD_IMAGE_SCAN_JOB_GUARD}\n    {second_condition}",
+        )
+
+        violations = _cd_image_scan_violations(repeated)
+
+        assert _PIN_CD_SCAN_CONDITIONAL in violations, (
+            "a repeated job-level `if:` is malformed YAML: the key may appear once, so "
+            "the condition that takes effect is chosen by the parser's duplicate rule "
+            "and this guard reads only the first; the duplicate itself must report "
+            f"{_PIN_CD_SCAN_CONDITIONAL}, got: {violations}"
+        )
+        assert _PIN_CD_SCAN_CONTINUE_ON_ERROR not in violations, (
+            f"no continue-on-error was declared here, got: {violations}"
         )
 
     def test_the_gate_rejects_a_filesystem_scan(self, repo_root: Path) -> None:
@@ -5048,6 +5360,97 @@ updates:
       [{dependency-name: "torch"}, {dependency-name: "nvidia-*"}]
 """
 
+#: A sibling key above ``ignore:`` whose value is a one-item flow sequence holding
+#: a quoted scalar with `` #`` inside the quotes. YAML reads that as scalar text,
+#: not as the start of a comment, so the ``ignore:`` block below it keeps its two
+#: names. A reader that strips comments before it knows where the quotes are
+#: turns the line into ``labels: ["note`` and leaves a bracket open, which folds
+#: every line after it into that scalar and empties the ignore list in silence.
+DEPENDABOT_QUOTED_SCALAR_HASH_IN_QUOTE_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels: ["note # draft"]
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+#: The same shape with a ``[`` inside the quotes. YAML counts no bracket there, so
+#: the flow sequence on that line is complete; a textual depth count sees two
+#: openers and one closer, folds the ``ignore:`` block into the scalar, and reads
+#: the same empty list.
+DEPENDABOT_QUOTED_SCALAR_UNBALANCED_BRACKET_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    labels: ["note [draft"]
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "nvidia-*"
+"""
+
+#: An ``ignore:`` flow sequence wrapped over three lines: one item per line, with
+#: a nested ``update-types`` sequence on the first item.
+DEPENDABOT_THREE_LINE_WRAPPED_FLOW_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore: [{dependency-name: "torch",
+              update-types: ["version-update:semver-major"]},
+             {dependency-name: "nvidia-*"}]
+"""
+
+#: The same collection beginning on the line after its key and wrapping once more.
+DEPENDABOT_NEXT_LINE_WRAPPED_FLOW_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      [{dependency-name: "torch", update-types: ["version-update:semver-major"]},
+       {dependency-name: "nvidia-*"}]
+"""
+
+#: A comment-only line between the two block-style ``ignore:`` items.
+DEPENDABOT_COMMENT_BETWEEN_FLOW_ITEMS_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      - dependency-name: "torch"
+      # CUDA wheel, bump deliberately
+      - dependency-name: "nvidia-*"
+"""
+
+#: An inline comment on the middle line of a wrapped flow sequence, not on its
+#: closing line and not on an item's own line.
+DEPENDABOT_MIDDLE_ITEM_INLINE_COMMENT_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore: [{dependency-name: "torch"},  # CUDA wheel, bump deliberately
+             {dependency-name: "nvidia-*"}]
+"""
+
+#: A flow-mapping ``ignore:`` item that wraps after a comma and carries its own
+#: inline comment on the first of its two lines.
+DEPENDABOT_WRAPPED_ITEM_INLINE_COMMENT_ENTRY = """\
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    ignore:
+      - {dependency-name: "torch",  # CUDA wheel, bump deliberately
+         update-types: ["version-update:semver-major"]}
+      - dependency-name: "nvidia-*"
+"""
+
 
 @dataclass(frozen=True)
 class _DependabotUpdate:
@@ -5102,15 +5505,17 @@ def _dependabot_updates(config: str) -> list[_DependabotUpdate]:
     value it did not recognise out of the record, which reddens the pin that
     owns it; an ``ignore:`` list it misses reads as an empty list and reddens
     the GPU-ignore pin. That is a false RED to fix here, not a silent pass on a
-    clean file. Boundaries measured today: a flow collection that continues at
-    column 0 under a zero-indented ``updates:`` (that column is where the next
-    top-level key starts), an anchored or tagged collection, a block scalar, and
-    a quoted scalar carrying an unbalanced bracket — the depth count that drives
-    the wrap is textual, so that line swallows the lines after it and the item
-    reads wrong, which reddens the pin that owns it. This is not a full
-    Dependabot schema check: an entry that states no ``directory`` still parses,
-    and ``_dependabot_violations`` reports that absence instead of reading it as
-    the repository root.
+    clean file. A quoted scalar is scalar text: a `` #`` or a flow bracket inside
+    its quotes neither starts a comment nor opens a collection, so a sibling key
+    spelled that way leaves the ``ignore:`` block below it intact. Read without
+    that quote awareness both shapes swallowed the block and left the ignore
+    list empty, which reddened the GPU-ignore pin with no diagnosis. Boundaries
+    measured today: a flow collection that continues at column 0 under a
+    zero-indented ``updates:`` (that column is where the next top-level key
+    starts), an anchored or tagged collection, and a block scalar. This is not
+    a full Dependabot schema check: an entry that states no ``directory`` still
+    parses, and ``_dependabot_violations`` reports that absence instead of
+    reading it as the repository root.
 
     Args:
         config: ``.github/dependabot.yml`` as written.
@@ -5198,6 +5603,56 @@ def _dependabot_entry_bodies(lines: list[str], start: int) -> list[list[tuple[in
     return bodies
 
 
+def _outside_quotes(text: str) -> list[tuple[int, str]]:
+    """Return the ``(index, character)`` pairs of ``text`` outside every quoted scalar.
+
+    A ``"…"`` or ``'…'`` span is scalar text: a ``#`` or a flow bracket written
+    inside it neither opens a comment nor a collection. A backslash escape
+    inside a double-quoted scalar is skipped, as YAML reads it.
+
+    Args:
+        text: One configuration line, comment and all.
+
+    Returns:
+        Every character that is not inside a quoted scalar, with its index.
+
+    """
+    outside: list[tuple[int, str]] = []
+    quote = ""
+    index = 0
+    while index < len(text):
+        character = text[index]
+        if quote:
+            if character == "\\" and quote == '"':
+                index += 2
+                continue
+            if character == quote:
+                quote = ""
+        elif character in _QUOTE_CHARACTERS:
+            quote = character
+        else:
+            outside.append((index, character))
+        index += 1
+    return outside
+
+
+def _strip_comment_outside_quotes(text: str) -> str:
+    """Drop a trailing ``# comment`` that starts outside every quoted scalar.
+
+    Args:
+        text: One configuration line, as written.
+
+    Returns:
+        The line without its trailing comment. A ``#`` inside a quoted scalar
+        is scalar text, so the line keeps its tail.
+
+    """
+    for index, character in _outside_quotes(text):
+        if character == "#" and index > 0 and text[index - 1] == " ":
+            return text[:index].rstrip()
+    return text
+
+
 def _flow_depth(text: str) -> int:
     """Return how many flow brackets ``text`` opens without closing.
 
@@ -5205,13 +5660,17 @@ def _flow_depth(text: str) -> int:
         text: One configuration line, with any inline comment already removed.
 
     Returns:
-        The number of ``[``/``{`` characters minus the number of ``]``/``}``
-        characters. Zero means every flow collection the line carries is
-        complete, so a wrapped collection is the only case with a positive
-        value.
+        The number of ``[``/``{`` characters outside a quoted scalar minus the
+        number of ``]``/``}`` characters outside one. Zero means every flow
+        collection the line carries is complete, so a wrapped collection is the
+        only legal case with a positive value.
 
     """
-    return sum(text.count(opener) for opener in "[{") - sum(text.count(closer) for closer in "]}")
+    return sum(
+        1 if character in "[{" else -1
+        for _, character in _outside_quotes(text)
+        if character in "[]{}"
+    )
 
 
 def _fold_flow_collections(body: list[tuple[int, str]]) -> list[tuple[int, str]]:
@@ -5236,15 +5695,15 @@ def _fold_flow_collections(body: list[tuple[int, str]]) -> list[tuple[int, str]]
     index = 0
     while index < len(body):
         relative, stripped = body[index]
-        text = _strip_inline_comment(stripped).strip()
+        text = _strip_comment_outside_quotes(stripped).strip()
         index += 1
         if text.endswith(":") and index < len(body):
-            following = _strip_inline_comment(body[index][1]).strip()
+            following = _strip_comment_outside_quotes(body[index][1]).strip()
             if following.startswith(("[", "{")):
                 text = f"{text} {following}"
                 index += 1
         while index < len(body) and _flow_depth(text) > 0:
-            text = f"{text} {_strip_inline_comment(body[index][1]).strip()}".strip()
+            text = f"{text} {_strip_comment_outside_quotes(body[index][1]).strip()}".strip()
             index += 1
         folded.append((relative, text))
     return folded
@@ -5312,7 +5771,7 @@ def _ignore_item_names(text: str) -> list[str]:
     if plain is not None:
         if plain.group("key") != "dependency-name":
             return []
-        value = _strip_inline_comment(plain.group("value").strip())
+        value = _strip_comment_outside_quotes(plain.group("value").strip())
         return [_unquote_scalar(value)]
     mapping = text.removeprefix("- ").strip()
     if mapping.startswith("{"):
@@ -5677,6 +6136,16 @@ class TestDependabotUpdateEcosystems:
             ("flow-item-wrapped", DEPENDABOT_FLOW_ITEM_WRAPPED_ENTRY),
             ("multiline-flow-closing-comment", DEPENDABOT_MULTILINE_FLOW_CLOSING_COMMENT_ENTRY),
             ("flow-ignore-on-next-line", DEPENDABOT_FLOW_IGNORE_ON_NEXT_LINE_ENTRY),
+            ("quoted-scalar-hash-in-quote", DEPENDABOT_QUOTED_SCALAR_HASH_IN_QUOTE_ENTRY),
+            (
+                "quoted-scalar-unbalanced-bracket",
+                DEPENDABOT_QUOTED_SCALAR_UNBALANCED_BRACKET_ENTRY,
+            ),
+            ("three-line-wrapped-flow", DEPENDABOT_THREE_LINE_WRAPPED_FLOW_ENTRY),
+            ("next-line-plus-wrapped-flow", DEPENDABOT_NEXT_LINE_WRAPPED_FLOW_ENTRY),
+            ("comment-between-flow-items", DEPENDABOT_COMMENT_BETWEEN_FLOW_ITEMS_ENTRY),
+            ("middle-item-inline-comment", DEPENDABOT_MIDDLE_ITEM_INLINE_COMMENT_ENTRY),
+            ("wrapped-item-inline-comment", DEPENDABOT_WRAPPED_ITEM_INLINE_COMMENT_ENTRY),
         ),
         ids=(
             "block",
@@ -5690,6 +6159,13 @@ class TestDependabotUpdateEcosystems:
             "flow-item-wrapped",
             "multiline-flow-closing-comment",
             "flow-ignore-on-next-line",
+            "quoted-scalar-hash-in-quote",
+            "quoted-scalar-unbalanced-bracket",
+            "three-line-wrapped-flow",
+            "next-line-plus-wrapped-flow",
+            "comment-between-flow-items",
+            "middle-item-inline-comment",
+            "wrapped-item-inline-comment",
         ),
     )
     def test_the_parser_reads_one_entry_from_each_legal_shape(
@@ -5703,6 +6179,12 @@ class TestDependabotUpdateEcosystems:
         ``ignore:`` item may be a flow mapping, the sequence may sit at its
         key's own column, and a flow collection may wrap over several lines, may
         carry an inline comment, and may begin on the line after its key.
+
+        A `` #`` or a ``[`` written *inside* a quoted scalar is text, not a
+        comment opener and not a flow bracket, so a sibling key above
+        ``ignore:`` spelled that way must leave the two names below it intact:
+        the line is a complete one-item flow sequence, and nothing after it
+        belongs to it.
         """
         expected = _DependabotUpdate(
             package_ecosystem="uv",
