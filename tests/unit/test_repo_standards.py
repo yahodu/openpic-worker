@@ -10015,8 +10015,17 @@ class TestSpecLabelDiscipline:
             pytest.param("* **U15** — probe bullet", ["U15"], id="bold-label"),
             pytest.param("* U15 —", ["U15"], id="label-ends-the-line"),
             pytest.param("* U15 \N{EN DASH} probe bullet", ["U15"], id="en-dash-separator"),
+            pytest.param("* u15 — probe bullet", ["U15"], id="lowercase-u"),
+            pytest.param("* U-15 — probe bullet", ["U15"], id="hyphen-between-u-and-digits"),
+            pytest.param("* U 15 — probe bullet", ["U15"], id="space-between-u-and-digits"),
             pytest.param(None, [], id="control-shipped-preamble"),
             pytest.param("* a sentence that names no label number", [], id="control-no-label"),
+            pytest.param(
+                "* a UTF-8 note and a us-east-1 region name",
+                [],
+                id="control-near-neighbour-words",
+            ),
+            pytest.param("* item 15 of the list", [], id="control-bare-digit"),
         ],
     )
     def test_a_preamble_reports_a_label_in_every_shape(
@@ -10024,22 +10033,31 @@ class TestSpecLabelDiscipline:
     ) -> None:
         """A ``U`` number is reported whatever the separator, the bolding or the position.
 
+        The letter's case and the gap before the digits are not part of the rule either:
+        ``u15``, ``U-15`` and ``U 15`` reintroduce the same shared append anchor, so a
+        pattern that only tolerates ``U<digits>`` reads them as absent.
+
         ``None`` is the calibration row: it probes this module's own preamble, read from
         disk, which must report nothing. Every other row inserts its line into a fixed
         sample preamble with the shipped shape, so a probe of the module under pin
-        reddens the real-tree spec and not this matrix.
+        reddens the real-tree spec and not this matrix. The ``control-`` rows hold the
+        rule to the token: a sentence carrying a plain-word near neighbour (``UTF-8``,
+        ``us-east-1``) or a bare number (``item 15``) is not a label, so widening the
+        pattern until it matches arbitrary prose is not a way to pass the rows above.
         """
         if probe_line is None:
             preamble = ast.get_docstring(_own_module_tree(repo_root)) or ""
+            subject = "the shipped module preamble must report no label"
         else:
             preamble = _preamble_with_line(_PREAMBLE_SAMPLE, probe_line)
+            subject = f"inserting {probe_line!r} must report {expected}"
 
         reported = _numbered_labels_in(preamble)
 
         assert reported == expected, (
             "ADR-0008 D1 deletes the numbered list from the module preamble, so a label "
-            "reintroduces the shared append anchor however it is spelled; inserting "
-            f"{probe_line!r} must report {expected}, got {reported}"
+            "reintroduces the shared append anchor however it is spelled; "
+            f"{subject}, got {reported}"
         )
 
     def test_the_labels_are_contiguous(self, repo_root: Path) -> None:
