@@ -253,12 +253,10 @@ jobs:
   # Runs even before the Python project exists: workflows and docs can leak
   # secrets too, and this scans full history, not just the diff.
   #
-  # `gitleaks-action` is used because the organisation licence (GITLEAKS_LICENSE)
-  # is now provisioned — it refuses to run for organisation-owned repos without
-  # one. What the action buys over the CLI it replaced: inline PR review
-  # comments on the offending line, a job summary, and a SARIF artifact. The
-  # engine version is still pinned explicitly via GITLEAKS_VERSION (no `v`
-  # prefix), so this is not a floating dependency.
+  # Two arms, because a `dependabot[bot]`-triggered run never receives repository
+  # secrets: the licensed `gitleaks-action` (inline PR comments, job summary,
+  # SARIF) runs when GITLEAKS_LICENSE is present, and the same pinned engine runs
+  # as a bare, log-only CLI when it is absent. Either way a leak fails the job.
   #
   # `pull-requests: write` is scoped to this job only and exists solely so the
   # action can post that comment; the workflow ceiling stays `contents: read`.
@@ -269,6 +267,12 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
+    # `secrets` is not available in a step `if:`, so both arms test this value.
+    env:
+      GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+      # Pin the engine, not just the action: "latest" is what the action
+      # defaults to for the binary it downloads, and both arms must agree.
+      GITLEAKS_VERSION: "8.30.1"
     steps:
       - name: Checkout (full history)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -276,13 +280,21 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: gitleaks
+      - name: gitleaks (licensed action)
+        if: env.GITLEAKS_LICENSE != ''
         uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
-          # Pin the engine, not just the action: "latest" is what the action
-          # defaults to for the binary it downloads.
-          GITLEAKS_VERSION: "8.30.1"
           GITLEAKS_ENABLE_COMMENTS: "true"
           GITLEAKS_ENABLE_SUMMARY: "true"
+
+      - name: gitleaks (licence-free CLI)
+        if: env.GITLEAKS_LICENSE == ''
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location \
+            -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" git . --redact --no-banner
