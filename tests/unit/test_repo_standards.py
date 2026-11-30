@@ -352,6 +352,12 @@ _CHECKSUM_FILE_ARM = (
     '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner\n'
 )
 
+#: The comment-line arm: a note written directly above the invocation. In a folded
+#: ``>`` body the note is scalar content, so the engine joins it onto the scan's
+#: line and the shell comments the scan out; in a literal ``|`` body it is a shell
+#: comment of its own, so the invocation stays alone on its line.
+_NOTE_ABOVE_SCAN_ARM = 'echo start\n# note\n"$RUNNER_TEMP/gitleaks" git . --redact --no-banner\n'
+
 _COVERAGE_FLOOR_PERCENT = 90
 _LINE_LENGTH_LIMIT = 100
 _MINIMUM_REASON_WORDS = 2
@@ -1204,11 +1210,15 @@ def _fold_scalar_lines(lines: list[str]) -> str:
     hands the shell one line with a single space between them, so a prefix written
     on the line above an invocation still prefixes it. A blank line ends the
     paragraph and the next one starts on a new line, so two paragraphs stay two
-    commands. The lines arrive stripped and comment-free, exactly as
-    ``_parse_step`` collected them, so the fold never sees a source comment.
+    commands. A ``#`` line is scalar content there: the engine folds it into the
+    paragraph, ``# note command`` comments the command out, and ``_parse_step``
+    keeps the line as content for that reason. Only a literal ``|`` body's ``#``
+    line is a shell comment, and that body keeps its newlines instead of calling
+    this fold.
 
     Args:
-        lines: The run body's physical lines, an empty entry for a blank line.
+        lines: The run body's physical lines, one entry per line, empty for a blank
+            line.
 
     Returns:
         The body after folding, paragraphs separated by a newline.
@@ -1254,7 +1264,9 @@ def _parse_step(position: int, lines: list[str]) -> _WorkflowStep:
     for line in lines:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
-            if mode == "run" and command_lines:
+            if mode == "run" and stripped and folded:
+                command_lines.append(stripped)
+            elif mode == "run" and command_lines:
                 command_lines.append("")
             continue
         if len(line) - len(line.lstrip()) == 0:
@@ -1312,6 +1324,9 @@ def _mapping_entries(lines: list[str]) -> dict[str, str]:
 def _workflow_steps(body: list[str]) -> list[_WorkflowStep] | None:
     """Parse the ``steps:`` sequence of a job.
 
+    A comment line indented inside a step keeps its text, because a ``>`` run body
+    reads it as scalar content; a comment at the step's own indentation is dropped.
+
     Args:
         body: Job body lines, original indentation intact.
 
@@ -1330,7 +1345,8 @@ def _workflow_steps(body: list[str]) -> list[_WorkflowStep] | None:
         indent = len(line) - len(line.lstrip())
         if not stripped or stripped.startswith("#"):
             if current is not None:
-                current.append("")
+                keep = stripped.startswith("#") and indent > key_indent
+                current.append(line[key_indent:] if keep else "")
             continue
         if indent <= 4:
             break
@@ -4813,6 +4829,63 @@ class TestSecretScanClassifier:
         assert "--log-opts=HEAD" in violations[_PIN_ABSORBER_TRAILER], (
             "the detail must name the line the fold kept off the scan's line, "
             f"'--log-opts=HEAD', got: {violations[_PIN_ABSORBER_TRAILER]!r}"
+        )
+
+    def test_a_folded_scalar_keeps_a_comment_line_as_scalar_content(self) -> None:
+        """A ``#`` line is content in a ``>`` body, so the fold comments the scan out.
+
+        YAML folds ``echo start``, ``# note`` and the invocation into one command, so
+        the shell reads the note as the start of a comment and never runs the scan
+        while the step still exits 0.  A reader that records the note line as an empty
+        entry ends the paragraph there, sees the invocation alone on its line and
+        accepts the arm, which is this pin's RED.
+        """
+        violations = _secret_scan_violations(_folded_scan_workflow(arm=_NOTE_ABOVE_SCAN_ARM))
+
+        assert _PIN_ABSORBER_TRAILER in violations, (
+            "a folded scalar whose note line joins the scan's paragraph must report "
+            f"{_PIN_ABSORBER_TRAILER} (the shell comments the scan out and the step "
+            f"exits 0), got: {violations}"
+        )
+        assert "echo start # note" in violations[_PIN_ABSORBER_TRAILER], (
+            "the detail must name the folded line the note creates, 'echo start # note', "
+            f"got: {violations[_PIN_ABSORBER_TRAILER]!r}"
+        )
+
+    def test_a_literal_scalar_drops_a_comment_line_so_the_scan_keeps_its_line(self) -> None:
+        """In a ``|`` body the same note line is a shell comment, so the arm stays legal.
+
+        The literal body hands the shell three physical lines and the ``#`` line is a
+        comment of its own, so the invocation is alone on its line and the scan runs.
+        The reader drops that line, which must stay dropped: recording it as content
+        would report the absorber code on a legal arm.
+        """
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=_NOTE_ABOVE_SCAN_ARM))
+
+        assert _PIN_ABSORBER_TRAILER not in violations, (
+            "a literal body's note line is a shell comment, so the scan keeps its own "
+            f"line and the arm is legal; got: {violations.get(_PIN_ABSORBER_TRAILER)!r}"
+        )
+
+    def test_a_folded_scalar_without_a_comment_line_still_refuses_the_prefix(self) -> None:
+        """The note pin's control: the same body with no note is refused today.
+
+        ``echo start`` and the invocation are one folded paragraph with no ``#``
+        between them, so the invocation carries a prefix and the arm is refused.  The
+        row holds before and after the note fix, which keeps the note pin's RED
+        attributable to the comment line alone.
+        """
+        arm = _NOTE_ABOVE_SCAN_ARM.replace("# note\n", "")
+
+        violations = _secret_scan_violations(_folded_scan_workflow(arm=arm))
+
+        assert _PIN_ABSORBER_TRAILER in violations, (
+            "a folded scalar whose invocation carries the `echo start` prefix must "
+            f"report {_PIN_ABSORBER_TRAILER}, got: {violations}"
+        )
+        assert "echo start" in violations[_PIN_ABSORBER_TRAILER], (
+            f"the detail must name the prefix it refused, 'echo start', got: "
+            f"{violations[_PIN_ABSORBER_TRAILER]!r}"
         )
 
     def test_an_escaped_backslash_does_not_continue_the_line(self) -> None:
