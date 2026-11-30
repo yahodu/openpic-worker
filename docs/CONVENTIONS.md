@@ -419,7 +419,11 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   schedule and branch-protection only) and `Dependency audit (dev toolchain,
   non-blocking)` (deliberately non-blocking, `pip-audit … || true`) are not
   gating names, so their `SKIPPED` is not a G2 failure. A skipped gating name is
-  never a pass; see the bootstrap carve-out under G3.
+  never a pass; see the bootstrap carve-out under G3. On a `dependabot[bot]`
+  head, the three `PR Checks` names `.github/workflows/pr-checks.yml` exempts
+  — `Branch name`, `PR title (conventional commits)`, `Env var documentation`
+  — are not gating names, so their `SKIPPED` is not a G2 failure; `Branch name`
+  is likewise exempt on any `dependabot/` or `renovate/` head.
 - **G3** the gating name set is present on the head: `CI / Lint & format`,
   `CI / Type check`, `CI / Tests`, `CI / Dependency audit (runtime)`,
   `CI / Secret scan (gitleaks)`, `PR Checks / Branch name`,
