@@ -124,6 +124,12 @@ LOCKFILE_GATING_NAME = f"PR Checks / {LOCKFILE_JOB_NAME}"
 #: never rewrites the lock. ``--locked`` is the documented equivalent.
 STALE_LOCK_CHECK_PATTERN = re.compile(r"uv\s+lock\s+--(?:check|locked)\b")
 
+#: Shell syntax that replaces the staleness command's exit status when it shares
+#: the line: ``||``/``&&``/``;`` chain a second command, ``|`` hands the status to
+#: the pipe's last command, ``&`` detaches the command, and ``if``/``!`` select a
+#: branch whose own status wins. Any of them turns a stale lock into a green run.
+STALE_LOCK_SWALLOW_PATTERN = re.compile(r"[|&;]|\bif\b|\bthen\b|(?:^|\s)!")
+
 #: The early exit the guard must keep while the project has no lock (bootstrap).
 ABSENT_LOCKFILE_PATTERN = re.compile(r"(?:\[\s*!\s*-f\s+uv\.lock\s*\]|test\s+!\s*-f\s+uv\.lock)")
 
@@ -1291,16 +1297,21 @@ def _job_scripts(block: list[str]) -> list[str]:
 
 
 def _job_accepts_failure(block: list[str]) -> bool:
-    """Report whether any step of the job swallows a failure.
+    """Report whether any line of the job declares ``continue-on-error``.
+
+    Every value is a failure: ``true``, a ``${{ true }}`` expression and an
+    interpolated value all mark the job as non-gating, and this guard exists only
+    to fail its check-run. ``false`` is rejected too, because the key buys nothing
+    here and its presence invites a later value change.
 
     Args:
         block: Raw lines of one job.
 
     Returns:
-        True when a step sets ``continue-on-error: true``.
+        True when the job block carries a ``continue-on-error:`` key at any level.
 
     """
-    return re.search(r"continue-on-error:\s*true", "\n".join(block)) is not None
+    return re.search(r"^\s*continue-on-error\s*:", "\n".join(block), re.MULTILINE) is not None
 
 
 def _gating_names(text: str) -> list[str]:
@@ -1809,6 +1820,13 @@ class TestLockfileConsistencyGuard:
     project file (measured on PR #33, head ``d58ee22``). The pins below keep the
     job, its gating name and its bootstrap skip, and require it to ask the tool
     which owns the invariant — ``uv lock --check`` — instead.
+
+    Three edits used to leave every pin above green while the job failed nothing:
+    a job-level ``if:`` that keeps it off a pull request, any ``||``, pipe, ``;``
+    or ``if``/``!`` inversion that absorbs the check's exit status, and a
+    ``continue-on-error`` expression rather than the literal ``true``. The pins
+    below therefore judge the job block itself — its reachability and its failure
+    mode — not just the file's trigger and one swallow spelling.
     """
 
     def test_the_guard_is_a_gating_job_on_pull_requests(self, repo_root: Path) -> None:
@@ -1825,6 +1843,26 @@ class TestLockfileConsistencyGuard:
         assert LOCKFILE_GATING_NAME in gating, (
             f"'{LOCKFILE_GATING_NAME}' must stay a G3 gating name (conventions §10.1); "
             f"G3 lists: {gating}"
+        )
+
+    def test_the_guard_has_no_job_level_condition_that_can_skip_pull_requests(
+        self, repo_root: Path
+    ) -> None:
+        """No job-level ``if:`` may keep the gating job off a ``pull_request``.
+
+        The file-global ``pull_request:`` trigger satisfies every job in the file,
+        so only the job block can show whether this job actually runs on a PR. A
+        job-level ``if:`` that evaluates false reports the gating name as
+        ``SKIPPED``, which conventions §10.1 G2 never accepts as a pass — the guard
+        would gate nothing.
+        """
+        block = _job_block_by_name(_read(repo_root, PR_CHECKS_WORKFLOW), LOCKFILE_JOB_NAME)
+        condition = _job_scalar(block, "if")
+
+        assert condition is None or _condition_expression(condition) == "true", (
+            f"the '{LOCKFILE_JOB_NAME}' job must not declare a job-level 'if:' that can "
+            "keep it off a pull_request (the file-level 'pull_request:' trigger does not "
+            f"reach a job whose own condition is false); it declares: if: {condition!r}"
         )
 
     def test_the_guard_skips_cleanly_while_the_lockfile_is_absent(self, repo_root: Path) -> None:
@@ -1887,14 +1925,21 @@ class TestLockfileConsistencyGuard:
             "failure mode can be pinned"
         )
         assert not _job_accepts_failure(block), (
-            f"'{LOCKFILE_JOB_NAME}' must not set 'continue-on-error: true': a dependency "
+            f"'{LOCKFILE_JOB_NAME}' must not declare 'continue-on-error' in any form "
+            "(not 'true', not '${{ true }}', not an interpolated value): a dependency "
             "edit without a re-lock has to redden the gating name"
         )
-        swallowing = [script for script in invoking if "|| true" in script or "|| :" in script]
+        swallowing = [
+            line
+            for script in invoking
+            for line in _command_lines(script)
+            if STALE_LOCK_CHECK_PATTERN.search(line) and STALE_LOCK_SWALLOW_PATTERN.search(line)
+        ]
 
         assert swallowing == [], (
-            "the staleness check must not be followed by '|| true': a swallowed failure "
-            f"reports a stale lock as green; offending scripts: {swallowing}"
+            "the staleness check must stand as its own command: sharing its line with "
+            "'||', '|', '&&', ';', '&' or an 'if'/'!' inversion hands the exit status to "
+            f"another command, so a stale lock reports green; offending lines: {swallowing}"
         )
         missing_errexit = [
             script for script in invoking if not re.search(r"set\s+-[a-z]*e", script)
