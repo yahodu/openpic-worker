@@ -19,7 +19,9 @@ so the standard can be specified before ``src/openpic_worker`` exists:
   no-allow-list rule (§9);
 * U14 — the Dependabot update ecosystems stay switched on (§9);
 * U15 — the recommended check list equals §10.1 G3, and every gating name is a
-  real workflow and job (§10.1 G3).
+  real workflow and job (§10.1 G3);
+* U16 — §10.1 G2 judges the latest run of each workflow-qualified name, and that
+  collapse is executed offline against the measured Dependabot rollups (§10.1 G2).
 
 Every guard is hermetic: it reads a file or runs a fixed command in the checkout,
 never the network, a container daemon or the wall clock beyond a duration budget.
@@ -36,7 +38,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -3825,4 +3827,579 @@ class TestDependabotUpdateEcosystems:
         assert found, (
             "a note that tells the next maintainer to re-enable an ecosystem must be "
             "reported, else the ban is vacuous and the drift can return"
+        )
+
+
+#: The heading of conventions §10.1, whose first fenced block is the gate command
+#: block. G2's collapse is one statement of that block and is pinned in place.
+MERGE_GATE_HEADING = "### 10.1 The merge gate"
+
+#: The line that opens the G2 bullet, and the line that ends it.
+G2_BULLET_MARKER = "- **G2**"
+G3_BULLET_MARKER = "- **G3**"
+
+#: The workflow that fires on both ``opened`` and ``labeled``, so a bot PR spends
+#: two runs of the same names and ``cancel-in-progress`` kills the first.
+PR_CHECKS_WORKFLOW_NAME = "PR Checks"
+
+#: The two ``PR Checks`` jobs the cancelled run leaves ``COMPLETED/CANCELLED``.
+PR_SIZE_JOB_NAME = "PR size"
+
+#: Those two names as G3 spells them, the keys G2's collapse must judge.
+PR_CHECKS_GATING_NAMES = (
+    f"{PR_CHECKS_WORKFLOW_NAME} / {PR_SIZE_JOB_NAME}",
+    LOCKFILE_GATING_NAME,
+)
+
+#: ``startedAt`` of the two runs on the measured heads: one second apart, so the
+#: order never depends on the tie-break. The ids are the measured ones from PR
+#: #48 head ``c508e36``; PR #17 head ``0dbb5b5`` carries the same pair.
+EARLIER_RUN_STARTED_AT = "2026-11-30T16:52:33Z"
+LATER_RUN_STARTED_AT = "2026-11-30T16:52:41Z"
+PR_SIZE_CANCELLED_RUN_ID = 142017891698
+LOCKFILE_CANCELLED_RUN_ID = 142017892164
+PR_SIZE_SURVIVING_RUN_ID = 142017922151
+LOCKFILE_SURVIVING_RUN_ID = 142017921509
+
+#: The two ``Detect project layout`` jobs share the bare job name and started in
+#: the same second on PR #65 head ``e0405f6``; they differ by workflow only.
+DETECT_LAYOUT_STARTED_AT = "2026-11-30T17:49:48Z"
+DETECT_LAYOUT_GATING_NAMES = (
+    "CI / Detect project layout",
+    "CodeQL / Detect project layout",
+)
+
+
+@dataclass(frozen=True)
+class _CheckRun:
+    """One entry of a head's ``statusCheckRollup``, as ``gh`` reports it.
+
+    Only the keys §10.1 G2 reads are kept. ``workflow`` is empty for a
+    ``StatusContext``, which carries no ``workflowName`` and is therefore keyed on
+    its bare ``name`` — the spelling G2 documents.
+    """
+
+    workflow: str
+    name: str
+    status: str
+    conclusion: str | None
+    started_at: str
+    run_id: int
+
+    def rollup_entry(self) -> dict[str, object]:
+        """Return the entry in the shape ``gh pr view --json statusCheckRollup`` writes.
+
+        Returns:
+            One rollup entry, with the camelCase keys the command block reads.
+
+        """
+        entry: dict[str, object] = {
+            "name": self.name,
+            "status": self.status,
+            "conclusion": self.conclusion,
+            "startedAt": self.started_at,
+            "id": self.run_id,
+        }
+        if self.workflow:
+            entry["workflowName"] = self.workflow
+        return entry
+
+
+def _rollup_text(entry: Mapping[str, object], key: str) -> str:
+    """Return a string field of a rollup entry, or ``""`` when it is absent or null.
+
+    Args:
+        entry: One ``statusCheckRollup`` entry.
+        key: Field name, in the camelCase spelling ``gh`` writes.
+
+    Returns:
+        The field as text, empty when the key is missing or carries ``null``.
+
+    """
+    value = entry.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def _rollup_run_id(entry: Mapping[str, object]) -> int:
+    """Return the check-run id of one entry, the tie-break G2 documents.
+
+    Args:
+        entry: One ``statusCheckRollup`` entry.
+
+    Returns:
+        The integer ``id``.
+
+    """
+    value = entry.get("id")
+    assert isinstance(value, int), f"a check-run entry must carry an integer id: {entry!r}"
+    return value
+
+
+def _check_name_key(entry: Mapping[str, object]) -> str:
+    """Return the workflow-qualified name §10.1 G2 groups on.
+
+    Args:
+        entry: One ``statusCheckRollup`` entry.
+
+    Returns:
+        ``"<workflowName> / <name>"``, or the bare ``<name>`` for a
+        ``StatusContext`` that carries no ``workflowName``.
+
+    """
+    workflow = _rollup_text(entry, "workflowName")
+    name = _rollup_text(entry, "name")
+    return f"{workflow} / {name}" if workflow else name
+
+
+def _latest_run_order(entry: Mapping[str, object]) -> tuple[str, int]:
+    """Return the sort key that orders the runs of one name, oldest first.
+
+    Args:
+        entry: One ``statusCheckRollup`` entry.
+
+    Returns:
+        The ``startedAt`` stamp (``createdAt`` for a ``StatusContext``, which has
+        no ``startedAt``) and the check-run id, which breaks a tie.
+
+    """
+    started = _rollup_text(entry, "startedAt") or _rollup_text(entry, "createdAt")
+    return (started, _rollup_run_id(entry))
+
+
+def _per_name_latest(
+    rollup: Sequence[Mapping[str, object]],
+) -> dict[str, Mapping[str, object]]:
+    """Collapse a rollup to the latest run of each workflow-qualified name.
+
+    Args:
+        rollup: The head's ``statusCheckRollup`` entries.
+
+    Returns:
+        One entry per name key, the one with the greatest
+        ``(startedAt, id)`` pair.
+
+    """
+    grouped: dict[str, list[Mapping[str, object]]] = {}
+    for entry in rollup:
+        grouped.setdefault(_check_name_key(entry), []).append(entry)
+    return {key: max(runs, key=_latest_run_order) for key, runs in grouped.items()}
+
+
+def _bare_name_latest(
+    rollup: Sequence[Mapping[str, object]],
+) -> dict[str, Mapping[str, object]]:
+    """Collapse a rollup on the bare ``name`` — the reading G2 forbids.
+
+    This exists only as a negative control: it shows what the retired grouping
+    does to the two same-named ``Detect project layout`` jobs.
+
+    Args:
+        rollup: The head's ``statusCheckRollup`` entries.
+
+    Returns:
+        One entry per bare name, the latest run of that name.
+
+    """
+    grouped: dict[str, list[Mapping[str, object]]] = {}
+    for entry in rollup:
+        grouped.setdefault(_rollup_text(entry, "name"), []).append(entry)
+    return {name: max(runs, key=_latest_run_order) for name, runs in grouped.items()}
+
+
+def _g2_failures(rollup: Sequence[Mapping[str, object]], gating: Sequence[str]) -> dict[str, str]:
+    """Apply §10.1 G2 to a rollup and return the gating names that fail it.
+
+    A gating name passes only when its latest run is ``COMPLETED`` with
+    ``SUCCESS``. A name absent from the rollup is G3's failure, not G2's, so it is
+    not reported here.
+
+    Args:
+        rollup: The head's ``statusCheckRollup`` entries.
+        gating: The G3 gating names, in the ``"<workflow> / <job>"`` spelling.
+
+    Returns:
+        One entry per failing gating name, mapped to the reason it failed.
+
+    """
+    latest = _per_name_latest(rollup)
+    failures: dict[str, str] = {}
+    for key in gating:
+        run = latest.get(key)
+        if run is None:
+            continue
+        status = _rollup_text(run, "status")
+        conclusion = _rollup_text(run, "conclusion")
+        if status != "COMPLETED":
+            failures[key] = f"status {status}"
+        elif conclusion != "SUCCESS":
+            failures[key] = f"conclusion {conclusion}"
+    return failures
+
+
+def _per_entry_failures(rollup: Sequence[Mapping[str, object]], gating: Sequence[str]) -> list[str]:
+    """Judge the rollup per entry — the reading G2 replaces, kept as a control.
+
+    Args:
+        rollup: The head's ``statusCheckRollup`` entries.
+        gating: The G3 gating names, in the ``"<workflow> / <job>"`` spelling.
+
+    Returns:
+        Every gating name with at least one ``CANCELLED`` entry, sorted.
+
+    """
+    cancelled = (
+        _check_name_key(entry)
+        for entry in rollup
+        if _rollup_text(entry, "conclusion") == "CANCELLED"
+    )
+    return sorted(name for name in cancelled if name in gating)
+
+
+def _measured_bot_rollup(*, latest: str) -> list[dict[str, object]]:
+    """Return the measured two-runs-per-name rollup of a Dependabot ``opened`` head.
+
+    ``.github/workflows/pr-checks.yml`` fires on ``opened`` and ``labeled``, and a
+    bot PR arrives already labelled, so two ``PR Checks`` runs start in the same
+    second; concurrency ``pr-checks-<n>`` with ``cancel-in-progress: true`` kills
+    the first mid-flight.
+
+    Args:
+        latest: Conclusion of the later run of each name; the earlier run of the
+            same name gets the opposite one.
+
+    Returns:
+        The four measured entries: two of ``PR size`` and two of
+        ``Lockfile consistency``.
+
+    """
+    superseded = "SUCCESS" if latest == "CANCELLED" else "CANCELLED"
+    runs = (
+        _CheckRun(
+            PR_CHECKS_WORKFLOW_NAME,
+            PR_SIZE_JOB_NAME,
+            "COMPLETED",
+            superseded,
+            EARLIER_RUN_STARTED_AT,
+            PR_SIZE_CANCELLED_RUN_ID,
+        ),
+        _CheckRun(
+            PR_CHECKS_WORKFLOW_NAME,
+            LOCKFILE_JOB_NAME,
+            "COMPLETED",
+            superseded,
+            EARLIER_RUN_STARTED_AT,
+            LOCKFILE_CANCELLED_RUN_ID,
+        ),
+        _CheckRun(
+            PR_CHECKS_WORKFLOW_NAME,
+            PR_SIZE_JOB_NAME,
+            "COMPLETED",
+            latest,
+            LATER_RUN_STARTED_AT,
+            PR_SIZE_SURVIVING_RUN_ID,
+        ),
+        _CheckRun(
+            PR_CHECKS_WORKFLOW_NAME,
+            LOCKFILE_JOB_NAME,
+            "COMPLETED",
+            latest,
+            LATER_RUN_STARTED_AT,
+            LOCKFILE_SURVIVING_RUN_ID,
+        ),
+    )
+    return [run.rollup_entry() for run in runs]
+
+
+def _merge_gate_block(text: str) -> str:
+    """Return conventions §10.1's fenced command block, or ``""`` when it is gone.
+
+    Args:
+        text: ``docs/CONVENTIONS.md`` as written.
+
+    Returns:
+        The first fenced block after the §10.1 heading, joined by newlines.
+
+    """
+    return "\n".join(_fenced_block_after_heading(text, MERGE_GATE_HEADING))
+
+
+def _jq_call_argument(block: str, function: str) -> str:
+    """Return the text between the parentheses of the first ``function(`` call.
+
+    Args:
+        block: The gate command block.
+        function: The jq function whose argument is wanted, e.g. ``group_by``.
+
+    Returns:
+        The argument text without its outer parentheses; empty when the call or
+        its closing parenthesis is absent.
+
+    """
+    marker = f"{function}("
+    start = block.find(marker)
+    if start < 0:
+        return ""
+    depth = 0
+    for index in range(start + len(marker) - 1, len(block)):
+        character = block[index]
+        if character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+            if depth == 0:
+                return block[start + len(marker) : index]
+    return ""
+
+
+def _g2_bullet(text: str) -> str:
+    """Return the §10.1 G2 bullet with its markdown wrapping collapsed.
+
+    Args:
+        text: ``docs/CONVENTIONS.md`` as written.
+
+    Returns:
+        The bullet's text on one line, including its indented continuation
+        paragraphs; empty when the bullet is missing.
+
+    """
+    collected: list[str] = []
+    collecting = False
+    for line in text.splitlines():
+        if line.startswith(G2_BULLET_MARKER):
+            collecting = True
+        elif collecting and line.startswith(G3_BULLET_MARKER):
+            break
+        if collecting:
+            collected.append(line)
+    return " ".join(" ".join(collected).split())
+
+
+class TestPerNameMergeGate:
+    """U16 — §10.1 G2 is a per-name collapse, and its verdict is executed offline.
+
+    G2 was prose plus a shell snippet, so a later edit could restore the
+    per-rollup-entry reading — "no entry in ``statusCheckRollup`` is
+    ``CANCELLED``" — and every other pin stayed green. That reading cannot pass a
+    Dependabot ``opened`` head: ``pr-checks.yml`` fires on ``opened`` and
+    ``labeled``, ``cancel-in-progress`` kills the first run, and its ``PR size``
+    and ``Lockfile consistency`` entries stay ``COMPLETED/CANCELLED`` beside the
+    surviving run's ``SUCCESS`` (measured on PR #48 head ``c508e36`` and PR #17
+    head ``0dbb5b5``).
+
+    The document pins keep the collapse in the command block and the wording in
+    the G2 bullet. The rule pins then apply the documented verdict to those
+    measured rollups, so the bounded half of the carve-out — a name whose
+    *latest* run is ``CANCELLED`` still fails — is executed rather than merely
+    written down. The rule lives in the test tree on purpose: the merge gate is
+    applied by an agent, not by the worker, so it has no runtime module.
+    """
+
+    def test_the_gate_block_collapses_each_run_on_its_workflow_and_check_name(
+        self, repo_root: Path
+    ) -> None:
+        """The §10.1 block must group the rollup on the workflow-qualified name."""
+        block = _merge_gate_block(_read(repo_root, CONVENTIONS_DOCUMENT))
+        group = _jq_call_argument(block, "group_by")
+
+        assert group, (
+            "docs/CONVENTIONS.md §10.1 must keep a fenced merge-gate block whose G2 "
+            "step collapses statusCheckRollup with group_by(...); without that collapse "
+            "the gate is read per rollup entry, and a Dependabot 'opened' head always "
+            "carries a superseded COMPLETED/CANCELLED 'PR size' entry beside the "
+            "surviving run's SUCCESS, so a per-entry reading fails a green head"
+        )
+        assert ".workflowName" in group and ".name" in group, (
+            "G2's group_by must key each run on its workflow-qualified name "
+            "(workflowName + name), the spelling G3 uses, because one bare name can "
+            "carry two gating jobs: grouping on .name alone keeps one of the pair and "
+            "silently drops the other, so a red 'CodeQL / Detect project layout' can "
+            "print as the green 'CI / Detect project layout'. "
+            f"Got: group_by({group})"
+        )
+
+    def test_the_gate_block_keeps_the_latest_run_of_each_name(self, repo_root: Path) -> None:
+        """The §10.1 block must order a name's runs and keep the latest one."""
+        block = _merge_gate_block(_read(repo_root, CONVENTIONS_DOCUMENT))
+        order = _jq_call_argument(block, "sort_by")
+        picks_latest = re.search(r"\|\s*last\b", block) is not None or "max_by(" in block
+
+        assert order and picks_latest, (
+            "§10.1's G2 step must select one run per name — sort_by(...) then '| last', "
+            "or max_by(...) — instead of judging every entry; a collapse that keeps all "
+            f"entries is the per-entry reading G2 rejects. Got: {block!r}"
+        )
+        assert ".startedAt" in order, (
+            "the per-name selection must order by startedAt (createdAt for a "
+            f"StatusContext, which has none), got sort_by({order})"
+        )
+
+    def test_the_gate_block_breaks_a_started_at_tie_on_the_greater_check_run_id(
+        self, repo_root: Path
+    ) -> None:
+        """A tie on ``startedAt`` must resolve on the check-run id, as documented."""
+        block = _merge_gate_block(_read(repo_root, CONVENTIONS_DOCUMENT))
+        order = _jq_call_argument(block, "sort_by")
+
+        assert ".id" in order, (
+            "two runs of the same name can start in the same second — both 'PR Checks' "
+            "runs on PR #48 head c508e36 were created 16:52:33Z — so the collapse must "
+            "break the tie on the greater check-run id (.id). Without it the surviving "
+            f"run is whichever the rollup happens to list last. Got: sort_by({order})"
+        )
+
+    def test_the_g2_bullet_reads_per_check_name_and_keeps_the_bounded_carve_out(
+        self, repo_root: Path
+    ) -> None:
+        """The G2 prose must keep the per-name reading and both halves of the carve-out."""
+        bullet = _g2_bullet(_read(repo_root, CONVENTIONS_DOCUMENT))
+
+        assert bullet, "docs/CONVENTIONS.md §10.1 must keep its G2 bullet"
+        assert "per check name" in bullet and "per rollup entry" in bullet, (
+            "G2 must still say it reads per check name and not per rollup entry; a "
+            "per-entry reading cannot pass a Dependabot 'opened' head, which always "
+            f"carries a superseded CANCELLED duplicate. Got: {bullet}"
+        )
+        assert "superseded" in bullet and "still fails G2" in bullet, (
+            "the superseded-run carve-out must stay stated and bounded: a CANCELLED "
+            "entry left by a run a later run of the same name superseded is excused, "
+            "and a name whose latest run is CANCELLED still fails G2. "
+            f"Got: {bullet}"
+        )
+
+    def test_the_g3_set_still_resolves_the_fixture_names_and_both_detectors(
+        self, repo_root: Path
+    ) -> None:
+        """The names the rule pins judge must still be G3 gating names."""
+        gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+
+        assert gating, "docs/CONVENTIONS.md §10.1 must keep its G3 gating-name list"
+        missing = [name for name in (*PR_CHECKS_GATING_NAMES, *DETECT_LAYOUT_GATING_NAMES)]
+        absent = [name for name in missing if name not in gating]
+        assert absent == [], (
+            "the rule pins judge the names this list names, so each must stay in §10.1 "
+            f"G3, both 'Detect project layout' jobs included; absent: {absent}"
+        )
+
+    def test_a_superseded_cancelled_run_does_not_gate_when_the_latest_run_passed(
+        self,
+    ) -> None:
+        """Fixture A: a later SUCCESS covers the cancelled duplicate of the same name."""
+        rollup = _measured_bot_rollup(latest="SUCCESS")
+
+        failures = _g2_failures(rollup, PR_CHECKS_GATING_NAMES)
+
+        assert failures == {}, (
+            "the later run of each name is COMPLETED/SUCCESS on this measured "
+            f"Dependabot head, so G2 must pass; got failures: {failures}"
+        )
+        assert _per_entry_failures(rollup, PR_CHECKS_GATING_NAMES) == sorted(
+            PR_CHECKS_GATING_NAMES
+        ), (
+            "control: the retired per-entry reading must fail both names on this exact "
+            "rollup, which is why a per-entry gate cannot judge a bot head"
+        )
+
+    def test_a_cancelled_latest_run_fails_even_when_an_earlier_run_passed(self) -> None:
+        """Fixture B: the carve-out excuses only a superseded duplicate, never a latest cancel."""
+        rollup = _measured_bot_rollup(latest="CANCELLED")
+
+        failures = _g2_failures(rollup, PR_CHECKS_GATING_NAMES)
+
+        assert sorted(failures) == sorted(PR_CHECKS_GATING_NAMES), (
+            "a name whose latest run is COMPLETED/CANCELLED must fail G2 even when an "
+            f"earlier run passed; got failures: {failures}"
+        )
+        assert set(failures.values()) == {"conclusion CANCELLED"}, (
+            f"the failure must name the latest run's conclusion, got: {failures}"
+        )
+
+    def test_a_started_at_tie_takes_the_greater_check_run_id_when_it_passed(self) -> None:
+        """Equal ``startedAt``: the greater id is the run that ran, so its SUCCESS wins."""
+        gating = (PR_CHECKS_GATING_NAMES[0],)
+        rollup = [
+            _CheckRun(
+                PR_CHECKS_WORKFLOW_NAME,
+                PR_SIZE_JOB_NAME,
+                "COMPLETED",
+                "CANCELLED",
+                EARLIER_RUN_STARTED_AT,
+                142017891698,
+            ).rollup_entry(),
+            _CheckRun(
+                PR_CHECKS_WORKFLOW_NAME,
+                PR_SIZE_JOB_NAME,
+                "COMPLETED",
+                "SUCCESS",
+                EARLIER_RUN_STARTED_AT,
+                142017922151,
+            ).rollup_entry(),
+        ]
+
+        failures = _g2_failures(rollup, gating)
+
+        assert failures == {}, (
+            "the greater check-run id is the run GitHub's required-check evaluation "
+            f"sees, and it succeeded, so G2 must pass; got failures: {failures}"
+        )
+
+    def test_a_started_at_tie_fails_when_the_greater_check_run_id_was_cancelled(self) -> None:
+        """Equal ``startedAt``: a cancelled run with the greater id is the latest run."""
+        gating = (PR_CHECKS_GATING_NAMES[0],)
+        rollup = [
+            _CheckRun(
+                PR_CHECKS_WORKFLOW_NAME,
+                PR_SIZE_JOB_NAME,
+                "COMPLETED",
+                "SUCCESS",
+                EARLIER_RUN_STARTED_AT,
+                142017891698,
+            ).rollup_entry(),
+            _CheckRun(
+                PR_CHECKS_WORKFLOW_NAME,
+                PR_SIZE_JOB_NAME,
+                "COMPLETED",
+                "CANCELLED",
+                EARLIER_RUN_STARTED_AT,
+                142017922151,
+            ).rollup_entry(),
+        ]
+
+        failures = _g2_failures(rollup, gating)
+
+        assert failures == {gating[0]: "conclusion CANCELLED"}, (
+            "a tie must never fall back to the earlier passing run: the greater id is "
+            f"the latest run and it was cancelled; got failures: {failures}"
+        )
+
+    def test_a_red_detect_project_layout_is_not_masked_by_its_namesake(self) -> None:
+        """Two workflows, one job name: the red one must fail on its qualified name."""
+        rollup = [
+            _CheckRun(
+                "CI",
+                "Detect project layout",
+                "COMPLETED",
+                "SUCCESS",
+                DETECT_LAYOUT_STARTED_AT,
+                142055944446,
+            ).rollup_entry(),
+            _CheckRun(
+                "CodeQL",
+                "Detect project layout",
+                "COMPLETED",
+                "FAILURE",
+                DETECT_LAYOUT_STARTED_AT,
+                142055943462,
+            ).rollup_entry(),
+        ]
+
+        failures = _g2_failures(rollup, DETECT_LAYOUT_GATING_NAMES)
+
+        assert failures == {"CodeQL / Detect project layout": "conclusion FAILURE"}, (
+            "each 'Detect project layout' job is its own gating name, so the red CodeQL "
+            f"one must fail while the green CI one passes; got failures: {failures}"
+        )
+        assert sorted(_bare_name_latest(rollup)) == ["Detect project layout"], (
+            "control: grouping on the bare name collapses the pair to one run, which is "
+            "how a red 'CodeQL / Detect project layout' printed as the green "
+            "'CI / Detect project layout' — the reason G2 keys on the qualified name"
         )
