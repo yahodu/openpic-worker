@@ -57,6 +57,8 @@ jobs:
           # deliberate policy decision, not an accident. Extend this list when a
           # legitimately-needed package trips it.
           license-check: true
+          # typing-extensions 4.16 declares PSF-2.0 as Python-2.0.1 in its
+          # classifiers, so GitHub's scanner reports Python-2.0.1.
           allow-licenses: >-
             0BSD,
             Apache-2.0,
@@ -69,6 +71,7 @@ jobs:
             MPL-2.0,
             PSF-2.0,
             Python-2.0,
+            Python-2.0.1,
             Unlicense,
             Zlib
 
