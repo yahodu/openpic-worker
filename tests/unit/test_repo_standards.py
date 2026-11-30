@@ -5303,7 +5303,7 @@ def _jq_call_argument(block: str, function: str) -> str:
     return ""
 
 
-# U16's document pins were token pins only: `sort_by(...) | reverse | last`
+# U17's document pins were token pins only: `sort_by(...) | reverse | last`
 # keeps every token G2 looks for and still picks the superseded run, so the
 # measured fixture B flipped from COMPLETED/CANCELLED to COMPLETED/SUCCESS while
 # the class stayed 10/10 green. §10.1's own jq program is therefore executed over
