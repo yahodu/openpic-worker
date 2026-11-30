@@ -1,8 +1,9 @@
 # The local backing services and the worker image (docs/CONVENTIONS.md §3, §9).
 #
 # `docker compose up -d` starts the four backing services and the replica-set
-# init step; every one of them reports healthy. The worker image is built and
-# validated but scaled to zero until a runnable entry point lands.
+# init step; every one of them reports healthy. The worker service runs one
+# replica and validates its configuration at boot: a bad value exits non-zero
+# before it claims a single item.
 #
 # No credential is committed here. The two secrets below are read from `.env`
 # through the shell; without it the stack fails closed (MinIO refuses to start).
@@ -92,11 +93,16 @@ services:
   worker:
     build:
       context: .
-    # The image is built and validated here, but scaled to zero until a
-    # `openpic_worker.__main__` entry point lands: `docker compose up -d` starts
-    # the backing services, not a worker that has no queue loop yet.
+    # One replica: `openpic_worker.__main__` validates the environment and
+    # exits non-zero on a bad value before any client opens. The healthcheck
+    # runs that same entry point, so an unconfigured container reports itself.
     deploy:
-      replicas: 0
+      replicas: 1
+    healthcheck:
+      test: ["CMD", "python", "-m", "openpic_worker"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
     # The hardened runtime contract of conventions §9: non-root, read-only root
     # filesystem, exactly two writable mounts (spool and model cache).
     read_only: true
