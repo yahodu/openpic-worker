@@ -13,6 +13,7 @@ from the test process cannot hide a side effect:
 
 from __future__ import annotations
 
+import importlib
 import os
 import re
 import subprocess
@@ -89,6 +90,16 @@ def test_version_is_a_pep440_string(repo_root: Path) -> None:
 
     assert _PEP440_PATTERN.fullmatch(version), (
         f"__version__ must be a PEP 440 version, got {version!r}"
+    )
+
+
+def test_the_package_imports_inside_the_test_session() -> None:
+    """The suite must import the package, so coverage measures it in-process."""
+    module = importlib.import_module("openpic_worker")
+    version = getattr(module, "__version__", None)
+
+    assert isinstance(version, str) and _PEP440_PATTERN.fullmatch(version), (
+        f"openpic_worker.__version__ must be a PEP 440 string, got {version!r}"
     )
 
 
