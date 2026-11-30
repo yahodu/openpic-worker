@@ -387,9 +387,12 @@ def _compose_environment_assignments(text: str) -> list[tuple[str, str]]:
     the line after ``environment:``, even when it carries an anchor there, a
     flow sequence (``environment: [KEY, …]``), and a flow collection that opens
     on the ``environment:`` line behind an anchor or a tag
-    (``environment: &env {…}``, ``environment: !!map {…}``). An
-    ``env_file:`` reference, an alias or a merge key, and a ``!reset``/``!override``
-    tag write no value at this level and are not parsed.
+    (``environment: &env {…}``, ``environment: !!map {…}``). An ``env_file:``
+    reference and a ``!reset``/``!override`` tag write no value at this level
+    and are not parsed. Neither is an alias or a merge key used as the whole
+    ``environment:`` value. An alias used as a credential *value* is read and
+    reported, because the anchored node decides the verdict: the entry commits
+    the literal the alias names, exactly as that literal would.
 
     Args:
         text: Contents of ``docker-compose.yml``.
