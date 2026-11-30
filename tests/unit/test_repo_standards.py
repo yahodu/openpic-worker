@@ -5594,9 +5594,12 @@ def _dependabot_updates(config: str) -> list[_DependabotUpdate]:
     the GPU-ignore pin. That is a false RED to fix here, not a silent pass on a
     clean file. A quoted scalar is scalar text: a `` #`` or a flow bracket inside
     its quotes neither starts a comment nor opens a collection, so a sibling key
-    spelled that way leaves the ``ignore:`` block below it intact. Read without
-    that quote awareness both shapes swallowed the block and left the ignore
-    list empty, which reddened the GPU-ignore pin with no diagnosis. Boundaries
+    spelled that way leaves the ``ignore:`` block below it intact. A quote where
+    no scalar starts is plain-scalar text, so the apostrophe in
+    ``labels: [dependabot's]`` opens nothing and that sequence still closes on
+    its line. Read without that quote awareness both shapes swallowed the block
+    and left the ignore list empty, which reddened the GPU-ignore pin with no
+    diagnosis. Boundaries
     measured today: a flow collection that continues at column 0 under a
     zero-indented ``updates:`` (that column is where the next top-level key
     starts), an anchored or tagged collection, and a block scalar. This is not
@@ -5690,12 +5693,42 @@ def _dependabot_entry_bodies(lines: list[str], start: int) -> list[list[tuple[in
     return bodies
 
 
+def _starts_quoted_scalar(text: str, index: int) -> bool:
+    """Return whether the quote at ``index`` starts a quoted scalar.
+
+    YAML opens a quoted scalar only where a scalar can start: at the first
+    non-space character of a line, after ``[``, ``{`` or ``,``, after a ``:``
+    that a space follows, or after a ``- `` item marker. Everywhere else the
+    quote is text inside a plain scalar, as the apostrophe in
+    ``labels: [dependabot's]`` is.
+
+    Args:
+        text: One configuration line, comment and all.
+        index: Index of the quote character.
+
+    Returns:
+        Whether a quoted scalar opens at that quote.
+
+    """
+    before = text[:index]
+    head = before.rstrip()
+    if not head:
+        return True
+    if head[-1] in "[{,":
+        return True
+    if head[-1] == ":" or head.lstrip() == "-":
+        return len(head) < len(before)
+    return False
+
+
 def _outside_quotes(text: str) -> list[tuple[int, str]]:
     """Return the ``(index, character)`` pairs of ``text`` outside every quoted scalar.
 
-    A ``"…"`` or ``'…'`` span is scalar text: a ``#`` or a flow bracket written
-    inside it neither opens a comment nor a collection. A backslash escape
-    inside a double-quoted scalar is skipped, as YAML reads it.
+    A ``"…"`` or ``'…'`` span that starts where a scalar starts is scalar text: a
+    ``#`` or a flow bracket written inside it neither opens a comment nor a
+    collection. A quote elsewhere is part of a plain scalar and stays text
+    outside any span. A backslash escape inside a double-quoted scalar is
+    skipped, as YAML reads it.
 
     Args:
         text: One configuration line, comment and all.
@@ -5715,7 +5748,7 @@ def _outside_quotes(text: str) -> list[tuple[int, str]]:
                 continue
             if character == quote:
                 quote = ""
-        elif character in _QUOTE_CHARACTERS:
+        elif character in _QUOTE_CHARACTERS and _starts_quoted_scalar(text, index):
             quote = character
         else:
             outside.append((index, character))
@@ -5749,8 +5782,8 @@ def _flow_depth(text: str) -> int:
     Returns:
         The number of ``[``/``{`` characters outside a quoted scalar minus the
         number of ``]``/``}`` characters outside one. Zero means every flow
-        collection the line carries is complete, so a wrapped collection is the
-        only legal case with a positive value.
+        collection the line carries is complete; a positive value means one is
+        still open, so it continues on a later line.
 
     """
     return sum(
