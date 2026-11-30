@@ -1210,11 +1210,15 @@ def _fold_scalar_lines(lines: list[str]) -> str:
     hands the shell one line with a single space between them, so a prefix written
     on the line above an invocation still prefixes it. A blank line ends the
     paragraph and the next one starts on a new line, so two paragraphs stay two
-    commands. The lines arrive stripped and comment-free, exactly as
-    ``_parse_step`` collected them, so the fold never sees a source comment.
+    commands. A ``#`` line is scalar content there: the engine folds it into the
+    paragraph, ``# note command`` comments the command out, and ``_parse_step``
+    keeps the line as content for that reason. Only a literal ``|`` body's ``#``
+    line is a shell comment, and that body keeps its newlines instead of calling
+    this fold.
 
     Args:
-        lines: The run body's physical lines, an empty entry for a blank line.
+        lines: The run body's physical lines, one entry per line, empty for a blank
+            line.
 
     Returns:
         The body after folding, paragraphs separated by a newline.
@@ -1260,7 +1264,9 @@ def _parse_step(position: int, lines: list[str]) -> _WorkflowStep:
     for line in lines:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
-            if mode == "run" and command_lines:
+            if mode == "run" and stripped and folded:
+                command_lines.append(stripped)
+            elif mode == "run" and command_lines:
                 command_lines.append("")
             continue
         if len(line) - len(line.lstrip()) == 0:
@@ -1318,6 +1324,9 @@ def _mapping_entries(lines: list[str]) -> dict[str, str]:
 def _workflow_steps(body: list[str]) -> list[_WorkflowStep] | None:
     """Parse the ``steps:`` sequence of a job.
 
+    A comment line indented inside a step keeps its text, because a ``>`` run body
+    reads it as scalar content; a comment at the step's own indentation is dropped.
+
     Args:
         body: Job body lines, original indentation intact.
 
@@ -1336,7 +1345,8 @@ def _workflow_steps(body: list[str]) -> list[_WorkflowStep] | None:
         indent = len(line) - len(line.lstrip())
         if not stripped or stripped.startswith("#"):
             if current is not None:
-                current.append("")
+                keep = stripped.startswith("#") and indent > key_indent
+                current.append(line[key_indent:] if keep else "")
             continue
         if indent <= 4:
             break
