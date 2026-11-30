@@ -102,11 +102,13 @@ run at least once:
 CI / Lint & format
 CI / Type check
 CI / Tests
+CI / Integration (compose stack)
 CI / Dependency audit (runtime)
 CI / Secret scan (gitleaks)
 PR Checks / Branch name
 PR Checks / PR title (conventional commits)
 PR Checks / Lockfile consistency
+PR Checks / Env var documentation
 CodeQL / Analyze (python)
 Security / Dependency review
 ```
