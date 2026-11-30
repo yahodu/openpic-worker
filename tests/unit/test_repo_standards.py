@@ -17,7 +17,9 @@ so the standard can be specified before ``src/openpic_worker`` exists:
 * U12 — the agent-worktree directory stays untracked (conventions §10.2);
 * U13 — the CD image-scan gate keeps its inputs, its digest target and its
   no-allow-list rule (§9);
-* U14 — the Dependabot update ecosystems stay switched on (§9).
+* U14 — the Dependabot update ecosystems stay switched on (§9);
+* U15 — the recommended check list equals §10.1 G3, and every gating name is a
+  real workflow and job (§10.1 G3).
 
 Every guard is hermetic: it reads a file or runs a fixed command in the checkout,
 never the network, a container daemon or the wall clock beyond a duration budget.
@@ -125,6 +127,11 @@ CD_WORKFLOW = ".github/workflows/cd.yml"
 CD_IMAGE_SCAN_JOB_ID = "build-image"
 CD_IMAGE_SCAN_JOB_NAME = "Build & publish image"
 
+#: The scan step the mutation controls anchor on. The pins find the step by its
+#: action, so a rename here fails a control's anchor assert instead of silently
+#: skipping the property it proves.
+CD_IMAGE_SCAN_STEP_NAME = "Scan image for vulnerabilities"
+
 #: The scanner action, which must be pinned to a commit and never to a tag.
 CD_IMAGE_SCAN_ACTION = "aquasecurity/trivy-action"
 _CD_IMAGE_SCAN_ACTION_SHA = re.compile(r"aquasecurity/trivy-action@[0-9a-f]{40}")
@@ -146,12 +153,28 @@ CD_IMAGE_SCAN_FIXED_INPUTS = {
 #: Inputs that would let the scan skip a finding instead of failing on it.
 CD_IMAGE_SCAN_ALLOW_LIST_INPUTS = ("trivyignores", "ignorefile")
 
+#: The only job-level ``if:`` the build job may carry: the Dockerfile probe that
+#: skips an image build for a checkout that has none. No condition, or
+#: ``if: true``, is the other acceptable form. Anything else can hold the build —
+#: and with it the only vulnerability gate in ``CD`` — off a push to ``main``,
+#: which reports the check-run as skipped, never failed.
+CD_IMAGE_SCAN_JOB_GUARD = "needs.project.outputs.dockerfile == 'true'"
+
 #: Ignore files the scanner reads from the working directory. Any of them silences
 #: the gate without touching a workflow input, so the root must carry none.
 TRIVY_IGNORE_FILES = (".trivyignore", ".trivyignore.yaml")
 
 #: The document that names the merge-gate conditions and the G3 gating set.
 CONVENTIONS_DOCUMENT = "docs/CONVENTIONS.md"
+
+#: The document that recommends the required-status-check list to the operator.
+CI_CD_DOCUMENT = ".github/CI-CD.md"
+
+#: The heading whose first fenced block is that recommended list.
+REQUIRED_CHECK_HEADING = "### Branch protection"
+
+#: The directory whose files must declare every workflow and job a name mentions.
+WORKFLOWS_DIRECTORY = ".github/workflows"
 
 #: The workflow job, and its check-run name, whose lock judgement is pinned (G3).
 LOCKFILE_JOB_NAME = "Lockfile consistency"
@@ -397,6 +420,8 @@ _PIN_CD_SCAN_EXIT_CODE = "cd-image-scan-exit-code"
 _PIN_CD_SCAN_IMAGE_REF = "cd-image-scan-image-ref-digest"
 _PIN_CD_SCAN_BUILD_DIGEST_STEP = "cd-image-scan-build-digest-step"
 _PIN_CD_SCAN_ALLOW_LIST_INPUT = "cd-image-scan-allow-list-input"
+_PIN_CD_SCAN_CONTINUE_ON_ERROR = "cd-image-scan-continue-on-error"
+_PIN_CD_SCAN_CONDITIONAL = "cd-image-scan-conditional"
 
 #: A workflow scalar or mapping key: ``name: value``, at whatever indentation.
 _WORKFLOW_KEY = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_-]*):(?P<value>.*)$")
@@ -432,7 +457,8 @@ _REDACT_PERCENTAGE = re.compile(r"(?<![\w-])--redact(?:=|\s+)(?P<percent>\d+)(?!
 
 #: What may follow the gitleaks invocation on its own line: flags and their
 #: values. A shell control operator there (``;``, ``|``, ``&``, ``||``, ``&&``)
-#: links a second command, and that command is what absorbs the exit code.
+#: links a second command, which can take over the step's exit status, so
+#: anything that is not a flag is refused — fail-closed, not a spellings list.
 _INVOCATION_TRAILER = re.compile(r"(?:\s*--[A-Za-z0-9][A-Za-z0-9-]*(?:=\S+)?(?:\s+[^\s;|&]+)?)*\s*")
 
 
@@ -948,20 +974,23 @@ def _command_lines(command: str) -> list[str]:
     return [line.strip() for line in command.splitlines() if line.strip()]
 
 
-def _absorber_trailer(command: str) -> str | None:
-    """Return the exit-code absorber appended after a gitleaks invocation.
+def _absorber_operator(command: str) -> str | None:
+    """Return the text that links another command to the gitleaks invocation.
 
-    The arm must end on the gitleaks invocation: a shell control operator after it
-    (``;``, ``||``, ``&&``, ``|``, ``&``) links a second command whose status
-    replaces the scan's, so a real leak would publish a passing check-run. ``true``,
-    ``:``, ``exit 0`` and ``/bin/true`` are only the spellings seen in review; the
-    rule is positional, so any spelling is caught.
+    The rule is positional, not a spellings list: the invocation must be the whole
+    of its own line, flags aside. A control operator before it (``true || …``,
+    ``… && …``, ``cmd; …``, ``if …; then …``) short-circuits the scan, which then
+    never runs while the step still exits 0; a control operator after it (``;``,
+    ``||``, ``&&``, ``|``, ``&``) links a second command whose status replaces the
+    scan's. ``true``, ``:``, ``exit 0`` and ``/bin/true`` are only the spellings
+    seen in review.
 
     Args:
         command: The step's run body.
 
     Returns:
-        The offending text, or ``None`` when the invocation is the last command.
+        The offending text, or ``None`` when the invocation ends the arm and only
+        its own flags follow it on its line.
 
     """
     lines = _command_lines(command)
@@ -973,6 +1002,9 @@ def _absorber_trailer(command: str) -> str | None:
         return "\n".join(lines[last + 1 :])
     invocation = _GITLEAKS_GIT.search(lines[last])
     assert invocation is not None, f"the gitleaks invocation vanished from {lines[last]!r}"
+    prefix = lines[last][: invocation.start()].strip()
+    if prefix:
+        return prefix
     trailing = lines[last][invocation.end() :].strip()
     return None if _INVOCATION_TRAILER.fullmatch(trailing) is not None else trailing
 
@@ -1045,12 +1077,15 @@ def _unlicensed_arm_violations(step: _WorkflowStep) -> dict[str, str]:
             "in clear, so pass bare `--redact` (100 %) or `--redact=100`; got "
             f"{partial[0]!r} in {command!r}"
         )
-    absorber = _absorber_trailer(command)
-    if absorber is not None:
+    operator = _absorber_operator(command)
+    if operator is not None:
         violations[_PIN_ABSORBER_TRAILER] = (
-            "the licence-free arm must end on the gitleaks invocation: anything "
-            "appended after it absorbs the scan's exit code and turns a leak into a "
-            f"passing check-run; found {absorber!r} in {command!r}"
+            "the licence-free arm must keep the gitleaks invocation alone on its line: "
+            "no command may precede it, because a control operator there (`true || …`) "
+            "skips the scan while the step still exits 0, and nothing but its own flags "
+            "may follow it, because a trailing command takes the step's exit status. The "
+            "rule is positional and fail-closed, so a redirection, a pipe or a re-raising "
+            f"handler after it is refused too; found {operator!r} in {command!r}"
         )
     if _SOURCE_FLAG.search(command):
         violations[_PIN_UNLICENSED_ARM_SOURCE] = (
@@ -1244,6 +1279,59 @@ def _secret_scan_violations(text: str) -> dict[str, str]:
     return violations
 
 
+def _cd_image_scan_disarm_violations(scan: _WorkflowStep, body: list[str]) -> dict[str, str]:
+    """Report every way the scan step or its job is disarmed rather than failing.
+
+    The pinned inputs say what the scan does; these two channels decide whether the
+    step runs and whether its failure counts. A ``continue-on-error`` on either
+    level, or an ``if:`` on either that can be false, keeps every input exactly as
+    pinned and still reports ``CD`` green on a fixable finding.
+
+    Args:
+        scan: The parsed scanner step.
+        body: The job body lines, so the job-level keys can be read.
+
+    Returns:
+        Violation code to detail; empty when the step runs unconditionally and its
+        failure reddens the job.
+
+    """
+    violations: dict[str, str] = {}
+    if scan.continue_on_error is not None:
+        violations[_PIN_CD_SCAN_CONTINUE_ON_ERROR] = (
+            "the scan step must not declare continue-on-error in any form (`false` "
+            "included): the key buys nothing here, and one later edit turns the only "
+            "gate on a fixable finding into a passing step; it declares "
+            f"{scan.continue_on_error!r}"
+        )
+    elif _job_accepts_failure(body):
+        violations[_PIN_CD_SCAN_CONTINUE_ON_ERROR] = (
+            f"the {CD_IMAGE_SCAN_JOB_ID} job must not declare continue-on-error: a "
+            "fixable CRITICAL/HIGH has to redden the gating check-run, and a job-level "
+            "key absorbs the failing step just as a step-level one does; the job block "
+            "declares one"
+        )
+    if scan.condition is not None and _condition_expression(scan.condition) != "true":
+        violations[_PIN_CD_SCAN_CONDITIONAL] = (
+            "the scan step must run unconditionally (no `if:`, or `if: true`): a "
+            "condition that can be false skips the only vulnerability gate in CD and "
+            "reports the check-run as skipped, which is never a pass; it declares "
+            f"{scan.condition!r}"
+        )
+    job_condition = _job_scalar(body, "if")
+    if job_condition is not None and _condition_expression(job_condition) not in {
+        "true",
+        CD_IMAGE_SCAN_JOB_GUARD,
+    }:
+        violations[_PIN_CD_SCAN_CONDITIONAL] = (
+            f"the {CD_IMAGE_SCAN_JOB_ID} job may keep only the Dockerfile probe "
+            f"(`if: {CD_IMAGE_SCAN_JOB_GUARD}`) or no condition at all: any other "
+            "job-level `if:` can hold the build — and with it the scan — off a push to "
+            f"main while CD still reports green; it declares {job_condition!r}"
+        )
+    return violations
+
+
 def _cd_image_scan_violations(text: str) -> dict[str, str]:
     """Report every way a workflow disarms or blinds the CD image scan.
 
@@ -1287,6 +1375,7 @@ def _cd_image_scan_violations(text: str) -> dict[str, str]:
     scan = scans[0]
     inputs = scan.with_inputs
     violations: dict[str, str] = {}
+    violations.update(_cd_image_scan_disarm_violations(scan, body))
     uses = scan.uses or ""
     if _CD_IMAGE_SCAN_ACTION_SHA.fullmatch(uses) is None:
         violations[_PIN_CD_SCAN_ACTION_NOT_SHA_PINNED] = (
@@ -1341,6 +1430,25 @@ def _cd_image_scan_violations(text: str) -> dict[str, str]:
             f"gate exists to fail on; the step sets {allow_list}"
         )
     return violations
+
+
+def _present_trivy_ignore_files(root: Path) -> list[str]:
+    """Return the scanner ignore files the working directory carries.
+
+    ``trivy`` reads ``.trivyignore`` and ``.trivyignore.yaml`` from its working
+    directory without any workflow input naming them, so a file dropped at the
+    root silences the gate in a diff that never touches ``cd.yml``. The check is
+    a function of one directory so a spec can drive it over a throw-away tree
+    that carries an ignore file, without planting one in this repository.
+
+    Args:
+        root: Directory the scan runs in, normally the repository root.
+
+    Returns:
+        The names from ``TRIVY_IGNORE_FILES`` that exist under ``root``.
+
+    """
+    return [name for name in TRIVY_IGNORE_FILES if (root / name).exists()]
 
 
 def _mutate_workflow(text: str, old: str, new: str) -> str:
@@ -1597,6 +1705,31 @@ def _workflow_job_name(block: list[str]) -> str | None:
     return None
 
 
+def _workflow_display_name(text: str) -> str | None:
+    """Return the workflow-level ``name:`` a workflow file declares, if any.
+
+    Every check-run a workflow reports is prefixed with this name, so it is the
+    workflow half of a ``<workflow> / <job>`` gating name. Only a document-root
+    key sits at column 0 and every block scalar's content is indented, so the
+    first column-0 ``name:`` is the workflow name and no YAML parser is needed.
+
+    Args:
+        text: Workflow YAML as written.
+
+    Returns:
+        The workflow name, or ``None`` when the file declares none.
+
+    """
+    for line in text.splitlines():
+        if not line.strip() or line.startswith((" ", "\t", "#")):
+            continue
+        entry = _WORKFLOW_KEY.match(line)
+        if entry is not None and entry.group("key") == "name":
+            value = entry.group("value")
+            return cast("str", value).strip().strip("\"'")
+    return None
+
+
 def _job_block_by_name(text: str, name: str) -> list[str]:
     """Return the job block whose check-run name is ``name``.
 
@@ -1620,6 +1753,37 @@ def _job_block_by_name(text: str, name: str) -> list[str]:
         f"{PR_CHECKS_WORKFLOW} must declare a job named '{name}'; it declares {sorted(declared)}"
     )
     raise AssertionError(message)
+
+
+def _workflow_job_names_by_workflow(repo_root: Path) -> dict[str, set[str]]:
+    """Map each workflow's display name to the check-run names its jobs declare.
+
+    A check-run is addressed as ``<workflow> / <job>`` and two workflows may
+    declare the same job name, so the workflow half has to come from the file's
+    own ``name:``; matching the job name alone would accept the wrong file.
+
+    Args:
+        repo_root: Repository root.
+
+    Returns:
+        One entry per workflow file that declares a name, mapped to the ``name:``
+        of each of its jobs.
+
+    """
+    directory = repo_root / WORKFLOWS_DIRECTORY
+    declarations: dict[str, set[str]] = {}
+    for workflow_path in sorted([*directory.glob("*.yml"), *directory.glob("*.yaml")]):
+        text = workflow_path.read_text(encoding="utf-8")
+        workflow_name = _workflow_display_name(text)
+        if workflow_name is None:
+            continue
+        job_names: set[str] = set()
+        for block in _workflow_job_blocks(text).values():
+            job_name = _workflow_job_name(block)
+            if job_name is not None:
+                job_names.add(job_name)
+        declarations[workflow_name] = job_names
+    return declarations
 
 
 def _job_scripts(block: list[str]) -> list[str]:
@@ -1674,6 +1838,38 @@ def _gating_names(text: str) -> list[str]:
         if collecting:
             names.extend(re.findall(r"`([^`]* / [^`]*)`", line))
     return names
+
+
+def _fenced_block_after_heading(text: str, heading: str) -> list[str]:
+    """Return the non-empty lines of the first fenced block after ``heading``.
+
+    The recommended required-check list is fenced, not prose: reading the block
+    keeps a sentence that mentions a check out of the set the guard compares.
+
+    Args:
+        text: Markdown document as written.
+        heading: The heading line that introduces the block.
+
+    Returns:
+        One stripped entry per non-empty line of the block; empty when the
+        heading or its fenced block is absent.
+
+    """
+    lines = text.splitlines()
+    heading_seen = False
+    opening: int | None = None
+    for index, line in enumerate(lines):
+        if not heading_seen:
+            heading_seen = line.strip() == heading
+            continue
+        if not line.strip().startswith("```"):
+            continue
+        if opening is None:
+            opening = index
+            continue
+        entries = [entry.strip() for entry in lines[opening + 1 : index]]
+        return [entry for entry in entries if entry]
+    return []
 
 
 def _copy_checkout(repo_root: Path, destination: Path) -> Path:
@@ -2619,7 +2815,7 @@ class TestSecretScanWorkflow:
         _assert_no_violations(violations, _PIN_EXIT_CODE)
 
     def test_the_licence_free_arm_ends_with_the_gitleaks_invocation(self, repo_root: Path) -> None:
-        """Nothing may follow the scan, because anything appended absorbs its status."""
+        """Nothing may precede or follow the scan: the rule is positional, not a spelling list."""
         violations = _secret_scan_violations(_read(repo_root, CI_WORKFLOW))
 
         _assert_no_violations(violations, _PIN_ABSORBER_TRAILER)
@@ -2674,6 +2870,64 @@ class TestSecretScanClassifier:
         assert _PIN_ABSORBER_TRAILER in violations, (
             f"a command on the line after the scan must report {_PIN_ABSORBER_TRAILER}, "
             f"got: {violations}"
+        )
+
+    @pytest.mark.parametrize("operator", ["true ||", "true &&", "true;", "if true; then"])
+    def test_a_control_operator_before_the_scan_is_a_violation(self, operator: str) -> None:
+        """A prefix short-circuits the scan, so the invocation must lead its own line.
+
+        ``true || gitleaks git .`` never runs the scan and still exits 0 when the
+        left command succeeds, so a real leak would publish a passing check-run
+        exactly as a trailing absorber does.  The rule is positional, so the
+        operator is refused whether it sits before or after the invocation.
+        """
+        arm = _REFERENCE_ARM.replace(
+            '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner',
+            f'{operator} "$RUNNER_TEMP/gitleaks" git . --redact --no-banner',
+        )
+
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=arm))
+
+        assert _PIN_ABSORBER_TRAILER in violations, (
+            f"an arm whose scan is prefixed with {operator!r} must report "
+            f"{_PIN_ABSORBER_TRAILER} (the scan may never run), got: {violations}"
+        )
+        assert operator in violations[_PIN_ABSORBER_TRAILER], (
+            f"the detail must name the operator it refused, {operator!r}, got: "
+            f"{violations[_PIN_ABSORBER_TRAILER]!r}"
+        )
+
+    @pytest.mark.parametrize(
+        "trailer",
+        ["2>&1", '| tee "$RUNNER_TEMP/scan.log"', "|| { echo failed; exit 1; }"],
+    )
+    def test_the_absorber_detail_states_the_positional_rule(self, trailer: str) -> None:
+        """A harmless trailer is still refused, but the detail must state the real rule.
+
+        ``2>&1`` only redirects, the arm sets ``pipefail`` and the ``|| { …; exit 1; }``
+        handler re-raises, so none of these absorbs the exit code.  The refusal stays
+        fail-closed, and its detail must name the positional rule — nothing before the
+        invocation and nothing after it — instead of claiming every trailer absorbs.
+        """
+        arm = _REFERENCE_ARM.replace(
+            '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner',
+            f'"$RUNNER_TEMP/gitleaks" git . --redact --no-banner {trailer}',
+        )
+
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=arm))
+
+        assert _PIN_ABSORBER_TRAILER in violations, (
+            f"the fail-closed rule refuses {trailer!r} too, so it must report "
+            f"{_PIN_ABSORBER_TRAILER}, got: {violations}"
+        )
+        detail = violations[_PIN_ABSORBER_TRAILER]
+        assert "precede" in detail and "follow" in detail, (
+            "the detail must state the positional rule: no command may precede the "
+            f"invocation and nothing but its flags may follow it; got: {detail!r}"
+        )
+        assert "absorbs the scan's exit code" not in detail, (
+            f"{trailer!r} does not absorb the exit code, so the detail must not claim "
+            f"it does; got: {detail!r}"
         )
 
     @pytest.mark.parametrize("flags", ["--redact 0", "--redact=0", "--redact 50", "--redact=99"])
@@ -2751,6 +3005,78 @@ class TestSecretScanClassifier:
         )
 
 
+class TestRequiredCheckFence:
+    """U15 — the recommended check list is the G3 set, and every name is real.
+
+    ``.github/CI-CD.md`` recommends the required status checks and conventions
+    §10.1 G3 requires them, so the two lists are one fact written twice. They
+    drifted four times — Integration, PR size, Env var documentation, then the two
+    ``Detect project layout`` jobs — and every repair was prose-only because no
+    spec read the document. Both sides are parsed into sets, so a prose edit keeps
+    the pin green while an added, removed or renamed check fails it and names the
+    difference.
+
+    The second spec closes the gap from the other end. A gating name that no
+    workflow job produces is a required check that can never report, so the merge
+    would wait on a run that does not exist; and the two detectors share the bare
+    job name ``Detect project layout``, which is why the pair is matched rather
+    than the job name alone.
+    """
+
+    def test_the_recommended_required_check_list_equals_the_g3_set(self, repo_root: Path) -> None:
+        """The CI-CD.md fence and §10.1 G3 must list the same check-run names."""
+        fence = _fenced_block_after_heading(
+            _read(repo_root, CI_CD_DOCUMENT), REQUIRED_CHECK_HEADING
+        )
+        gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+
+        assert fence, (
+            f"{CI_CD_DOCUMENT} must keep its recommended required-check list as a fenced "
+            f"block under '{REQUIRED_CHECK_HEADING}'; the guard compares the block, never prose"
+        )
+        assert gating, "docs/CONVENTIONS.md §10.1 must keep its G3 gating-name list"
+        fence_duplicates = sorted({entry for entry in fence if fence.count(entry) > 1})
+        gating_duplicates = sorted({entry for entry in gating if gating.count(entry) > 1})
+        assert fence_duplicates == [] and gating_duplicates == [], (
+            "a check name must appear once per list, or one of the two counts the same "
+            f"check twice: {CI_CD_DOCUMENT} repeats {fence_duplicates}, "
+            f"{CONVENTIONS_DOCUMENT} §10.1 repeats {gating_duplicates}"
+        )
+        only_in_fence = sorted(set(fence) - set(gating))
+        only_in_gating = sorted(set(gating) - set(fence))
+        assert only_in_fence == [] and only_in_gating == [], (
+            f"{CI_CD_DOCUMENT}'s required-check fence and {CONVENTIONS_DOCUMENT} §10.1 G3 "
+            "must name the same checks; "
+            f"only-in-fence: {only_in_fence}; only-in-G3: {only_in_gating}"
+        )
+
+    def test_every_gating_name_maps_to_a_real_workflow_and_job(self, repo_root: Path) -> None:
+        """Every G3 name must name a workflow's ``name:`` and one of its job names."""
+        gating = _gating_names(_read(repo_root, CONVENTIONS_DOCUMENT))
+        declarations = _workflow_job_names_by_workflow(repo_root)
+
+        assert gating, "docs/CONVENTIONS.md §10.1 must keep its G3 gating-name list"
+        unresolved: list[str] = []
+        for name in gating:
+            workflow_name, _, job_name = name.partition(" / ")
+            if not job_name:
+                unresolved.append(f"{name} is not a '<workflow> / <job>' pair")
+            elif declarations.get(workflow_name) is None:
+                unresolved.append(
+                    f"{name}: no workflow under {WORKFLOWS_DIRECTORY} declares "
+                    f"name: {workflow_name}"
+                )
+            elif job_name not in declarations[workflow_name]:
+                unresolved.append(
+                    f"{name}: workflow '{workflow_name}' declares no job named '{job_name}' "
+                    f"(it declares {sorted(declarations[workflow_name])})"
+                )
+        assert unresolved == [], (
+            "a G3 name no workflow job produces is a required check that can never "
+            f"report and would block every merge forever; unresolved: {unresolved}"
+        )
+
+
 class TestCdImageScan:
     """U13 — the CD image scan stays armed, scoped and traceable to the digest.
 
@@ -2764,6 +3090,14 @@ class TestCdImageScan:
     Every pin therefore has a negative control that mutates the shipped text and
     asserts the predicate reports the owned violation, so a predicate that stopped
     biting reddens its own spec instead of staying quietly green.
+
+    The inputs are not the only way to disarm this gate. ``continue-on-error`` on
+    the step or on the job, and an ``if:`` on either that can be false, report the
+    gate as passed or skipped while every input stays exactly as pinned — measured
+    on the merged trunk, where all four mutations left the input pins green. Both
+    channels are pinned here, and the two input properties that had a live pin but
+    no control (``scan-type`` and the shipped ignore file) plus the step count now
+    have one.
     """
 
     def test_the_cd_workflow_declares_the_image_build_job(self, repo_root: Path) -> None:
@@ -2824,11 +3158,127 @@ class TestCdImageScan:
 
     def test_the_repository_ships_no_trivy_ignore_file(self, repo_root: Path) -> None:
         """An ignore file in the working directory silences the scan without a diff."""
-        present = [name for name in TRIVY_IGNORE_FILES if (repo_root / name).exists()]
+        present = _present_trivy_ignore_files(repo_root)
 
         assert present == [], (
             f"a root ignore file {present} lets the scan skip the CVE it exists to fail "
             "on; fix the image or record the risk in review, never silence the gate"
+        )
+
+    @pytest.mark.parametrize("ignore_file", TRIVY_IGNORE_FILES)
+    def test_the_ignore_file_check_rejects_a_planted_ignore_file(
+        self, tmp_path: Path, ignore_file: str
+    ) -> None:
+        """The filesystem rule must report a planted ignore file, not pass by silence."""
+        (tmp_path / ignore_file).write_text("CVE-2024-0001\n", encoding="utf-8")
+
+        assert _present_trivy_ignore_files(tmp_path) == [ignore_file], (
+            "a root ignore file is the silent exemption this rule exists to forbid, so "
+            f"the check must report {ignore_file!r}, never an empty list"
+        )
+
+    def test_the_scan_step_cannot_absorb_its_failure(self, repo_root: Path) -> None:
+        """No ``continue-on-error`` may sit on the scan step or on the job block."""
+        _assert_cd_scan_pins(repo_root, _PIN_CD_SCAN_CONTINUE_ON_ERROR)
+
+    def test_the_scan_step_cannot_be_conditionally_skipped(self, repo_root: Path) -> None:
+        """The scan step, and its job, must keep no ``if:`` that can be false."""
+        _assert_cd_scan_pins(repo_root, _PIN_CD_SCAN_CONDITIONAL)
+
+    def test_the_gate_rejects_a_scan_step_that_absorbs_its_failure(self, repo_root: Path) -> None:
+        """``continue-on-error: true`` on the scan step must report its pin."""
+        anchor = f"      - name: {CD_IMAGE_SCAN_STEP_NAME}\n"
+        absorbing = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW), anchor, anchor + "        continue-on-error: true\n"
+        )
+
+        violations = _cd_image_scan_violations(absorbing)
+
+        assert _PIN_CD_SCAN_CONTINUE_ON_ERROR in violations, (
+            "continue-on-error turns a fixable CRITICAL/HIGH into a passing step, so the "
+            f"scan step setting it must report {_PIN_CD_SCAN_CONTINUE_ON_ERROR}, "
+            f"got: {violations}"
+        )
+        assert _PIN_CD_SCAN_CONDITIONAL not in violations, (
+            "the step and its job stay unconditional in this mutation, so only the "
+            f"continue-on-error pin owns it, got: {violations}"
+        )
+
+    def test_the_gate_rejects_a_condition_on_the_scan_step(self, repo_root: Path) -> None:
+        """``if: ${{ false }}`` on the scan step must report the conditional pin."""
+        anchor = f"      - name: {CD_IMAGE_SCAN_STEP_NAME}\n"
+        disarmed = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW), anchor, anchor + "        if: ${{ false }}\n"
+        )
+
+        violations = _cd_image_scan_violations(disarmed)
+
+        assert _PIN_CD_SCAN_CONDITIONAL in violations, (
+            "a false condition skips the only vulnerability gate in CD, and a skipped "
+            "check-run is never a pass, so it must report "
+            f"{_PIN_CD_SCAN_CONDITIONAL}, got: {violations}"
+        )
+        assert _PIN_CD_SCAN_CONTINUE_ON_ERROR not in violations, (
+            f"only the condition was mutated here, got: {violations}"
+        )
+
+    def test_the_gate_rejects_a_job_level_continue_on_error(self, repo_root: Path) -> None:
+        """``continue-on-error`` on the job block must report the same pin."""
+        anchor = f"  {CD_IMAGE_SCAN_JOB_ID}:\n"
+        absorbing = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW), anchor, anchor + "    continue-on-error: true\n"
+        )
+
+        violations = _cd_image_scan_violations(absorbing)
+
+        assert _PIN_CD_SCAN_CONTINUE_ON_ERROR in violations, (
+            "a job-level continue-on-error absorbs the failing scan exactly as a "
+            f"step-level one does, so it must report {_PIN_CD_SCAN_CONTINUE_ON_ERROR}, "
+            f"got: {violations}"
+        )
+
+    def test_the_gate_rejects_a_job_level_condition(self, repo_root: Path) -> None:
+        """A job-level ``if:`` that can be false must report the conditional pin."""
+        anchor = f"  {CD_IMAGE_SCAN_JOB_ID}:\n"
+        disarmed = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW), anchor, anchor + "    if: ${{ false }}\n"
+        )
+
+        violations = _cd_image_scan_violations(disarmed)
+
+        assert _PIN_CD_SCAN_CONDITIONAL in violations, (
+            "a job condition that can be false skips the build and the scan while CD "
+            f"reports green, so it must report {_PIN_CD_SCAN_CONDITIONAL}, "
+            f"got: {violations}"
+        )
+
+    def test_the_gate_rejects_a_filesystem_scan(self, repo_root: Path) -> None:
+        """Mutating ``scan-type: image`` to ``fs`` must report the scan-type pin."""
+        narrowed = _mutate_workflow(
+            _read(repo_root, CD_WORKFLOW), "scan-type: image", "scan-type: fs"
+        )
+
+        violations = _cd_image_scan_violations(narrowed)
+
+        assert _PIN_CD_SCAN_TYPE in violations, (
+            "a filesystem scan reads the build context, not the published image, so "
+            f"`scan-type: fs` must report {_PIN_CD_SCAN_TYPE}, got: {violations}"
+        )
+
+    def test_the_gate_rejects_a_second_scan_step(self, repo_root: Path) -> None:
+        """A second scanner step must report the step-count pin."""
+        anchor = f"      - name: {CD_IMAGE_SCAN_STEP_NAME}\n"
+        duplicate = (
+            "      - name: Duplicate image scan\n"
+            f"        uses: {CD_IMAGE_SCAN_ACTION}@ed142fd0673e97e23eac54620cfb913e5ce36c25\n"
+        )
+        duplicated = _mutate_workflow(_read(repo_root, CD_WORKFLOW), anchor, duplicate + anchor)
+
+        violations = _cd_image_scan_violations(duplicated)
+
+        assert _PIN_CD_SCAN_STEP_COUNT in violations, (
+            "two scanner steps mean the pinned inputs describe one of them, not the "
+            f"gate, so the pair must report {_PIN_CD_SCAN_STEP_COUNT}, got: {violations}"
         )
 
     def test_the_gate_rejects_a_disarmed_exit_code(self, repo_root: Path) -> None:
