@@ -7609,21 +7609,30 @@ class TestWorkflowMutationHelper:
         and leave ``build-image`` untouched, so the control proves nothing about
         the job it names. The failure must name the occurrence count, which an
         absent-anchor failure cannot, so the two repairs stay distinguishable.
+
+        ``_mutate_workflow`` lives in this pytest-rewritten module, so every
+        ``AssertionError`` it raises carries pytest's exploded expression on a
+        line of its own after the sentence (``assert 2 == 1`` plus its ``where``
+        note). That suffix holds the occurrence count and already differs from
+        the absent case, so a spec reading the raw exception text would pass on a
+        helper whose own sentence names neither. Both readings stop at pytest's
+        first rewritten line, so only the helper's own diagnosis is judged.
         """
         with pytest.raises(AssertionError) as ambiguous:
             _mutate_workflow(_TWO_JOB_WORKFLOW, _SHARED_JOB_GUARD, _DISARMED_JOB_GUARD)
         with pytest.raises(AssertionError) as absent:
             _mutate_workflow("verify:\n  if: other\n", _SHARED_JOB_GUARD, _DISARMED_JOB_GUARD)
 
-        ambiguous_message = str(ambiguous.value)
+        ambiguous_says = str(ambiguous.value).split("\nassert ")[0]
+        absent_says = str(absent.value).split("\nassert ")[0]
 
-        assert "2" in ambiguous_message, (
+        assert "2" in ambiguous_says, (
             "an ambiguous anchor must report how many times it occurs (2 here), so a "
-            f"maintainer can tell 'duplicated' from 'missing', got: {ambiguous_message!r}"
+            f"maintainer can tell 'duplicated' from 'missing', got: {ambiguous_says!r}"
         )
-        assert ambiguous_message != str(absent.value), (
+        assert ambiguous_says != absent_says, (
             "a duplicated anchor and an absent anchor need different repairs, so the "
-            f"two failures must not read the same; both said {ambiguous_message!r}"
+            f"two failures must not read the same; both said {ambiguous_says!r}"
         )
 
     def test_a_fragment_that_is_absent_is_refused(self) -> None:
