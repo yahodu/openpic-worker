@@ -9827,10 +9827,11 @@ class TestWorkflowMutationHelper:
 _SPEC_LABEL_PREFIX = re.compile(r"^U([0-9]+) — ")
 
 #: A label token anywhere in a docstring, which the module preamble must not carry.
-#: Only the ``U`` and its digits are part of the rule: the separator, the bold marker
-#: and the line position around them are free, because the numbered list itself is
-#: what ADR-0008 D1 removes.
-_SPEC_LABEL_TOKEN = re.compile(r"U[0-9]+")
+#: The letter's case and the separator before the digits are free, because the
+#: numbered list itself -- not its spelling -- is what ADR-0008 D1 removes. The
+#: helper reports the canonical ``U<digits>``, so ``u15``/``U-15``/``U 15`` read as
+#: the one token the rule refuses.
+_SPEC_LABEL_TOKEN = re.compile(r"[Uu][\s\u2013\u2014-]*([0-9]+)")
 
 #: The sentence a synthetic row inserts its probe line before, as the matrix measured.
 _PREAMBLE_ANCHOR = "Every guard is hermetic:"
@@ -9869,20 +9870,23 @@ def _numbered_labels_in(text: str) -> list[str]:
         text: A module preamble, or any text a numbered list could hide in.
 
     Returns:
-        The ``U<digits>`` tokens in the order they appear, so the caller can name each
-        offender. The shape around a token is not part of the rule: ``* U15 - …``, a
-        bolded ``**U15**``, an en dash, or a bare number that ends the line
-        reintroduces the shared append anchor just as much as ``U15 — `` does.
+        The canonical ``U<digits>`` tokens in the order they appear, so the caller can
+        name each offender. The shape around a token is not part of the rule: ``* U15 -
+        …``, a bolded ``**U15**``, an en dash, a lowercase ``u15``, ``U-15``, ``U 15``, or
+        a bare number that ends the line reintroduces the shared append anchor just as
+        much as ``U15 — `` does.
 
     """
-    return cast("list[str]", _SPEC_LABEL_TOKEN.findall(text))
+    return [f"U{match.group(1)}" for match in _SPEC_LABEL_TOKEN.finditer(text)]
 
 
 def _preamble_with_line(preamble: str, line: str) -> str:
     """Return ``preamble`` with ``line`` inserted on its own line before the anchor.
 
     Args:
-        preamble: The module preamble, read from this module's own docstring.
+        preamble: The fixed sample preamble (``_PREAMBLE_SAMPLE``) that every labelled
+            row passes; the calibration row reads this module's own docstring instead
+            and never calls this helper.
         line: The single line a synthetic row inserts.
 
     Returns:
