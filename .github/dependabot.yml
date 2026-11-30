@@ -14,6 +14,8 @@
 #
 # `pr-checks.yml` exempts `dependabot[bot]` from the branch-name and ticket
 # rules; its PR titles still satisfy the conventional-commit pattern.
+# A `dependabot[bot]` head cannot read `GITLEAKS_LICENSE`; `Secret scan
+# (gitleaks)` therefore takes its licence-free CLI arm there (`.github/CI-CD.md`).
 version: 2
 updates:
   # Python runtime + dev dependencies (uv lockfile lives at the repo root).
