@@ -5158,6 +5158,49 @@ class TestRequiredCheckFence:
     @pytest.mark.parametrize(
         "condition",
         [
+            "${{ false }} && ${{ true }}",
+            "(false && true)",
+            "${{ (false && true) }}",
+        ],
+        ids=[
+            "one-wrapper-per-conjunct",
+            "parenthesised-conjunction",
+            "wrapped-parenthesised-conjunction",
+        ],
+    )
+    def test_a_gating_job_disarmed_by_a_compound_constant_false_is_reported(
+        self, repo_root: Path, condition: str
+    ) -> None:
+        """A constant false is a refusal however its wrappers are distributed.
+
+        GitHub's expression language reads ``${{ false }} && ${{ true }}``,
+        ``(false && true)`` and ``${{ (false && true) }}`` as false, and none of
+        them names ``github.event_name``, so an event-comparison reader reports
+        nothing. A reader that strips ``${{ }}`` only when one wrapper spans the
+        whole value mangles both atoms of a wrapper-per-conjunct conjunction; a
+        reader that peels ``${{ }}`` and ``( )`` from the outside only never
+        reaches the literal inside a parenthesised conjunction. Both are the same
+        disarm as ``false`` and must be refused, not reported as unjudgeable.
+        """
+        name, reported = _report_after_editing_workflow(
+            repo_root, lambda text, job: _with_job_condition(text, job, condition)
+        )
+        findings = [entry for entry in reported if name in entry]
+
+        assert findings != [], (
+            f"a gating job whose job-level `if:` is `{condition}` can never run, so its "
+            f"check never appears on a pull request head; the guard reported {reported} "
+            f"and not {name} — a compound that evaluates to false is the same refusal as "
+            "`false`, not an `if:` the guard cannot judge"
+        )
+        assert "false" in findings[0].lower(), (
+            "the failure must name the clause that disarms the check so the author knows "
+            f"to drop the constant-false `if:`; got: {findings[0]}"
+        )
+
+    @pytest.mark.parametrize(
+        "condition",
+        [
             "${{ true }}",
             "always()",
             "false || github.actor != 'dependabot[bot]'",
@@ -5166,6 +5209,9 @@ class TestRequiredCheckFence:
             "!false",
             "false || true",
             "${{ github.actor != 'dependabot[bot]' }} && true",
+            "${{ github.actor != 'dependabot[bot]' }} && ${{ true }}",
+            "${{ false }} || ${{ true }}",
+            "(github.actor != 'dependabot[bot]' && true)",
         ],
     )
     def test_a_gating_job_whose_condition_is_not_a_constant_false_is_not_reported(
