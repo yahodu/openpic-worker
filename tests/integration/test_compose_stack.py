@@ -339,3 +339,31 @@ def test_worker_writable_mounts_include_the_model_cache(repo_root: Path) -> None
         f"exactly one worker mount must be the model cache "
         f"({', '.join(sorted(MODEL_CACHE_TARGET_BASENAMES))}), got targets {targets}"
     )
+
+
+def test_the_worker_service_runs_the_entry_point(repo_root: Path) -> None:
+    """The worker service must run one replica now that the entry point exists.
+
+    ``deploy.replicas: 0`` parked the image while ``openpic_worker.__main__`` did
+    not exist. OP-154 ships it, so the service must start: a stack that builds the
+    worker and never runs it cannot be the fail-fast boot the card describes.
+    """
+    services = _services(_compose_config(repo_root))
+    worker = _service(services, _built_service_name(services))
+    deploy = worker.get("deploy")
+
+    assert isinstance(deploy, Mapping), "the worker service must declare deploy settings"
+    assert deploy.get("replicas") == 1, (
+        "the worker service must run exactly one replica once the entry point "
+        f"exists, got {deploy.get('replicas')!r}"
+    )
+
+
+def test_the_worker_service_declares_a_healthcheck(repo_root: Path) -> None:
+    """Every service in the stack reports its own health, including the worker."""
+    services = _services(_compose_config(repo_root))
+    worker = _service(services, _built_service_name(services))
+    healthcheck = worker.get("healthcheck")
+
+    assert isinstance(healthcheck, Mapping), "the worker service must declare a healthcheck"
+    assert healthcheck.get("test"), "the worker healthcheck must declare a test command"

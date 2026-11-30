@@ -1,0 +1,789 @@
+"""U1-U12 - the twelve-factor configuration contract (OP-154).
+
+Contract: docs/CONVENTIONS.md §7 (config from the environment only; every knob
+is a bounded ``Settings`` field; every secret is a ``SecretStr``; a value that
+changes a matching decision comes from the config channel, never from env) and
+§9 (secrets are never rendered; the internal API base URL and the storage
+allow-list carry the SSRF guard).
+
+The module under test is ``openpic_worker.config.settings``. Every spec below
+drives the public door — ``load_settings`` — or the public model surface
+(``model_fields``, ``model_dump``, ``model_dump_json``); none reads a private
+attribute. U12 keeps the environment template derivable from the model, so a
+knob cannot land undocumented (the OP-153 review's requirement).
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from pathlib import Path
+from typing import cast
+
+import pytest
+from openpic_worker.config.settings import (
+    LEASE_MINUTES_BOUNDS,
+    ConfigError,
+    Settings,
+    load_settings,
+)
+from pydantic import SecretStr, ValidationError
+
+pytestmark = pytest.mark.unit
+
+#: The six environment names that must arrive as ``SecretStr`` (conventions §6.5,
+#: §9). ``MONGODB_URI`` is here because a replica-set URI carries credentials.
+SECRET_ENVIRONMENT_NAMES = (
+    "MONGODB_URI",
+    "QUEUE_TOKEN",
+    "STORAGE_ACCESS_KEY_ID",
+    "STORAGE_SECRET_ACCESS_KEY",
+    "LOG_SINK_TOKEN",
+    "INTERNAL_API_SECRET",
+)
+
+#: The variables that must have no default: a worker cannot guess an endpoint or
+#: a credential, so an absent one is a boot error (card U2, U6).
+REQUIRED_ENVIRONMENT_NAMES = (
+    "MONGODB_URI",
+    "MONGODB_DATABASE",
+    "QUEUE_URL",
+    "QUEUE_TOKEN",
+    "STORAGE_ENDPOINT",
+    "STORAGE_ACCESS_KEY_ID",
+    "STORAGE_SECRET_ACCESS_KEY",
+    "STORAGE_ALLOWED_HOSTS",
+    "INTERNAL_API_BASE_URL",
+    "INTERNAL_API_SECRET",
+)
+
+#: U1 — one non-default value per non-secret field, with the exact Python value
+#: the mapping must produce. The type check is strict (``type(x) is type(y)``),
+#: so a string that is *not* coerced fails, and an int that stays a string fails.
+FIELD_CASES: tuple[tuple[str, str, object], ...] = (
+    ("APP_ENV", "staging", "staging"),
+    ("LOG_LEVEL", "debug", "debug"),
+    ("LOG_SINK", "betterstack", "betterstack"),
+    ("LOG_SINK_URL", "https://logs.example.test/ingest", "https://logs.example.test/ingest"),
+    ("LOG_SINK_BATCH_SIZE", "50", 50),
+    ("LOG_SINK_QUEUE_MAX", "500", 500),
+    ("LOG_SINK_TIMEOUT_MS", "2500", 2500),
+    ("LOG_SINK_RETRY_BUDGET", "5", 5),
+    ("WORKER_ID", "worker-from-the-environment", "worker-from-the-environment"),
+    ("MAX_CONCURRENCY", "16", 16),
+    ("CLAIM_BATCH_MAX", "250", 250),
+    ("IDLE_MAX_BACKOFF_MS", "45000", 45000),
+    ("SHUTDOWN_GRACE_SECONDS", "40", 40),
+    ("SPOOL_DIR", "/srv/openpic/spool", Path("/srv/openpic/spool")),
+    ("SPOOL_MAX_BYTES", "5368709120", 5368709120),
+    ("SPOOL_MAX_AGE_SECONDS", "1800", 1800),
+    ("MONGODB_DATABASE", "openpic_staging", "openpic_staging"),
+    ("QUEUE_PROVIDER", "memory", "memory"),
+    ("QUEUE_URL", "https://queue.example.test/v1", "https://queue.example.test/v1"),
+    ("QUEUE_TIMEOUT_MS", "7500", 7500),
+    ("STORAGE_PROVIDER", "memory", "memory"),
+    ("STORAGE_ENDPOINT", "https://objects.example.test", "https://objects.example.test"),
+    ("STORAGE_REGION", "eu-central-1", "eu-central-1"),
+    (
+        "STORAGE_ALLOWED_HOSTS",
+        "storage.example.test, cdn.example.test",
+        ("storage.example.test", "cdn.example.test"),
+    ),
+    ("STORAGE_BUCKET_ORIGINALS", "originals-staging", "originals-staging"),
+    ("STORAGE_BUCKET_THUMBNAILS", "thumbnails-staging", "thumbnails-staging"),
+    ("STORAGE_TIMEOUT_MS", "15000", 15000),
+    ("INTERNAL_API_BASE_URL", "https://api.example.test/v1", "https://api.example.test/v1"),
+    ("INTERNAL_API_TIMEOUT_MS", "5000", 5000),
+    ("HEARTBEAT_SECONDS", "45", 45),
+    ("COMPUTE_PROVIDER", "cpu", "cpu"),
+    ("COMPUTE_GPU", "no", False),
+    ("MODEL_CACHE_DIR", "/srv/openpic/model-cache", Path("/srv/openpic/model-cache")),
+    ("INFERENCE_BACKEND", "fake", "fake"),
+    ("INCREMENTAL_LOOKBACK_SECONDS", "120", 120),
+    ("THUMBNAIL_LONG_EDGE", "800", 800),
+    ("THUMBNAIL_START_QUALITY", "60", 60),
+    ("THUMBNAIL_MIN_QUALITY", "45", 45),
+    ("THUMBNAIL_QUALITY_STEP", "10", 10),
+    ("THUMBNAIL_TARGET_MAX_BYTES", "51200", 51200),
+    ("WATERMARK_MODE", "none", "none"),
+    ("WATERMARK_ASSET_PATH", "/srv/openpic/watermark.png", Path("/srv/openpic/watermark.png")),
+)
+
+#: The defaults the documentation states, so a deployment that omits a knob is
+#: predictable. The minimal environment holds only the required names.
+DEFAULT_CASES: tuple[tuple[str, object], ...] = (
+    ("app_env", "production"),
+    ("log_level", "info"),
+    ("log_sink", "stdout"),
+    ("heartbeat_seconds", 30),
+    ("incremental_lookback_seconds", 300),
+    ("compute_gpu", True),
+    ("spool_dir", Path("/var/lib/openpic/spool")),
+    ("model_cache_dir", Path("/var/lib/openpic/model-cache")),
+)
+
+#: U3 — the card's four bounded knobs, with the inclusive range the error must
+#: state. ``LEASE_MINUTES`` is deliberately absent: conventions §7 makes it a
+#: config-channel value, so its bound is a constant, not a field (see the
+#: ``test_the_lease_minutes_bound_...`` spec).
+RANGE_CASES: tuple[tuple[str, str, int, int], ...] = (
+    ("MAX_CONCURRENCY", "0", 1, 512),
+    ("MAX_CONCURRENCY", "513", 1, 512),
+    ("CLAIM_BATCH_MAX", "0", 1, 1000),
+    ("CLAIM_BATCH_MAX", "1001", 1, 1000),
+    ("SHUTDOWN_GRACE_SECONDS", "0", 1, 300),
+    ("SHUTDOWN_GRACE_SECONDS", "301", 1, 300),
+)
+
+#: The inclusive boundaries the same knobs must accept.
+BOUNDARY_CASES: tuple[tuple[str, str, int], ...] = (
+    ("MAX_CONCURRENCY", "1", 1),
+    ("MAX_CONCURRENCY", "512", 512),
+    ("CLAIM_BATCH_MAX", "1", 1),
+    ("CLAIM_BATCH_MAX", "1000", 1000),
+    ("SHUTDOWN_GRACE_SECONDS", "1", 1),
+    ("SHUTDOWN_GRACE_SECONDS", "300", 300),
+)
+
+#: Every integer knob. A negative value is meaningless for all of them, so one
+#: sweep proves the "every scalar carries a bound" rule without pinning an upper
+#: bound the card does not name.
+NUMERIC_ENVIRONMENT_NAMES = (
+    "MAX_CONCURRENCY",
+    "CLAIM_BATCH_MAX",
+    "IDLE_MAX_BACKOFF_MS",
+    "SHUTDOWN_GRACE_SECONDS",
+    "SPOOL_MAX_BYTES",
+    "SPOOL_MAX_AGE_SECONDS",
+    "QUEUE_TIMEOUT_MS",
+    "STORAGE_TIMEOUT_MS",
+    "INTERNAL_API_TIMEOUT_MS",
+    "HEARTBEAT_SECONDS",
+    "LOG_SINK_BATCH_SIZE",
+    "LOG_SINK_QUEUE_MAX",
+    "LOG_SINK_TIMEOUT_MS",
+    "LOG_SINK_RETRY_BUDGET",
+    "INCREMENTAL_LOOKBACK_SECONDS",
+    "THUMBNAIL_LONG_EDGE",
+    "THUMBNAIL_START_QUALITY",
+    "THUMBNAIL_MIN_QUALITY",
+    "THUMBNAIL_QUALITY_STEP",
+    "THUMBNAIL_TARGET_MAX_BYTES",
+)
+
+#: U5 — the five closed provider selectors and their complete legal set. An
+#: unknown value must be a boot error that lists every one of these.
+PROVIDER_CASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("LOG_SINK", ("stdout", "betterstack", "memory", "null")),
+    ("QUEUE_PROVIDER", ("upstash", "memory")),
+    ("STORAGE_PROVIDER", ("s3", "memory")),
+    ("COMPUTE_PROVIDER", ("cuda", "cpu")),
+    ("INFERENCE_BACKEND", ("onnxruntime", "fake")),
+)
+
+#: One accepted value per provider selector, expanded so no test loops.
+PROVIDER_VALUE_CASES: tuple[tuple[str, str], ...] = tuple(
+    (env_name, legal_value)
+    for env_name, legal_values in PROVIDER_CASES
+    for legal_value in legal_values
+)
+
+#: U6 — the API base URL is https-only unless the host is the local dev host.
+API_URL_ACCEPTED_CASES = (
+    "https://api.openpic.test",
+    "http://localhost:3000",
+    "http://localhost",
+    "http://127.0.0.1:3000",
+    "http://127.0.0.1",
+)
+
+API_URL_REFUSED_CASES = (
+    "http://api.openpic.test",
+    "http://127.0.0.1.evil.test",
+    "http://localhost.evil.test",
+    "ftp://api.openpic.test",
+    "api.openpic.test/v1",
+)
+
+#: U7 — a storage allow-list entry is a bare host: no scheme, no path, no port,
+#: no wildcard.
+STORAGE_HOST_ACCEPTED_CASES = (
+    "storage.openpic.test",
+    "127.0.0.1",
+    "storage.openpic.test,cdn.openpic.test",
+)
+
+STORAGE_HOST_REFUSED_CASES = (
+    "https://storage.openpic.test",
+    "storage.openpic.test/originals",
+    "storage.openpic.test:9000",
+    "*.openpic.test",
+    "storage.openpic.test,*",
+    "",
+    " ",
+    ",",
+)
+
+#: U11 — the matching-decision knobs of conventions §7, in both the MongoDB
+#: spelling (which must never be a field) and the environment spellings a
+#: misconfigured host would try to set (which must be refused by name).
+MATCHING_DECISION_NAMES = (
+    "thresholds",
+    "matchLimit",
+    "minDetScore",
+    "exactSearch",
+    "activeSpaceKey",
+    "leaseMinutes",
+    "maxAttempts",
+    "pauseRequested",
+)
+
+MATCHING_DECISION_ENVIRONMENT_CASES: tuple[tuple[str, str], ...] = (
+    ("THRESHOLDS", "THRESHOLDS"),
+    ("MATCH_LIMIT", "MATCH_LIMIT"),
+    ("MIN_DET_SCORE", "MIN_DET_SCORE"),
+    ("EXACT_SEARCH", "EXACT_SEARCH"),
+    ("ACTIVE_SPACE_KEY", "ACTIVE_SPACE_KEY"),
+    ("LEASE_MINUTES", "LEASE_MINUTES"),
+    ("MAX_ATTEMPTS", "MAX_ATTEMPTS"),
+    ("PAUSE_REQUESTED", "PAUSE_REQUESTED"),
+    ("thresholds", "THRESHOLDS"),
+    ("matchLimit", "MATCH_LIMIT"),
+    ("minDetScore", "MIN_DET_SCORE"),
+    ("exactSearch", "EXACT_SEARCH"),
+    ("activeSpaceKey", "ACTIVE_SPACE_KEY"),
+    ("leaseMinutes", "LEASE_MINUTES"),
+    ("maxAttempts", "MAX_ATTEMPTS"),
+    ("pauseRequested", "PAUSE_REQUESTED"),
+)
+
+#: The token the value-free error rendering must show for every secret.
+MASKED_RENDERING = "**********"
+
+
+def _minimal_environment(worker_environment: dict[str, str]) -> dict[str, str]:
+    """Return only the variables that have no default.
+
+    Args:
+        worker_environment: A complete valid environment.
+
+    Returns:
+        The subset holding the required names only.
+
+    """
+    return {name: worker_environment[name] for name in REQUIRED_ENVIRONMENT_NAMES}
+
+
+def _documented_names(template: str) -> set[str]:
+    """Return the variable names an environment template documents.
+
+    Args:
+        template: Contents of ``.env.example``.
+
+    Returns:
+        The uppercase names of every ``NAME=value`` line.
+
+    """
+    names: set[str] = set()
+    for raw_line in template.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, _, _ = line.partition("=")
+        names.add(name.strip())
+    return names
+
+
+class TestEnvironmentParsing:
+    """U1 — every field is populated from the environment with its type."""
+
+    @pytest.mark.parametrize(("env_name", "raw_value", "expected"), FIELD_CASES)
+    def test_every_field_takes_its_value_and_type_from_the_environment(
+        self,
+        worker_environment: dict[str, str],
+        env_name: str,
+        raw_value: str,
+        expected: object,
+    ) -> None:
+        """A scalar keeps its declared type; a list splits and trims on commas."""
+        worker_environment[env_name] = raw_value
+
+        settings = load_settings(worker_environment)
+
+        observed = cast("object", getattr(settings, env_name.lower()))
+        assert type(observed) is type(expected), (
+            f"{env_name} must load as {type(expected).__name__}, got "
+            f"{type(observed).__name__} ({observed!r})"
+        )
+        assert observed == expected
+
+    def test_the_field_cases_cover_every_settings_field(self) -> None:
+        """Every model field must have a parsing case, so a new knob cannot hide."""
+        pinned = {case[0] for case in FIELD_CASES} | set(SECRET_ENVIRONMENT_NAMES)
+        declared = {name.upper() for name in Settings.model_fields}
+
+        assert pinned == declared, (
+            "the U1 parsing table must cover the whole Settings model; "
+            f"uncovered={sorted(declared - pinned)}, stale={sorted(pinned - declared)}"
+        )
+
+    @pytest.mark.parametrize(
+        ("raw_value", "expected"),
+        (("true", True), ("1", True), ("yes", True), ("false", False), ("0", False), ("no", False)),
+    )
+    def test_a_boolean_knob_accepts_the_documented_spellings(
+        self, worker_environment: dict[str, str], raw_value: str, expected: bool
+    ) -> None:
+        """``true/1/yes`` and ``false/0/no`` are the accepted boolean spellings."""
+        worker_environment["COMPUTE_GPU"] = raw_value
+
+        settings = load_settings(worker_environment)
+
+        assert settings.compute_gpu is expected
+
+    def test_a_list_field_splits_on_commas_and_trims_whitespace(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """``STORAGE_ALLOWED_HOSTS`` is a tuple of trimmed, comma-separated hosts."""
+        worker_environment["STORAGE_ALLOWED_HOSTS"] = (
+            "  a.openpic.test ,b.openpic.test,  c.openpic.test  "
+        )
+
+        settings = load_settings(worker_environment)
+
+        assert settings.storage_allowed_hosts == (
+            "a.openpic.test",
+            "b.openpic.test",
+            "c.openpic.test",
+        )
+
+    @pytest.mark.parametrize(("field_name", "expected"), DEFAULT_CASES)
+    def test_an_unset_knob_takes_its_documented_default(
+        self,
+        worker_environment: dict[str, str],
+        field_name: str,
+        expected: object,
+    ) -> None:
+        """A knob the deployment omits falls back to the documented default."""
+        environment = _minimal_environment(worker_environment)
+
+        settings = load_settings(environment)
+
+        assert getattr(settings, field_name) == expected
+
+
+class TestRequiredVariables:
+    """U2 — a missing required variable is a named, value-free boot error."""
+
+    @pytest.mark.parametrize("env_name", REQUIRED_ENVIRONMENT_NAMES)
+    def test_a_missing_required_variable_raises_config_error_naming_it(
+        self, worker_environment: dict[str, str], env_name: str
+    ) -> None:
+        """``ConfigError.keys`` names the absent variable and nothing else."""
+        del worker_environment[env_name]
+
+        with pytest.raises(ConfigError) as error:
+            load_settings(worker_environment)
+
+        assert env_name in error.value.keys
+        assert env_name in str(error.value)
+
+    @pytest.mark.parametrize(
+        "env_name", ("MONGODB_URI", "INTERNAL_API_BASE_URL", "INTERNAL_API_SECRET")
+    )
+    def test_the_three_named_variables_have_no_default(
+        self, worker_environment: dict[str, str], env_name: str
+    ) -> None:
+        """Card U6 names these three as the variables a worker may never guess."""
+        del worker_environment[env_name]
+
+        with pytest.raises(ConfigError) as error:
+            load_settings(worker_environment)
+
+        assert env_name in error.value.keys
+
+    def test_the_error_never_renders_a_secret_value(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """A failed boot names keys; it never echoes a credential (conventions §6.5)."""
+        worker_environment["MAX_CONCURRENCY"] = "0"
+        worker_environment["SHUTDOWN_GRACE_SECONDS"] = "0"
+
+        with pytest.raises(ConfigError) as error:
+            load_settings(worker_environment)
+
+        rendered = f"{error.value!s}\n{error.value!r}"
+        leaked = [name for name in SECRET_ENVIRONMENT_NAMES if worker_environment[name] in rendered]
+
+        assert leaked == [], f"the boot error renders secret values: {leaked}"
+
+
+class TestRangeValidators:
+    """U3 — a bounded knob refuses an out-of-range value, naming key and bounds."""
+
+    @pytest.mark.parametrize(("env_name", "raw_value", "lower", "upper"), RANGE_CASES)
+    def test_a_range_violation_names_the_key_and_both_bounds(
+        self,
+        worker_environment: dict[str, str],
+        env_name: str,
+        raw_value: str,
+        lower: int,
+        upper: int,
+    ) -> None:
+        """The message states the declared range, not just the bound that failed."""
+        worker_environment[env_name] = raw_value
+
+        with pytest.raises(ConfigError) as error:
+            load_settings(worker_environment)
+
+        message = str(error.value)
+
+        assert env_name in error.value.keys
+        assert re.search(rf"\b{lower}\b", message), (
+            f"the {env_name} error must state its lower bound {lower}, got {message!r}"
+        )
+        assert re.search(rf"\b{upper}\b", message), (
+            f"the {env_name} error must state its upper bound {upper}, got {message!r}"
+        )
+
+    @pytest.mark.parametrize(("env_name", "raw_value", "expected"), BOUNDARY_CASES)
+    def test_the_declared_bounds_are_inclusive(
+        self, worker_environment: dict[str, str], env_name: str, raw_value: str, expected: int
+    ) -> None:
+        """Both ends of a declared range are legal values."""
+        worker_environment[env_name] = raw_value
+
+        settings = load_settings(worker_environment)
+
+        assert getattr(settings, env_name.lower()) == expected
+
+    @pytest.mark.parametrize("env_name", NUMERIC_ENVIRONMENT_NAMES)
+    def test_a_numeric_knob_refuses_a_negative_value(
+        self, worker_environment: dict[str, str], env_name: str
+    ) -> None:
+        """No count, timeout, size or age accepts a negative value."""
+        worker_environment[env_name] = "-1"
+
+        with pytest.raises(ConfigError) as error:
+            load_settings(worker_environment)
+
+        assert env_name in error.value.keys
+
+    def test_every_integer_field_has_a_bound(self) -> None:
+        """Each integer field must appear in the negative-value sweep above."""
+        declared = {
+            name.upper() for name, field in Settings.model_fields.items() if field.annotation is int
+        }
+
+        assert declared == set(NUMERIC_ENVIRONMENT_NAMES), (
+            "every integer Settings field needs a bound and a case in the "
+            f"negative-value sweep; uncovered={sorted(declared - set(NUMERIC_ENVIRONMENT_NAMES))}, "
+            f"stale={sorted(set(NUMERIC_ENVIRONMENT_NAMES) - declared)}"
+        )
+
+    def test_the_lease_minutes_bound_is_the_config_channel_domain(self) -> None:
+        """``leaseMinutes`` has no env field, but its domain bound is documented.
+
+        Card U3 names ``LEASE_MINUTES`` among the range-validated keys while
+        card U11 and conventions §7 make it a config-channel value that the env
+        model must not expose. Both hold when the domain bound is a constant the
+        config-channel validator reads: API Contract §5.1.1 validates
+        ``leaseMinutes`` as 1-60.
+        """
+        assert LEASE_MINUTES_BOUNDS == (1, 60)
+
+
+class TestSecretRendering:
+    """U4 — a secret is a ``SecretStr`` and the masked form is never bypassed."""
+
+    @pytest.mark.parametrize("env_name", SECRET_ENVIRONMENT_NAMES)
+    def test_a_secret_field_is_a_secret_str(
+        self, worker_environment: dict[str, str], env_name: str
+    ) -> None:
+        """A credential is a ``SecretStr`` whose value survives the round trip."""
+        settings = load_settings(worker_environment)
+
+        value = cast("object", getattr(settings, env_name.lower()))
+
+        assert isinstance(value, SecretStr)
+        assert value.get_secret_value() == worker_environment[env_name]
+
+    @pytest.mark.parametrize("env_name", SECRET_ENVIRONMENT_NAMES)
+    def test_no_secret_value_is_rendered_by_repr_str_dump_or_json(
+        self, worker_environment: dict[str, str], env_name: str
+    ) -> None:
+        """``repr``, ``str``, ``model_dump`` and JSON show the mask, never the value."""
+        secret = worker_environment[env_name]
+        settings = load_settings(worker_environment)
+
+        renderings = (
+            repr(settings),
+            str(settings),
+            repr(settings.model_dump()),
+            settings.model_dump_json(),
+            str(cast("object", getattr(settings, env_name.lower()))),
+        )
+        leaked = [rendering for rendering in renderings if secret in rendering]
+
+        assert leaked == [], f"{env_name} leaks into: {leaked}"
+        assert MASKED_RENDERING in repr(settings), (
+            "the masked form must be the only rendering of a secret field"
+        )
+
+    def test_no_secret_value_reaches_a_log_record(
+        self, worker_environment: dict[str, str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A log line that renders the settings object carries no secret."""
+        settings = load_settings(worker_environment)
+        logger = logging.getLogger("openpic_worker.config.settings")
+
+        with caplog.at_level(logging.INFO, logger=logger.name):
+            logger.info("settings=%s repr=%r", settings, settings)
+
+        leaked = [
+            name for name in SECRET_ENVIRONMENT_NAMES if worker_environment[name] in caplog.text
+        ]
+
+        assert leaked == [], f"a log record carries these secrets: {leaked}"
+
+
+class TestProviderSelectors:
+    """U5 — the five provider selectors are closed enums."""
+
+    @pytest.mark.parametrize(("env_name", "legal_value"), PROVIDER_VALUE_CASES)
+    def test_every_legal_provider_value_is_accepted(
+        self, worker_environment: dict[str, str], env_name: str, legal_value: str
+    ) -> None:
+        """Each documented selector value resolves to itself."""
+        worker_environment[env_name] = legal_value
+
+        settings = load_settings(worker_environment)
+
+        assert cast("object", getattr(settings, env_name.lower())) == legal_value
+
+    @pytest.mark.parametrize(("env_name", "legal_values"), PROVIDER_CASES)
+    def test_an_unknown_provider_value_is_a_boot_error_listing_the_legal_set(
+        self,
+        worker_environment: dict[str, str],
+        env_name: str,
+        legal_values: tuple[str, ...],
+    ) -> None:
+        """An unknown selector value names the key and every legal alternative."""
+        worker_environment[env_name] = "no-such-provider"
+
+        with pytest.raises(ConfigError) as error:
+            load_settings(worker_environment)
+
+        message = str(error.value)
+        missing = [value for value in legal_values if value not in message]
+
+        assert env_name in error.value.keys
+        assert missing == [], f"the {env_name} error does not list {missing}; got {message!r}"
+
+
+class TestApiBaseUrl:
+    """U6 — the API base URL is https unless it points at the local dev host."""
+
+    @pytest.mark.parametrize("base_url", API_URL_ACCEPTED_CASES)
+    def test_an_https_or_loopback_api_base_url_is_accepted(
+        self, worker_environment: dict[str, str], base_url: str
+    ) -> None:
+        """An https URL, or plain http on the local dev host, is legal."""
+        worker_environment["INTERNAL_API_BASE_URL"] = base_url
+
+        settings = load_settings(worker_environment)
+
+        assert settings.internal_api_base_url == base_url
+
+    @pytest.mark.parametrize("base_url", API_URL_REFUSED_CASES)
+    def test_a_plain_http_api_base_url_is_refused_off_the_loopback_host(
+        self, worker_environment: dict[str, str], base_url: str
+    ) -> None:
+        """Plain http, or a scheme-less URL, is refused by key name."""
+        worker_environment["INTERNAL_API_BASE_URL"] = base_url
+
+        with pytest.raises(ConfigError) as error:
+            load_settings(worker_environment)
+
+        assert "INTERNAL_API_BASE_URL" in error.value.keys
+
+
+class TestStorageAllowedHosts:
+    """U7 — the storage allow-list is non-empty and holds bare hosts only."""
+
+    @pytest.mark.parametrize("hosts", STORAGE_HOST_ACCEPTED_CASES)
+    def test_a_bare_host_is_accepted(self, worker_environment: dict[str, str], hosts: str) -> None:
+        """A hostname or IPv4 literal is the whole entry."""
+        worker_environment["STORAGE_ALLOWED_HOSTS"] = hosts
+
+        settings = load_settings(worker_environment)
+
+        assert settings.storage_allowed_hosts
+
+    @pytest.mark.parametrize("hosts", STORAGE_HOST_REFUSED_CASES)
+    def test_a_scheme_path_port_or_wildcard_is_refused(
+        self, worker_environment: dict[str, str], hosts: str
+    ) -> None:
+        """No SSRF target and no wildcard may hide inside an allow-list entry."""
+        worker_environment["STORAGE_ALLOWED_HOSTS"] = hosts
+
+        with pytest.raises(ConfigError) as error:
+            load_settings(worker_environment)
+
+        assert "STORAGE_ALLOWED_HOSTS" in error.value.keys
+
+
+class TestUnknownKeys:
+    """U8 — unknown environment variables are ignored; a field forbids extras."""
+
+    def test_an_unknown_environment_variable_is_ignored(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """A stray host variable must not crash the boot or reach the model."""
+        worker_environment["TOTALLY_UNKNOWN_SETTING"] = "surprise"
+
+        settings = load_settings(worker_environment)
+
+        assert "totally_unknown_setting" not in settings.model_dump()
+
+    def test_the_model_rejects_an_extra_key(self) -> None:
+        """``extra="forbid"`` keeps a typo inside the code loud (conventions §4)."""
+        with pytest.raises(ValidationError) as error:
+            Settings.model_validate({"bogus_key": "1"})
+
+        kinds = {(item["type"], item["loc"]) for item in error.value.errors()}
+
+        assert ("extra_forbidden", ("bogus_key",)) in kinds, (
+            f"an extra key must be refused as extra_forbidden, got {sorted(kinds)}"
+        )
+
+
+class TestFilesystemPaths:
+    """U9 — the spool and the model cache are absolute, disjoint paths."""
+
+    @pytest.mark.parametrize(
+        ("env_name", "relative_path"),
+        (("SPOOL_DIR", "spool"), ("SPOOL_DIR", "./spool"), ("MODEL_CACHE_DIR", "model-cache")),
+    )
+    def test_a_relative_directory_is_a_boot_error(
+        self, worker_environment: dict[str, str], env_name: str, relative_path: str
+    ) -> None:
+        """A path resolved against an unknown working directory is not a spool."""
+        worker_environment[env_name] = relative_path
+
+        with pytest.raises(ConfigError) as error:
+            load_settings(worker_environment)
+
+        assert env_name in error.value.keys
+
+    @pytest.mark.parametrize(
+        "spool_dir",
+        (
+            "/var/lib/openpic/model-cache/nested-spool",
+            "/var/lib/openpic/model-cache",
+        ),
+    )
+    def test_the_spool_may_not_be_nested_inside_the_model_cache(
+        self, worker_environment: dict[str, str], spool_dir: str
+    ) -> None:
+        """A wiped spool must never be able to delete a cached model."""
+        worker_environment["SPOOL_DIR"] = spool_dir
+        worker_environment["MODEL_CACHE_DIR"] = "/var/lib/openpic/model-cache"
+
+        with pytest.raises(ConfigError) as error:
+            load_settings(worker_environment)
+
+        assert "SPOOL_DIR" in error.value.keys
+        assert "MODEL_CACHE_DIR" in error.value.keys
+
+    @pytest.mark.parametrize(
+        "model_cache_dir",
+        (
+            "/var/lib/openpic/spool/model-cache",
+            "/var/lib/openpic/spool",
+        ),
+    )
+    def test_the_model_cache_may_not_be_nested_inside_the_spool(
+        self, worker_environment: dict[str, str], model_cache_dir: str
+    ) -> None:
+        """A spool wipe must not reach into the model cache from below either."""
+        worker_environment["SPOOL_DIR"] = "/var/lib/openpic/spool"
+        worker_environment["MODEL_CACHE_DIR"] = model_cache_dir
+
+        with pytest.raises(ConfigError) as error:
+            load_settings(worker_environment)
+
+        assert "SPOOL_DIR" in error.value.keys
+        assert "MODEL_CACHE_DIR" in error.value.keys
+
+    def test_sibling_directories_are_accepted(self, worker_environment: dict[str, str]) -> None:
+        """Two absolute, disjoint paths are the supported layout."""
+        worker_environment["SPOOL_DIR"] = "/var/lib/openpic/spool"
+        worker_environment["MODEL_CACHE_DIR"] = "/var/lib/openpic/models"
+
+        settings = load_settings(worker_environment)
+
+        assert settings.spool_dir == Path("/var/lib/openpic/spool")
+        assert settings.model_cache_dir == Path("/var/lib/openpic/models")
+
+
+class TestFrozenModel:
+    """U10 — a loaded configuration cannot be mutated by a later stage."""
+
+    def test_mutating_a_field_raises_and_leaves_the_value_unchanged(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """A frozen model refuses assignment with ``frozen_instance``."""
+        settings = load_settings(worker_environment)
+
+        with pytest.raises(ValidationError) as error:
+            settings.max_concurrency = 4
+
+        assert [item["type"] for item in error.value.errors()] == ["frozen_instance"]
+        assert settings.max_concurrency == 8
+
+
+class TestMatchingDecisionKnobs:
+    """U11 — a matching decision is read from the config channel, never from env."""
+
+    @pytest.mark.parametrize(("provided_name", "expected_key"), MATCHING_DECISION_ENVIRONMENT_CASES)
+    def test_a_matching_decision_knob_is_refused_from_the_environment(
+        self,
+        worker_environment: dict[str, str],
+        provided_name: str,
+        expected_key: str,
+    ) -> None:
+        """Any spelling of the knob is a boot error, so it cannot silently apply."""
+        worker_environment[provided_name] = "10"
+
+        with pytest.raises(ConfigError) as error:
+            load_settings(worker_environment)
+
+        assert expected_key in error.value.keys
+
+    @pytest.mark.parametrize("forbidden", MATCHING_DECISION_NAMES)
+    def test_the_settings_model_exposes_no_matching_decision_field(self, forbidden: str) -> None:
+        """The env model has no field whose name normalises to a decision knob."""
+        normalized = forbidden.replace("_", "").lower()
+        declared = {name.replace("_", "").lower() for name in Settings.model_fields}
+
+        assert normalized not in declared, (
+            f"{forbidden!r} is a config-channel value (conventions §7); the env model "
+            "must not expose it"
+        )
+
+
+class TestEnvironmentTemplate:
+    """U12 — ``.env.example`` stays derivable from the model (OP-153 review)."""
+
+    def test_every_settings_field_is_documented_in_the_template(self, repo_root: Path) -> None:
+        """A new knob cannot land without its documented environment name."""
+        documented = _documented_names((repo_root / ".env.example").read_text(encoding="utf-8"))
+        missing = sorted(
+            name.upper() for name in Settings.model_fields if name.upper() not in documented
+        )
+
+        assert missing == [], (
+            ".env.example must document every Settings field, so the environment surface "
+            f"cannot drift from its documentation; missing: {missing}"
+        )

@@ -1,0 +1,348 @@
+"""The worker's twelve-factor settings (docs/CONVENTIONS.md §7 and §9).
+
+Every knob and secret arrives from the environment, is bounded and typed, and
+is validated once before the first claim. A value that changes a matching
+decision is not here: conventions §7 reads those from the config channel.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated, Literal, cast
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
+
+from openpic_worker.config.errors import ConfigError
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from pydantic.fields import FieldInfo
+
+__all__ = ["LEASE_MINUTES_BOUNDS", "ConfigError", "Settings", "load_settings"]
+
+#: API Contract §5.1.1: ``leaseMinutes`` is 1-60. That bound belongs to the
+#: config channel, so it is a constant here and never an environment field.
+LEASE_MINUTES_BOUNDS = (1, 60)
+
+_HTTPS_SCHEME = "https"
+_HTTP_SCHEME = "http"
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1"})
+#: A bare hostname or IPv4 literal: no scheme, port, path or wildcard.
+_HOST_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?")
+#: The reasons a validator states; kept here so no raise carries a literal.
+_HOST_ENTRY_REASON = "must be a bare host: no scheme, port, path or wildcard"
+_HTTPS_REASON = "must be an https URL or a plain-http loopback URL"
+_ABSOLUTE_PATH_REASON = "must be an absolute path"
+
+#: Inclusive bounds of every integer field: ``(minimum, maximum)`` in the unit
+#: ``.env.example`` documents. One table feeds both the field and its error.
+_INTEGER_BOUNDS: dict[str, tuple[int, int]] = {
+    "MAX_CONCURRENCY": (1, 512),
+    "CLAIM_BATCH_MAX": (1, 1000),
+    "IDLE_MAX_BACKOFF_MS": (0, 600_000),
+    "SHUTDOWN_GRACE_SECONDS": (1, 300),
+    "SPOOL_MAX_BYTES": (1_048_576, 107_374_182_400),
+    "SPOOL_MAX_AGE_SECONDS": (0, 86_400),
+    "QUEUE_TIMEOUT_MS": (1, 300_000),
+    "STORAGE_TIMEOUT_MS": (1, 300_000),
+    "INTERNAL_API_TIMEOUT_MS": (1, 300_000),
+    "HEARTBEAT_SECONDS": (1, 300),
+    "LOG_SINK_BATCH_SIZE": (1, 1000),
+    "LOG_SINK_QUEUE_MAX": (1, 100_000),
+    "LOG_SINK_TIMEOUT_MS": (1, 300_000),
+    "LOG_SINK_RETRY_BUDGET": (0, 10),
+    "INCREMENTAL_LOOKBACK_SECONDS": (0, 86_400),
+    "THUMBNAIL_LONG_EDGE": (64, 4096),
+    "THUMBNAIL_START_QUALITY": (1, 100),
+    "THUMBNAIL_MIN_QUALITY": (1, 100),
+    "THUMBNAIL_QUALITY_STEP": (1, 50),
+    "THUMBNAIL_TARGET_MAX_BYTES": (1024, 10_485_760),
+}
+
+#: A matching decision in its environment spelling, mapped to the dotted key the
+#: boot error names. The lookup key drops underscores, so every spelling of the
+#: MongoDB knob (``MAX_ATTEMPTS``, ``maxAttempts``) is refused (conventions §7).
+_MATCHING_DECISION_ENVIRONMENT_NAMES: dict[str, str] = {
+    "thresholds": "THRESHOLDS",
+    "matchlimit": "MATCH_LIMIT",
+    "mindetscore": "MIN_DET_SCORE",
+    "exactsearch": "EXACT_SEARCH",
+    "activespacekey": "ACTIVE_SPACE_KEY",
+    "leaseminutes": "LEASE_MINUTES",
+    "maxattempts": "MAX_ATTEMPTS",
+    "pauserequested": "PAUSE_REQUESTED",
+}
+
+
+def _range(environment_name: str) -> FieldInfo:
+    """Return the pydantic range metadata for a bounded integer key.
+
+    ``Field`` is untyped in pydantic's own annotations, so the cast restores the
+    type it returns at runtime.
+
+    Args:
+        environment_name: The environment key the range belongs to.
+
+    Returns:
+        The field metadata carrying both inclusive bounds.
+
+    """
+    lower, upper = _INTEGER_BOUNDS[environment_name]
+    return cast("FieldInfo", Field(ge=lower, le=upper))
+
+
+def _normalized(name: str) -> str:
+    """Return the comparison form of a knob name.
+
+    Args:
+        name: An environment or MongoDB spelling of a knob.
+
+    Returns:
+        The lowercase name with its underscores removed.
+
+    """
+    return name.replace("_", "").lower()
+
+
+# One module-level config, so the frozen contract is declared once.
+_MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid")
+
+
+class Settings(BaseModel):
+    """The validated worker environment, frozen (docs/CONVENTIONS.md §7, §9).
+
+    Every credential is a ``SecretStr``, so no ``repr``, dump, JSON document or
+    log line can render it. Every integer is bounded, every provider selector is
+    a closed ``Literal``, and a matching decision is deliberately absent: those
+    read from MongoDB ``platformSettings`` and ``faceModels`` instead.
+    """
+
+    model_config = _MODEL_CONFIG
+
+    # Worker lifecycle
+    app_env: Literal["development", "staging", "production"] = "production"
+    worker_id: str = ""
+    max_concurrency: Annotated[int, _range("MAX_CONCURRENCY")] = 8
+    claim_batch_max: Annotated[int, _range("CLAIM_BATCH_MAX")] = 100
+    idle_max_backoff_ms: Annotated[int, _range("IDLE_MAX_BACKOFF_MS")] = 60_000
+    shutdown_grace_seconds: Annotated[int, _range("SHUTDOWN_GRACE_SECONDS")] = 25
+    spool_dir: Path = Path("/var/lib/openpic/spool")
+    spool_max_bytes: Annotated[int, _range("SPOOL_MAX_BYTES")] = 10_737_418_240
+    spool_max_age_seconds: Annotated[int, _range("SPOOL_MAX_AGE_SECONDS")] = 3600
+
+    # MongoDB
+    mongodb_uri: SecretStr
+    mongodb_database: str
+
+    # Queue
+    queue_provider: Literal["upstash", "memory"] = "upstash"
+    queue_url: str
+    queue_token: SecretStr
+    queue_timeout_ms: Annotated[int, _range("QUEUE_TIMEOUT_MS")] = 10_000
+
+    # Object storage
+    storage_provider: Literal["s3", "memory"] = "s3"
+    storage_endpoint: str
+    storage_region: str = "us-east-1"
+    storage_access_key_id: SecretStr
+    storage_secret_access_key: SecretStr
+    storage_allowed_hosts: tuple[str, ...]
+    storage_bucket_originals: str = "originals"
+    storage_bucket_thumbnails: str = "thumbnails"
+    storage_timeout_ms: Annotated[int, _range("STORAGE_TIMEOUT_MS")] = 30_000
+
+    # Internal API
+    internal_api_base_url: str
+    internal_api_secret: SecretStr
+    internal_api_timeout_ms: Annotated[int, _range("INTERNAL_API_TIMEOUT_MS")] = 10_000
+    heartbeat_seconds: Annotated[int, _range("HEARTBEAT_SECONDS")] = 30
+
+    # Logging
+    log_sink: Literal["stdout", "betterstack", "memory", "null"] = "stdout"
+    log_level: Literal["trace", "debug", "info", "warn", "error", "fatal"] = "info"
+    log_sink_url: str = ""
+    log_sink_token: SecretStr = SecretStr("")
+    log_sink_batch_size: Annotated[int, _range("LOG_SINK_BATCH_SIZE")] = 100
+    log_sink_queue_max: Annotated[int, _range("LOG_SINK_QUEUE_MAX")] = 1000
+    log_sink_timeout_ms: Annotated[int, _range("LOG_SINK_TIMEOUT_MS")] = 5000
+    log_sink_retry_budget: Annotated[int, _range("LOG_SINK_RETRY_BUDGET")] = 3
+
+    # Compute and inference
+    compute_provider: Literal["cuda", "cpu"] = "cuda"
+    compute_gpu: bool = True
+    model_cache_dir: Path = Path("/var/lib/openpic/model-cache")
+    inference_backend: Literal["onnxruntime", "fake"] = "onnxruntime"
+
+    # Pipeline
+    incremental_lookback_seconds: Annotated[int, _range("INCREMENTAL_LOOKBACK_SECONDS")] = 300
+    thumbnail_long_edge: Annotated[int, _range("THUMBNAIL_LONG_EDGE")] = 600
+    thumbnail_start_quality: Annotated[int, _range("THUMBNAIL_START_QUALITY")] = 50
+    thumbnail_min_quality: Annotated[int, _range("THUMBNAIL_MIN_QUALITY")] = 40
+    thumbnail_quality_step: Annotated[int, _range("THUMBNAIL_QUALITY_STEP")] = 5
+    thumbnail_target_max_bytes: Annotated[int, _range("THUMBNAIL_TARGET_MAX_BYTES")] = 71_680
+    watermark_mode: Literal["event", "none"] = "event"
+    watermark_asset_path: Path | None = None
+
+    @field_validator("storage_allowed_hosts", mode="before")
+    @classmethod
+    def _split_allowed_hosts(cls, value: object) -> tuple[str, ...]:
+        """Split the allow-list and refuse a non-bare host (conventions §9).
+
+        Args:
+            value: The raw environment value.
+
+        Returns:
+            The trimmed hosts.
+
+        Raises:
+            ValueError: When an entry carries a scheme, port, path or wildcard.
+
+        """
+        text = value if isinstance(value, str) else ""
+        hosts = tuple(part.strip() for part in text.split(","))
+        if not text or any(_HOST_PATTERN.fullmatch(host) is None for host in hosts):
+            raise ValueError(_HOST_ENTRY_REASON)
+        return hosts
+
+    @field_validator("internal_api_base_url")
+    @classmethod
+    def _must_be_https_or_loopback(cls, value: str) -> str:
+        """Refuse plain http off the loopback host (conventions §9).
+
+        Args:
+            value: The configured base URL.
+
+        Returns:
+            The unchanged URL when it is https or plain-http loopback.
+
+        Raises:
+            ValueError: When the URL is any other scheme or host.
+
+        """
+        parsed = urlsplit(value)
+        if parsed.scheme == _HTTPS_SCHEME or (
+            parsed.scheme == _HTTP_SCHEME and parsed.hostname in _LOOPBACK_HOSTS
+        ):
+            return value
+        raise ValueError(_HTTPS_REASON)
+
+    @field_validator("spool_dir", "model_cache_dir", "watermark_asset_path")
+    @classmethod
+    def _must_be_absolute(cls, value: Path | None) -> Path | None:
+        """Refuse a path resolved against an unknown working directory.
+
+        Args:
+            value: The configured path, or ``None`` when the knob is unset.
+
+        Returns:
+            The unchanged path.
+
+        Raises:
+            ValueError: When the path is relative.
+
+        """
+        if value is not None and not value.is_absolute():
+            raise ValueError(_ABSOLUTE_PATH_REASON)
+        return value
+
+
+def _validation_problems(error: ValidationError) -> list[tuple[str, str]]:
+    """Translate pydantic errors into keyed, value-free problems.
+
+    Args:
+        error: The validation error raised by the ``Settings`` model.
+
+    Returns:
+        One ``(environment name, reason)`` pair per failure, in model order.
+
+    """
+    problems: list[tuple[str, str]] = []
+    for item in error.errors():
+        location = item["loc"]
+        environment_name = str(location[0]).upper() if location else "SETTINGS"
+        problems.append((environment_name, _reason(environment_name, item["type"], item["msg"])))
+    return problems
+
+
+def _reason(environment_name: str, error_type: str, message: str) -> str:
+    """Return the value-free reason a boot error states for one failure.
+
+    Args:
+        environment_name: The environment key that failed.
+        error_type: The pydantic error type.
+        message: The pydantic message, which never contains the input value.
+
+    Returns:
+        The reason, with both bounds when the failure is a range violation.
+
+    """
+    if error_type == "missing":
+        return "is required"
+    bounds = _INTEGER_BOUNDS.get(environment_name)
+    if bounds is not None and error_type in {"greater_than_equal", "less_than_equal"}:
+        lower, upper = bounds
+        return f"must be within {lower}-{upper} (inclusive)"
+    return message.removeprefix("Value error, ")
+
+
+def _overlap_problems(settings: Settings) -> list[tuple[str, str]]:
+    """Return the keys of a spool and model cache that overlap on disk.
+
+    Args:
+        settings: The validated settings.
+
+    Returns:
+        Both keys when the two directories overlap, otherwise an empty list.
+
+    """
+    spool = settings.spool_dir
+    cache = settings.model_cache_dir
+    if spool == cache or spool.is_relative_to(cache) or cache.is_relative_to(spool):
+        reason = "must be a directory disjoint from the model cache and the spool"
+        return [("SPOOL_DIR", reason), ("MODEL_CACHE_DIR", reason)]
+    return []
+
+
+def load_settings(environ: Mapping[str, str]) -> Settings:
+    """Validate one environment mapping and return the frozen settings.
+
+    This is the single door the boot uses (conventions §7). It collects every
+    offending key into one ``ConfigError`` instead of failing on the first, so
+    the operator fixes the whole misconfiguration in one restart. A variable
+    outside the settings surface is ignored; a matching-decision knob is refused
+    by name because its value belongs to the config channel.
+
+    Args:
+        environ: The process environment, or one test mapping of it.
+
+    Returns:
+        The validated, frozen settings.
+
+    Raises:
+        ConfigError: When a key is missing, out of range, malformed, or is a
+            matching decision that the environment may not supply.
+
+    """
+    provided = {name.upper(): value for name, value in environ.items()}
+    problems: list[tuple[str, str]] = [
+        (
+            key,
+            "is a matching decision; read it from the config channel, not the environment",
+        )
+        for name in provided
+        if (key := _MATCHING_DECISION_ENVIRONMENT_NAMES.get(_normalized(name))) is not None
+    ]
+    payload = {
+        name: provided[name.upper()] for name in Settings.model_fields if name.upper() in provided
+    }
+    try:
+        settings = Settings.model_validate(payload)
+    except ValidationError as error:
+        raise ConfigError([*problems, *_validation_problems(error)]) from error
+    problems.extend(_overlap_problems(settings))
+    if problems:
+        raise ConfigError(problems)
+    return settings
