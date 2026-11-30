@@ -117,6 +117,7 @@ CI / Dependency audit (runtime)
 CI / Secret scan (gitleaks)
 PR Checks / Branch name
 PR Checks / PR title (conventional commits)
+PR Checks / PR size
 PR Checks / Lockfile consistency
 PR Checks / Env var documentation
 CodeQL / Analyze (python)
