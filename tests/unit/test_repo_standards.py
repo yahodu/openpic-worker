@@ -1290,6 +1290,35 @@ def _command_lines(command: str) -> list[str]:
     return [line.strip() for line in command.splitlines() if line.strip()]
 
 
+def _logical_command_lines(command: str) -> list[str]:
+    r"""Split a run body into the logical lines the shell executes.
+
+    A trailing backslash joins its line to the next one, so ``true || \`` and the
+    invocation below it are one command and a prefix before them applies to the
+    scan. The join drops the backslash and keeps both halves as written, because
+    the shell removes only the backslash-newline pair. A backslash with no line
+    after it is kept, so an unterminated arm reads exactly as it is written.
+
+    Args:
+        command: The run body.
+
+    Returns:
+        One entry per logical line, blank and comment lines dropped.
+
+    """
+    physical = _command_lines(command)
+    logical: list[str] = []
+    pending = ""
+    for position, line in enumerate(physical):
+        pending += line
+        if not pending.endswith("\\") or position == len(physical) - 1:
+            logical.append(pending)
+            pending = ""
+            continue
+        pending = pending[:-1]
+    return logical
+
+
 def _absorber_operator(command: str) -> str | None:
     """Return the text that links another command to the gitleaks invocation.
 
@@ -1299,7 +1328,9 @@ def _absorber_operator(command: str) -> str | None:
     never runs while the step still exits 0; a control operator after it (``;``,
     ``||``, ``&&``, ``|``, ``&``) links a second command whose status replaces the
     scan's. ``true``, ``:``, ``exit 0`` and ``/bin/true`` are only the spellings
-    seen in review.
+    seen in review. Backslash continuations are folded first, because the shell
+    runs one logical line and a prefix on the half above the invocation is a
+    prefix on the scan.
 
     Args:
         command: The step's run body.
@@ -1309,7 +1340,7 @@ def _absorber_operator(command: str) -> str | None:
         its own flags follow it on its line.
 
     """
-    lines = _command_lines(command)
+    lines = _logical_command_lines(command)
     invocations = [position for position, line in enumerate(lines) if _GITLEAKS_GIT.search(line)]
     if not invocations:
         return None
@@ -4131,6 +4162,59 @@ class TestSecretScanClassifier:
         )
         assert operator in violations[_PIN_ABSORBER_TRAILER], (
             f"the detail must name the operator it refused, {operator!r}, got: "
+            f"{violations[_PIN_ABSORBER_TRAILER]!r}"
+        )
+
+    @pytest.mark.parametrize("prefix", ["true ||", "if true; then"])
+    def test_a_backslash_continuation_does_not_hide_a_prefix_short_circuit(
+        self, prefix: str
+    ) -> None:
+        r"""A continuation joins the two lines, so the prefix still short-circuits the scan.
+
+        ``true || \`` and the invocation on the next line are one logical line: the
+        shell runs the scan only when the left command fails, so the step still exits 0
+        while a leak goes unscanned.  A reading that keeps each physical line sees the
+        invocation alone on its line and accepts it, which is the same fail-open the
+        single-line form had, so the continuation must be folded before the positional
+        rule judges the prefix.
+        """
+        arm = _REFERENCE_ARM.replace(
+            '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner',
+            f'{prefix} \\\n"$RUNNER_TEMP/gitleaks" git . --redact --no-banner',
+        )
+
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=arm))
+
+        assert _PIN_ABSORBER_TRAILER in violations, (
+            f"an arm whose scan is joined to {prefix!r} by a backslash continuation "
+            f"must report {_PIN_ABSORBER_TRAILER} (the scan never runs while the step "
+            f"exits 0), got: {violations}"
+        )
+        assert prefix in violations[_PIN_ABSORBER_TRAILER], (
+            f"the detail must name the control operator it refused, {prefix!r}, got: "
+            f"{violations[_PIN_ABSORBER_TRAILER]!r}"
+        )
+
+    def test_a_backslash_continuation_does_not_hide_a_trailer(self) -> None:
+        """The trailer joined by a continuation stays refused: the control row for the fold.
+
+        The joined logical line ends on ``|| true`` exactly as the two-line form does, so
+        a fold that reads whole logical lines must keep the refusal rather than lose the
+        trailer along with the newline.
+        """
+        arm = _REFERENCE_ARM.replace(
+            '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner',
+            '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner \\\n|| true',
+        )
+
+        violations = _secret_scan_violations(_synthetic_scan_workflow(arm=arm))
+
+        assert _PIN_ABSORBER_TRAILER in violations, (
+            "an arm whose scan is joined to `|| true` by a backslash continuation must "
+            f"report {_PIN_ABSORBER_TRAILER} (a leak would be absorbed), got: {violations}"
+        )
+        assert "|| true" in violations[_PIN_ABSORBER_TRAILER], (
+            "the detail must name the trailer it refused, '|| true', got: "
             f"{violations[_PIN_ABSORBER_TRAILER]!r}"
         )
 
@@ -8594,6 +8678,13 @@ class TestWorkflowMutationHelper:
         the absent case, so a spec reading the raw exception text would pass on a
         helper whose own sentence names neither. Both readings stop at pytest's
         first rewritten line, so only the helper's own diagnosis is judged.
+
+        The comparison then masks digits, because the count is not a diagnosis: a
+        single sentence that reports ``occurrences`` for both failures ("occurs 0
+        times, so replacing the first occurrence would mutate a different job than
+        the one this control names") is the wrong repair for an absent anchor, and
+        the two texts would differ by the number alone. Masking the digits makes
+        that merged message the failure it is.
         """
         with pytest.raises(AssertionError) as ambiguous:
             _mutate_workflow(_TWO_JOB_WORKFLOW, _SHARED_JOB_GUARD, _DISARMED_JOB_GUARD)
@@ -8607,9 +8698,10 @@ class TestWorkflowMutationHelper:
             "an ambiguous anchor must report how many times it occurs (2 here), so a "
             f"maintainer can tell 'duplicated' from 'missing', got: {ambiguous_says!r}"
         )
-        assert ambiguous_says != absent_says, (
+        assert re.sub(r"\d+", "#", ambiguous_says) != re.sub(r"\d+", "#", absent_says), (
             "a duplicated anchor and an absent anchor need different repairs, so the "
-            f"two failures must not read the same; both said {ambiguous_says!r}"
+            "two failures must not read as one sentence with only the count changed; "
+            f"both said {ambiguous_says!r}"
         )
 
     def test_a_fragment_that_is_absent_is_refused(self) -> None:
