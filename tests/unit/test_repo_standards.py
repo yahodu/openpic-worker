@@ -1706,7 +1706,7 @@ def _status_command(commands: list[str]) -> str:
         The command that decides the status; empty when the body runs none.
 
     """
-    pending = list(commands)
+    pending = [code for command in commands if (code := _shell_code(command).strip())]
     while pending and pending[-1] in HANDLER_CLOSERS:
         pending.pop()
     return HANDLER_RESERVED_PREFIX.sub("", pending[-1]).strip() if pending else ""
