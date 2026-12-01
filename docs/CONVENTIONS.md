@@ -445,8 +445,8 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   `opened` and `labeled`, and a `dependabot[bot]` PR arrives carrying two
   labels, so two `PR Checks` runs start in the same second on the same head;
   concurrency `pr-checks-<n>` with `cancel-in-progress: true` cancels the first
-  mid-flight, leaving `PR size` and `Lockfile consistency` `CANCELLED` beside
-  the surviving run's `SUCCESS` (measured on the bot heads `c508e36` of PR #48
+  mid-flight, leaving `Lockfile consistency` `CANCELLED` beside the surviving
+  run's `SUCCESS` (measured on the bot heads `c508e36` of PR #48
   and `0dbb5b5` of PR #17: two runs per name, the later one green). The
   carve-out is bounded by the per-name rule — a name whose *latest* run is
   `CANCELLED` still fails G2 — so it excuses only a superseded duplicate. Do not
@@ -462,7 +462,7 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   `CI / Type check`, `CI / Tests`, `CI / Dependency audit (runtime)`,
   `CI / Integration (compose stack)`,
   `CI / Secret scan (gitleaks)`, `PR Checks / Branch name`,
-  `PR Checks / PR title (conventional commits)`, `PR Checks / PR size`,
+  `PR Checks / PR title (conventional commits)`,
   `PR Checks / Lockfile consistency`,
   `PR Checks / Env var documentation`, `CodeQL / Analyze (python)`,
   `CodeQL / Detect project layout`, `Security / Dependency review`.

@@ -7,7 +7,7 @@ lands there through a PR, and `main` is what deploys.
 | Workflow | Trigger | Blocks merge | Purpose |
 | -------- | ------- | ------------ | ------- |
 | `ci.yml` | PR, push to `main` | yes | lint, format, types, tests, integration against the compose stack, runtime dependency audit, secret scan |
-| `pr-checks.yml` | PR | yes | branch name, conventional PR title, PR size, lockfile consistency, env docs |
+| `pr-checks.yml` | PR | yes | branch name, conventional PR title, lockfile consistency, env docs |
 | `codeql.yml` | PR, push to `main`, weekly | yes (Security tab) | static analysis of the Python surface |
 | `security.yml` | PR, push to `main`, weekly, branch-protection changes | yes (dependency review) | dependency review on PRs, OpenSSF Scorecard |
 | `cd.yml` | push to `main`, manual | — | image build/scan/attest, Modal deploy, smoke test |
@@ -131,7 +131,6 @@ CI / Dependency audit (runtime)
 CI / Secret scan (gitleaks)
 PR Checks / Branch name
 PR Checks / PR title (conventional commits)
-PR Checks / PR size
 PR Checks / Lockfile consistency
 PR Checks / Env var documentation
 CodeQL / Analyze (python)
@@ -164,9 +163,10 @@ Not ported at all, and why:
 - **`new_branch_flow.yml`** (auto-draft PR on branch create) — convenient, but
   it makes a PR the side effect of `git push` and creates noise for branches
   that never become PRs. `gh pr create` is one command.
-- **PR size gate as a hard 500-line limit** — the web app has it commented out
-  for good reason. Here: warn at 400, block at 1000, waivable with the
-  `large-pr` label.
+- **Any PR size gate** — the web app has its 500-line limit commented out, and
+  this repo's own warn-at-400/block-at-1000 gate with a `large-pr` waiver was
+  removed on the owner's instruction (ADR-0009). Size is judged in review, not
+  by a check whose only escape is a label.
 
 ## Why actions are pinned to SHAs
 
