@@ -1601,6 +1601,10 @@ def _errexit_disablers(script: str) -> list[str]:
 def _handler_commands(text: str) -> list[str]:
     """Split a handler body into the commands the shell runs, in order.
 
+    The handler text is read as shell code before it is split: each physical
+    line's comment is blanked first, so a ``;``, ``&&`` or ``||`` written in
+    prose manufactures no segment.
+
     Args:
         text: A trap handler or a function body, without its braces.
 
@@ -1608,7 +1612,8 @@ def _handler_commands(text: str) -> list[str]:
         One entry per command, stripped; empty when the body runs nothing.
 
     """
-    return [part.strip() for part in HANDLER_COMMAND_SEPARATOR.split(text) if part.strip()]
+    code = "\n".join(_shell_code(line) for line in text.split("\n"))
+    return [part.strip() for part in HANDLER_COMMAND_SEPARATOR.split(code) if part.strip()]
 
 
 def _reports_success(command: str) -> bool:
@@ -1696,7 +1701,9 @@ def _status_command(commands: list[str]) -> str:
     The shell returns the status of the last command it runs, so a body that ends
     on a closer (``fi``, ``done``, ``esac``, ``}``) is judged on the segment the
     closer closes, and a reserved word that opens that segment (``then``, ``do``,
-    ``else``, ``elif``) is stripped before the status test.
+    ``else``, ``elif``) is stripped before the status test. Each command is read
+    as shell code, its comment blanked, before it is judged, so a trailing note
+    does not change the status the handler reports.
 
     Args:
         commands: The handler's commands, in order, as ``_handler_commands``
@@ -1787,7 +1794,8 @@ def _errexit_maskers(script: str) -> list[str]:
             continue
         handler = next((word for word in words[1:] if word != "--"), "")
         commands = _handler_commands(handler)
-        masks = _reports_success(_status_command(commands)) or handler in zero_status
+        status = _status_command(commands)
+        masks = _reports_success(status) or status in zero_status
         if masks:
             maskers.append(line)
     return maskers
@@ -4393,6 +4401,15 @@ class TestLockfileConsistencyGuard:
     comment is prose the shell never runs: ``trap 'exit 0  # note' ERR`` masks
     exactly as ``trap 'exit 0' ERR`` does, while a ``#`` inside quotes stays an
     argument and a report that carries a note stays green.
+    Two shapes of that reading were still fail-open. A separator inside the comment
+    must not manufacture a segment: the handler is split only after each line's
+    comment is blanked, so ``trap 'exit 0  # bail out; cleanup skipped' ERR``,
+    ``trap 'exit 0; # note; exit 1' ERR``, ``trap 'exit 0  # note && rm -f x' ERR``
+    and ``trap 'exit 0  # note || echo x' ERR`` all mask. And a comment after a
+    function-name handler must not defeat the zero-status-function path: the
+    command the handler runs is compared in its shell-code reading, so
+    ``trap 'exit0  # note' ERR`` and ``trap 'exit0; # note' ERR`` are refused like
+    ``trap exit0 ERR``, and a quoted ``trap 'exit0' ERR`` stays refused.
     And an unanchored ``set +e`` search reddened a maintainer's own comment, so the
     disablement is read only in command position, after comments and quoted spans
     are blanked — command position including the reserved words the shell runs a
@@ -4749,6 +4766,41 @@ class TestLockfileConsistencyGuard:
                 "set -euo pipefail\nexit0() {\n  exit 0\n}  # note\ntrap exit0 ERR\n",
                 "errexit-masker",
             ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0  # bail out; cleanup skipped' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0; # note; exit 1' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0  # note && rm -f x' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0  # note || echo x' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nexit0() {\n  exit 0\n}\ntrap 'exit0  # note' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nexit0() {\n  exit 0\n}\ntrap 'exit0; # note' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nexit0() {\n  exit 0\n}\ntrap 'exit0' ERR\n",
+                "errexit-masker",
+            ),
         ],
         ids=[
             "swallow-physical-or",
@@ -4787,6 +4839,13 @@ class TestLockfileConsistencyGuard:
             "errexit-trap-comment-with-expansion",
             "errexit-trap-quoted-hash-argument",
             "errexit-trap-closing-brace-line-comment",
+            "errexit-trap-comment-holds-semicolon",
+            "errexit-trap-middle-comment-holds-semicolon",
+            "errexit-trap-comment-holds-and-and",
+            "errexit-trap-comment-holds-or-or",
+            "errexit-trap-comment-after-function-handler",
+            "errexit-trap-semicolon-then-comment-after-function-handler",
+            "errexit-trap-function-handler-quoted",
         ],
     )
     def test_a_mutated_guard_body_reddens_exactly_one_property(
@@ -4807,7 +4866,11 @@ class TestLockfileConsistencyGuard:
         ``;``, on a function body's last line and on a comment line of its own.
         The mirror row keeps the other direction: a ``#`` inside quotes is an
         argument, so ``trap 'echo "#" && exit 0' ERR`` stays refused and a
-        comment stripper that ignores quoting fails here.
+        comment stripper that ignores quoting fails here. A separator inside that
+        comment splits nothing — the ``;``, ``&&`` or ``||`` in prose is not a
+        segment boundary — and a comment after a function-name handler still names
+        that function, so both families are refused exactly as their comment-free
+        spellings are.
         """
         assert _REFERENCE_LOCK_GUARD.count(anchor) == 1, (
             f"the mutation anchor {anchor!r} must occur exactly once in the reference "
