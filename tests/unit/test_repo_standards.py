@@ -1469,7 +1469,9 @@ def _logical_command_lines(command: str) -> list[str]:
         command: The run body.
 
     Returns:
-        One entry per logical line, blank and comment lines dropped.
+        One entry per logical line, blank lines dropped; a ``#`` line is kept,
+        because a ``>`` body hands it to the shell as scalar content, and every
+        caller judges it as shell code where that matters.
 
     """
     physical = _command_lines(command)
@@ -1791,6 +1793,26 @@ def _errexit_maskers(script: str) -> list[str]:
     return maskers
 
 
+def _later_commands(lines: list[str]) -> str | None:
+    """Return the shell code a later line runs after the invocation.
+
+    A line whose shell code is empty is a comment the shell never runs, so it
+    cannot take the status the scan leaves behind. Only a line that still runs a
+    command is a trailer.
+
+    Args:
+        lines: The logical lines below the invocation, as written.
+
+    Returns:
+        The later lines joined as written, or ``None`` when none of them runs a
+        command.
+
+    """
+    if not any(_shell_code(line).strip() for line in lines):
+        return None
+    return "\n".join(lines)
+
+
 def _absorber_operator(command: str) -> str | None:
     """Return the text that links another command to the gitleaks invocation.
 
@@ -1818,7 +1840,7 @@ def _absorber_operator(command: str) -> str | None:
         return None
     last = invocations[-1]
     if last != len(lines) - 1:
-        return "\n".join(lines[last + 1 :])
+        return _later_commands(lines[last + 1 :])
     invocation = _GITLEAKS_GIT.search(lines[last])
     assert invocation is not None, f"the gitleaks invocation vanished from {lines[last]!r}"
     prefix = lines[last][: invocation.start()].strip()
