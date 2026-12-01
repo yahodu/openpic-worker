@@ -399,6 +399,13 @@ _DEEPER_NOTE_ABOVE_SCAN_ARM = (
 #: the note as a comment of its own. Both styles run the scan, so both are legal.
 _NOTE_AFTER_SCAN_ARM = '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner\n# note\n'
 
+#: The more-indented note-after-the-scan arm: the note is written deeper than the
+#: body, below the invocation. YAML keeps a more-indented line literal, both breaks
+#: included, so the engine hands the shell the scan alone on its line and the note
+#: as a comment line after it; the scan keeps the step's exit status. A reader that
+#: refuses every line below the invocation refuses a legal arm.
+_DEEPER_NOTE_AFTER_SCAN_ARM = '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner\n    # note\n'
+
 _COVERAGE_FLOOR_PERCENT = 90
 _LINE_LENGTH_LIMIT = 100
 _MINIMUM_REASON_WORDS = 2
@@ -5290,6 +5297,40 @@ class TestSecretScanClassifier:
             "the same note as a literal body is a shell comment of its own, which the "
             f"arm accepts today, so this control must stay green; got: "
             f"{literal.get(_PIN_ABSORBER_TRAILER)!r}"
+        )
+        assert set(folded) == set(literal), (
+            "one body must read the same whichever block style writes it; the folded "
+            f"body reported {sorted(folded)} and the literal body {sorted(literal)}"
+        )
+
+    def test_a_more_indented_note_after_the_scan_is_legal_in_both_body_styles(self) -> None:
+        """A deeper note below the scan is literal, so it cannot take the scan's status.
+
+        YAML folds only the lines written at the body's own indentation, so a
+        more-indented note line below the invocation keeps both of its breaks and
+        reaches the shell as a comment line of its own: the scan runs, the note
+        cannot replace the status the command before it leaves behind, and the
+        step exits with the scan's status. A ``|`` body hands the shell the same
+        lines, so both styles must read this arm the same. A reader that refuses
+        every line below the invocation reports the absorber code on the folded
+        twin and disagrees with the literal one, which is this pin's RED.
+        """
+        folded = _secret_scan_violations(_folded_scan_workflow(arm=_DEEPER_NOTE_AFTER_SCAN_ARM))
+        literal = _secret_scan_violations(_synthetic_scan_workflow(arm=_DEEPER_NOTE_AFTER_SCAN_ARM))
+
+        assert _PIN_ABSORBER_TRAILER not in folded, (
+            "a more-indented note below the scan is literal in a folded body, so it is a "
+            "comment line of its own and the arm is legal; got: "
+            f"{folded.get(_PIN_ABSORBER_TRAILER)!r}"
+        )
+        assert _PIN_ABSORBER_TRAILER not in literal, (
+            "the same note as a literal body is a comment line of its own, which the arm "
+            f"accepts today, so this control must stay green; got: "
+            f"{literal.get(_PIN_ABSORBER_TRAILER)!r}"
+        )
+        assert _PIN_UNLICENSED_ARM_INVOCATION not in folded, (
+            "the invocation above the more-indented note must still be found, so the "
+            f"reading may not drop the arm to accept it; got: {folded}"
         )
         assert set(folded) == set(literal), (
             "one body must read the same whichever block style writes it; the folded "
