@@ -1706,7 +1706,7 @@ def _status_command(commands: list[str]) -> str:
         The command that decides the status; empty when the body runs none.
 
     """
-    pending = list(commands)
+    pending = [code for command in commands if (code := _shell_code(command).strip())]
     while pending and pending[-1] in HANDLER_CLOSERS:
         pending.pop()
     return HANDLER_RESERVED_PREFIX.sub("", pending[-1]).strip() if pending else ""
@@ -4389,6 +4389,10 @@ class TestLockfileConsistencyGuard:
     its body ends on, so a compound handler (``trap 'rm -f x; exit 0' ERR``) and a
     body that closes on a later line (``exit0() {`` … ``}``) are refused like the
     one-line spelling, while a handler that only reports the failure stays green.
+    The judgement reads the shell code of that command, because a trailing ``#``
+    comment is prose the shell never runs: ``trap 'exit 0  # note' ERR`` masks
+    exactly as ``trap 'exit 0' ERR`` does, while a ``#`` inside quotes stays an
+    argument and a report that carries a note stays green.
     And an unanchored ``set +e`` search reddened a maintainer's own comment, so the
     disablement is read only in command position, after comments and quoted spans
     are blanked — command position including the reserved words the shell runs a
@@ -4690,6 +4694,61 @@ class TestLockfileConsistencyGuard:
                 "set -euo pipefail\necho if set +e breaks the guard\n",
                 "errexit-disable",
             ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0  # note' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0; # note' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'true  # note' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'if [ -n \"$X\" ]; then exit 0; fi  # note' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap '{ rm -f x; exit 0; }  # note' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'echo x && exit 0  # note' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nexit0() {\n  exit 0  # note\n}\ntrap exit0 ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nexit0() {\n  exit 0\n  # note\n}\ntrap exit0 ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0  # note ${X}' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'echo \"#\" && exit 0' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nexit0() {\n  exit 0\n}  # note\ntrap exit0 ERR\n",
+                "errexit-masker",
+            ),
         ],
         ids=[
             "swallow-physical-or",
@@ -4717,6 +4776,17 @@ class TestLockfileConsistencyGuard:
             "errexit-disable-in-command-substitution",
             "errexit-disable-in-case-position",
             "errexit-disable-unquoted-prose-mention",
+            "errexit-trap-handler-trailing-comment",
+            "errexit-trap-handler-comment-after-semicolon",
+            "errexit-trap-handler-true-trailing-comment",
+            "errexit-trap-if-fi-trailing-comment",
+            "errexit-trap-braced-list-trailing-comment",
+            "errexit-trap-and-chain-trailing-comment",
+            "errexit-trap-function-last-line-comment",
+            "errexit-trap-function-trailing-comment-line",
+            "errexit-trap-comment-with-expansion",
+            "errexit-trap-quoted-hash-argument",
+            "errexit-trap-closing-brace-line-comment",
         ],
     )
     def test_a_mutated_guard_body_reddens_exactly_one_property(
@@ -4730,6 +4800,14 @@ class TestLockfileConsistencyGuard:
         the guard makes on purpose: unquoted prose carrying ``if … set +e`` is read
         as a disablement, the same fail-closed reading the command-substitution
         row states, so a later relaxation of that rule is a decision, not a slip.
+
+        A trailing ``#`` comment is prose the shell never runs, so it must not
+        decide whether the handler masks: ``trap 'exit 0  # note' ERR`` is the
+        same fail-open hook as ``trap 'exit 0' ERR``, in the last segment, after a
+        ``;``, on a function body's last line and on a comment line of its own.
+        The mirror row keeps the other direction: a ``#`` inside quotes is an
+        argument, so ``trap 'echo "#" && exit 0' ERR`` stays refused and a
+        comment stripper that ignores quoting fails here.
         """
         assert _REFERENCE_LOCK_GUARD.count(anchor) == 1, (
             f"the mutation anchor {anchor!r} must occur exactly once in the reference "
@@ -4791,11 +4869,31 @@ class TestLockfileConsistencyGuard:
                 "set -euo pipefail\n",
                 'set -euo pipefail\nreport() {\n  echo "failed ${1}"\n}\ntrap report ERR\n',
             ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'echo failed  # note' ERR\n",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 1  # note' ERR\n",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nexit1() {\n  exit 1\n  # note\n}\ntrap exit1 ERR\n",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'echo failed  # note ${X}' ERR\n",
+            ),
         ],
         ids=[
             "reports-only",
             "reports-then-fails",
             "reports-only-function-hook-with-expansion",
+            "reports-only-trailing-comment",
+            "reports-then-exits-one-trailing-comment",
+            "reports-only-function-hook-comment-line",
+            "reports-only-function-hook-comment-with-expansion",
         ],
     )
     def test_a_reporting_err_handler_reddens_no_property(self, anchor: str, mutation: str) -> None:
@@ -4807,7 +4905,11 @@ class TestLockfileConsistencyGuard:
         A function hook whose body carries a ``${…}`` expansion is the control for
         the truncation defect: the expansion's ``}`` must not decide the judgement,
         and the body still ends on a report, so this row stays green when the hook
-        that ends on ``exit 0`` goes red.
+        that ends on ``exit 0`` goes red. A trailing comment changes none of this:
+        the comment is blanked before the status is read, so a report-only handler
+        stays green whether the note trails the command, sits on its own line in
+        the body, or carries an expansion — only the explicit success spellings
+        are refused, and this rule never widens to ``echo``/``printf``.
         """
         assert _REFERENCE_LOCK_GUARD.count(anchor) == 1, (
             f"the mutation anchor {anchor!r} must occur exactly once in the reference "
