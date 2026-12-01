@@ -4393,6 +4393,15 @@ class TestLockfileConsistencyGuard:
     comment is prose the shell never runs: ``trap 'exit 0  # note' ERR`` masks
     exactly as ``trap 'exit 0' ERR`` does, while a ``#`` inside quotes stays an
     argument and a report that carries a note stays green.
+    Two shapes of that reading were still fail-open. A separator inside the comment
+    must not manufacture a segment: the handler is split only after each line's
+    comment is blanked, so ``trap 'exit 0  # bail out; cleanup skipped' ERR``,
+    ``trap 'exit 0; # note; exit 1' ERR``, ``trap 'exit 0  # note && rm -f x' ERR``
+    and ``trap 'exit 0  # note || echo x' ERR`` all mask. And a comment after a
+    function-name handler must not defeat the zero-status-function path: the
+    command the handler runs is compared in its shell-code reading, so
+    ``trap 'exit0  # note' ERR`` and ``trap 'exit0; # note' ERR`` are refused like
+    ``trap exit0 ERR``, and a quoted ``trap 'exit0' ERR`` stays refused.
     And an unanchored ``set +e`` search reddened a maintainer's own comment, so the
     disablement is read only in command position, after comments and quoted spans
     are blanked — command position including the reserved words the shell runs a
@@ -4749,6 +4758,41 @@ class TestLockfileConsistencyGuard:
                 "set -euo pipefail\nexit0() {\n  exit 0\n}  # note\ntrap exit0 ERR\n",
                 "errexit-masker",
             ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0  # bail out; cleanup skipped' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0; # note; exit 1' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0  # note && rm -f x' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0  # note || echo x' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nexit0() {\n  exit 0\n}\ntrap 'exit0  # note' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nexit0() {\n  exit 0\n}\ntrap 'exit0; # note' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nexit0() {\n  exit 0\n}\ntrap 'exit0' ERR\n",
+                "errexit-masker",
+            ),
         ],
         ids=[
             "swallow-physical-or",
@@ -4787,6 +4831,13 @@ class TestLockfileConsistencyGuard:
             "errexit-trap-comment-with-expansion",
             "errexit-trap-quoted-hash-argument",
             "errexit-trap-closing-brace-line-comment",
+            "errexit-trap-comment-holds-semicolon",
+            "errexit-trap-middle-comment-holds-semicolon",
+            "errexit-trap-comment-holds-and-and",
+            "errexit-trap-comment-holds-or-or",
+            "errexit-trap-comment-after-function-handler",
+            "errexit-trap-semicolon-then-comment-after-function-handler",
+            "errexit-trap-function-handler-quoted",
         ],
     )
     def test_a_mutated_guard_body_reddens_exactly_one_property(
@@ -4807,7 +4858,11 @@ class TestLockfileConsistencyGuard:
         ``;``, on a function body's last line and on a comment line of its own.
         The mirror row keeps the other direction: a ``#`` inside quotes is an
         argument, so ``trap 'echo "#" && exit 0' ERR`` stays refused and a
-        comment stripper that ignores quoting fails here.
+        comment stripper that ignores quoting fails here. A separator inside that
+        comment splits nothing — the ``;``, ``&&`` or ``||`` in prose is not a
+        segment boundary — and a comment after a function-name handler still names
+        that function, so both families are refused exactly as their comment-free
+        spellings are.
         """
         assert _REFERENCE_LOCK_GUARD.count(anchor) == 1, (
             f"the mutation anchor {anchor!r} must occur exactly once in the reference "
