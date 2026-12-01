@@ -11226,7 +11226,8 @@ PR_NOTIFIER_PERMISSIONS = {"contents": "read"}
 
 #: The job's own bound. The job-level ``timeout-minutes`` caps the step but not a
 #: stalled connection inside it, so the invocation carries a bound of its own.
-_CURL_TIMEOUT = re.compile(r"--(?:max-time|connect-timeout)\s+\S+")
+#: curl accepts both ``--max-time 10`` and ``--max-time=10``, so both are read.
+_CURL_TIMEOUT = re.compile(r"--(?:max-time|connect-timeout)(?:=|\s+)\S+")
 
 #: The emptiness test an unconfigured-secret guard must run before the call:
 #: ``[ -z "$DISCORD_WEBHOOK_URL" ]``, ``[[ -z "${DISCORD_WEBHOOK_URL:-}" ]]``,
@@ -11255,6 +11256,16 @@ _PR_NOTIFIER_ENVIRONMENT = {
 #: How long a replayed step body may run before the pin calls it hung.
 _PR_NOTIFIER_TIMEOUT_SECONDS = 30
 
+#: A bounded invocation in curl's ``=`` spelling, shaped like the shipped call.
+#: This is a reference body, not a read of the workflow: a row that converted the
+#: *shipped* bound would fail whenever that bound is mutated, so it would own the
+#: bound's presence as well as its spelling and could no longer report one
+#: property. The shipped call is the real-tree pin's case, not this one's.
+_REFERENCE_CURL_BOUND = (
+    "curl -sS --fail --connect-timeout=5 --max-time=10 "
+    '-H "Content-Type: application/json" -d "$PAYLOAD" "$DISCORD_WEBHOOK_URL"'
+)
+
 #: The trigger is one event with one action filter, and nothing else.
 _PIN_PR_TRIGGER = "pr-notifier-trigger"
 #: The document-root permission map is not exactly ``contents: read``.
@@ -11281,6 +11292,51 @@ _PIN_PR_CURL_MISSING = "pr-notifier-curl-missing"
 _PIN_PR_CURL_UNBOUNDED = "pr-notifier-curl-unbounded"
 #: A shipped workflow is absent from the CI/CD document's file table.
 _PIN_DOC_WORKFLOW_UNLISTED = "ci-cd-workflow-unlisted"
+#: The CI/CD document's spelled workflow count no longer matches the directory.
+_PIN_DOC_WORKFLOW_COUNT = "ci-cd-workflow-count"
+
+#: The counts the CI/CD document's count sentence may spell, as the words it uses.
+_DOCUMENTED_WORKFLOW_COUNTS = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+}
+
+#: The sentence that carries the spelled count: ``Six workflows, one job each per
+#: concern.`` The document's own wording is kept, so a reworded sentence is
+#: reported rather than read as no count at all.
+_CI_CD_WORKFLOW_COUNT_SENTENCE = re.compile(
+    r"\b(?P<word>[A-Za-z]+)\s+workflows?,\s+one job each per concern\."
+)
+
+#: A reference CI/CD document shaped like the shipped one: the count sentence and a
+#: one-row file table. The count controls mutate this, not the shipped document, so
+#: one drift in the real document reddens the real-tree pin alone instead of every
+#: row that would first have to find the sentence it wants to move.
+_REFERENCE_CI_CD_DOCUMENT = (
+    "# CI/CD\n\n"
+    "Six workflows, one job each per concern.\n\n"
+    "| Workflow | Trigger | Blocks merge | Purpose |\n"
+    "| -------- | ------- | ------------ | ------- |\n"
+    "| `ci.yml` | PR | yes | lint and test |\n"
+)
+
+#: The six file names the reference document's sentence counts.
+_REFERENCE_WORKFLOW_FILES = (
+    "cd.yml",
+    "ci.yml",
+    "codeql.yml",
+    "pr-checks.yml",
+    "pr-closure-notifier.yml",
+    "security.yml",
+)
 
 
 def _workflow_event_types(text: str) -> frozenset[str]:
@@ -11403,36 +11459,13 @@ def _nested_permission_entries(text: str) -> list[str]:
     return entries
 
 
-def _logical_shell_lines(run: str) -> list[str]:
-    """Join a ``run:`` body into the logical lines the shell executes.
-
-    A trailing backslash continues a command onto the next physical line, so a
-    multi-line ``curl`` is one logical line and a bound written on a continuation
-    still belongs to the invocation.
-
-    Args:
-        run: The step's ``run:`` body as written, comments already removed.
-
-    Returns:
-        One entry per logical line, stripped, in file order.
-
-    """
-    logical: list[str] = []
-    current = ""
-    for line in run.splitlines():
-        stripped = line.rstrip()
-        if stripped.endswith("\\"):
-            current += f"{stripped[:-1]} "
-            continue
-        logical.append(f"{current}{stripped}".strip())
-        current = ""
-    if current.strip():
-        logical.append(current.strip())
-    return logical
-
-
 def _curl_lines(run: str) -> list[str]:
     """Return the logical lines that invoke ``curl``.
+
+    The join is ``_logical_command_lines``, the module's one reader for what a
+    logical line is: a bound written on a continuation belongs to the invocation
+    here exactly as it does in the other pin families, and an even run of trailing
+    backslashes ends the line instead of swallowing the next one.
 
     Args:
         run: The step's ``run:`` body as written.
@@ -11441,7 +11474,7 @@ def _curl_lines(run: str) -> list[str]:
         Each logical line whose command is ``curl``, in file order.
 
     """
-    return [line for line in _logical_shell_lines(run) if line.startswith("curl ")]
+    return [line for line in _logical_command_lines(run) if line.startswith("curl ")]
 
 
 def _pr_notifier_step(text: str) -> tuple[list[str], _WorkflowStep] | None:
@@ -11510,7 +11543,8 @@ def _unconfigured_secret_violations(run: str) -> dict[str, str]:
                 "no logical line of its run body invokes it"
             )
         }
-    before = _logical_shell_lines(run)[: _logical_shell_lines(run).index(invocations[0])]
+    commands = _logical_command_lines(run)
+    before = commands[: commands.index(invocations[0])]
     violations: dict[str, str] = {}
     if not any(_SECRET_EMPTY_TEST.search(line) for line in before):
         violations[_PIN_PR_GUARD_MISSING] = (
@@ -11705,6 +11739,60 @@ def _ci_cd_workflow_table_violations(
     }
 
 
+def _ci_cd_workflow_count_violations(
+    document: str, workflow_files: Collection[str]
+) -> dict[str, str]:
+    """Report a spelled workflow count that no longer matches the directory.
+
+    The table is checked file by file, so a workflow that lands *with* its row —
+    or leaves *with* its row — moves the directory and the table together and
+    leaves the sentence above them as the only stale text nobody reads. The count
+    is spelled as a word (``Six``), which is how the document writes it.
+
+    Args:
+        document: The ``.github/CI-CD.md`` text as written.
+        workflow_files: The file names the workflows directory holds.
+
+    Returns:
+        Violation code to detail; empty when the sentence's count is the measured
+        number.
+
+    """
+    shipped = len(workflow_files)
+    listed = sorted(workflow_files)
+    match = _CI_CD_WORKFLOW_COUNT_SENTENCE.search(document)
+    if match is None:
+        return {
+            _PIN_DOC_WORKFLOW_COUNT: (
+                f"{CI_CD_DOCUMENT} must state its workflow count in a sentence such as "
+                "'Six workflows, one job each per concern.', because a workflow that lands "
+                "with its table row (or leaves with it) is otherwise invisible: "
+                f"{WORKFLOWS_DIRECTORY} holds {shipped} file(s) {listed} and no such "
+                "sentence was found"
+            )
+        }
+    word = str(match.group("word"))
+    stated = _DOCUMENTED_WORKFLOW_COUNTS.get(word.lower())
+    if stated is None:
+        return {
+            _PIN_DOC_WORKFLOW_COUNT: (
+                f"{CI_CD_DOCUMENT} states {word!r} workflows, which this pin cannot read as "
+                "a count; spell it one to ten so the sentence stays checkable against "
+                f"{WORKFLOWS_DIRECTORY}, which holds {shipped} file(s) {listed}"
+            )
+        }
+    if stated != shipped:
+        return {
+            _PIN_DOC_WORKFLOW_COUNT: (
+                f"{CI_CD_DOCUMENT} says {word!r} workflows, which is {stated}, but "
+                f"{WORKFLOWS_DIRECTORY} holds {shipped} file(s) {listed}: the sentence "
+                "above the table is the count a reader trusts, so it must move with the "
+                "directory even when the table row moves with it"
+            )
+        }
+    return {}
+
+
 def _write_curl_stub(directory: Path) -> None:
     """Write a fake ``curl`` that records its arguments instead of posting.
 
@@ -11785,6 +11873,10 @@ class TestPrClosureNotifierWorkflow:
     call must carry its own timeout. Each violation code has a negative control
     that feeds a mutated copy of the text, so the reader cannot pass by returning
     nothing.
+
+    A third group pins the count sentence above the CI/CD table: a workflow that
+    lands with its row, or leaves with it, moves the directory and the table
+    together and leaves the spelled count as the only stale text.
 
     """
 
@@ -11945,6 +12037,50 @@ class TestPrClosureNotifierWorkflow:
 
         assert violations == {}, f"the shipped table lists every workflow, got: {violations}"
 
+    def test_the_ci_cd_sentence_counts_the_shipped_workflows(self, repo_root: Path) -> None:
+        """The sentence above the table spells the number the directory holds."""
+        violations = _ci_cd_workflow_count_violations(
+            _read(repo_root, CI_CD_DOCUMENT), _shipped_workflow_files(repo_root)
+        )
+
+        _assert_no_violations(violations, _PIN_DOC_WORKFLOW_COUNT)
+
+    def test_a_stale_spelled_count_is_reported_with_both_numbers(self) -> None:
+        """A seventh workflow *with* its row leaves the sentence as the only drift."""
+        document = _mutate_workflow(
+            _REFERENCE_CI_CD_DOCUMENT,
+            "Six workflows, one job each per concern.",
+            "Seven workflows, one job each per concern.",
+        )
+
+        violations = _ci_cd_workflow_count_violations(document, _REFERENCE_WORKFLOW_FILES)
+
+        assert _PIN_DOC_WORKFLOW_COUNT in violations, (
+            "a sentence that says seven over six files must report "
+            f"{_PIN_DOC_WORKFLOW_COUNT}: the table census cannot see that drift once the "
+            f"seventh workflow arrives with its row; got: {violations}"
+        )
+        detail = violations[_PIN_DOC_WORKFLOW_COUNT]
+        assert "Seven" in detail, f"the detail must quote the word it read, got: {detail!r}"
+        assert "7" in detail, f"the detail must state the spelled count, got: {detail!r}"
+        assert "6" in detail, f"the detail must state the measured count, got: {detail!r}"
+
+    def test_a_document_without_the_count_sentence_is_reported(self) -> None:
+        """A dropped sentence must redden, not pass for want of a count to read."""
+        document = _mutate_workflow(
+            _REFERENCE_CI_CD_DOCUMENT,
+            "workflows, one job each per concern.",
+            "workflows.",
+        )
+
+        violations = _ci_cd_workflow_count_violations(document, _REFERENCE_WORKFLOW_FILES)
+
+        assert _PIN_DOC_WORKFLOW_COUNT in violations, (
+            "a document that drops the count sentence must report "
+            f"{_PIN_DOC_WORKFLOW_COUNT}, otherwise deleting the sentence is the way to "
+            f"pass it; got: {violations}"
+        )
+
     def test_the_step_guards_an_unconfigured_secret_before_the_call(self, repo_root: Path) -> None:
         """The body must test the secret for emptiness before it calls curl.
 
@@ -12020,6 +12156,17 @@ class TestPrClosureNotifierWorkflow:
     def test_the_webhook_call_is_bounded(self, repo_root: Path) -> None:
         """The curl invocation carries ``--max-time`` and/or ``--connect-timeout``."""
         violations = _pr_closure_notifier_violations(_read(repo_root, PR_NOTIFIER_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_PR_CURL_MISSING, _PIN_PR_CURL_UNBOUNDED)
+
+    def test_an_equals_form_bound_is_accepted(self) -> None:
+        """A bound in curl's ``=`` spelling must pass the bound pin.
+
+        ``curl --max-time=10`` and ``curl --max-time 10`` are the same call, so a
+        workflow that spells either is bounded. The body is a fixed reference
+        shaped like the shipped invocation: this row owns the spelling alone.
+        """
+        violations = _curl_bound_violations(_REFERENCE_CURL_BOUND)
 
         _assert_no_violations(violations, _PIN_PR_CURL_MISSING, _PIN_PR_CURL_UNBOUNDED)
 
