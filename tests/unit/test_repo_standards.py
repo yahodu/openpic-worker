@@ -452,6 +452,9 @@ _INLINE_COMMENT = re.compile(r"\s+#.*$")
 #: The characters YAML, dotenv and TOML use to quote a scalar; one matching pair
 #: may wrap it.
 _QUOTE_CHARACTERS = frozenset({'"', "'"})
+#: The unquoted characters besides whitespace that end a shell word, so a ``#``
+#: after one of them begins a word and opens a comment (bash 3.1.2 Comments).
+_COMMENT_METACHARACTERS = frozenset(";&|()<>")
 #: The values the two placeholder definitions must agree on: the shapes compose's
 #: env parser normalises, the placeholders, and the working values it must reject.
 PLACEHOLDER_VALUE_MATRIX = (
@@ -1514,6 +1517,28 @@ def _shell_quote_end(line: str, start: int) -> int:
     return len(line)
 
 
+def _opens_comment(text: str, position: int) -> bool:
+    r"""Report whether the ``#`` at ``position`` opens a shell comment.
+
+    Bash opens a comment where a ``#`` begins a word — at the start of the text,
+    after unquoted whitespace, or after an unquoted metacharacter — because every
+    other ``#`` is part of the word it sits in (``$#``, ``a#b``, ``${v#x}``).
+
+    Args:
+        text: A logical shell line, or a function body.
+        position: The index of a ``#`` in ``text``.
+
+    Returns:
+        True when the rest of the line is prose the shell never runs.
+
+    """
+    return (
+        position == 0
+        or text[position - 1].isspace()
+        or text[position - 1] in _COMMENT_METACHARACTERS
+    )
+
+
 def _shell_code(line: str) -> str:
     r"""Blank the comment and the quoted spans of one logical shell line.
 
@@ -1521,7 +1546,9 @@ def _shell_code(line: str) -> str:
     the shell never runs; a quoted span is one argument, so a command word inside
     it is never executed. Both are replaced by spaces of the same width, keeping
     every surviving character at its original index so a caller can slice the
-    line as written at a match position.
+    line as written at a match position. A word starts at line start, after
+    whitespace and after one of the metacharacters ``; & | ( ) < >``, so a note
+    glued to a separator is prose too.
 
     Args:
         line: One logical command line, comment and quotes still attached.
@@ -1547,7 +1574,7 @@ def _shell_code(line: str) -> str:
         index += 1
     text = "".join(code)
     for position, character in enumerate(text):
-        if character == "#" and (position == 0 or text[position - 1].isspace()):
+        if character == "#" and _opens_comment(text, position):
             return text[:position]
     return text
 
@@ -1680,7 +1707,7 @@ def _function_body_end(text: str) -> int | None:
         if character in _QUOTE_CHARACTERS:
             index = _shell_quote_end(text, index)
             continue
-        if character == "#" and (index == 0 or text[index - 1].isspace()):
+        if character == "#" and _opens_comment(text, index):
             newline = text.find("\n", index + 1)
             if newline < 0:
                 return None
