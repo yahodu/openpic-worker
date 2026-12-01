@@ -4460,6 +4460,15 @@ class TestLockfileConsistencyGuard:
     the parent shell's errexit off, yet it is still refused: a missed masker ships
     a guard that cannot fail, where this false positive only asks a maintainer to
     rewrite the line, and the row in the matrix keeps that reading deliberate.
+    The word-start rule also decides where a function *body* ends, and that half
+    used to be pinned by nothing: ``cleanup_marker() {`` with ``printf 'x';#note }``
+    on its first line is valid shell, because the note's ``}`` is prose, yet a
+    reader that opens a comment only after whitespace closes the body inside the
+    note, judges ``printf 'x'`` as its last command and clears a handler that
+    really ends on ``exit 0``. Two masker rows — the ``printf 'x'`` and the
+    ``echo x`` spelling before the glued note — pin that fail-open end to end, and
+    the separate brace-index case pins the body's real closing brace, so a revert
+    to the whitespace-only opener reddens a row instead of shipping silently.
     """
 
     def test_the_guard_is_a_gating_job_on_pull_requests(self, repo_root: Path) -> None:
@@ -4875,6 +4884,24 @@ class TestLockfileConsistencyGuard:
             ),
             (
                 "set -euo pipefail\n",
+                "set -euo pipefail\ncleanup_marker() {\n"
+                "  printf 'x';#note }\n"
+                "  exit 0\n"
+                "}\n"
+                "trap 'cleanup_marker' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ncleanup_marker() {\n"
+                "  echo x;#note }\n"
+                "  exit 0\n"
+                "}\n"
+                "trap 'cleanup_marker' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
                 "set -euo pipefail\ntrap 'echo ${v#x}; exit 0' ERR\n",
                 "errexit-masker",
             ),
@@ -4942,6 +4969,8 @@ class TestLockfileConsistencyGuard:
             "errexit-trap-space-then-glued-comment-after-function-handler",
             "errexit-trap-glued-comment-alone",
             "errexit-trap-glued-comment-alone-after-function-handler",
+            "errexit-trap-glued-comment-hides-body-brace",
+            "errexit-trap-glued-comment-hides-echo-body-brace",
             "errexit-trap-expansion-hash-is-not-a-comment",
             "errexit-trap-word-hash-is-not-a-comment",
             "errexit-trap-positional-count-hash-is-not-a-comment",
@@ -4982,10 +5011,15 @@ class TestLockfileConsistencyGuard:
         function-handler twin are flagged because the phantom ``#note`` segment
         the split manufactures is dropped by the empty-code filter, so the masker
         is found by luck rather than by the comment rule — and they must stay
-        flagged once that rule is fixed. The last three must-stay rows forbid
-        reading every ``#`` as a comment: ``echo ${v#x}``, ``echo a#b`` and
-        ``echo $#`` all sit before the ``;``, so a ``#``-anywhere rule truncates
-        them there and never sees their ``exit 0``.
+        flagged once that rule is fixed. Two body rows pin the other caller: a
+        function whose first line glues the note to a ``;`` and hides a ``}`` in it
+        (``cleanup_marker() {``, ``printf 'x';#note }``, ``exit 0``, ``}``) is valid
+        shell that ends on ``exit 0``, so the body must be read to its real closing
+        brace and the ``trap 'cleanup_marker' ERR`` line refused — a whitespace-only
+        opener truncates the body at the note's brace and clears the handler. The
+        last three rows forbid reading every ``#`` as a comment: ``echo ${v#x}``,
+        ``echo a#b`` and ``echo $#`` all sit before the ``;``, so a ``#``-anywhere
+        rule truncates them there and never sees their ``exit 0``.
         """
         assert _REFERENCE_LOCK_GUARD.count(anchor) == 1, (
             f"the mutation anchor {anchor!r} must occur exactly once in the reference "
@@ -4998,6 +5032,28 @@ class TestLockfileConsistencyGuard:
         assert sorted(offenders) == [pin], (
             f"the mutation {mutation!r} must redden only the {pin!r} pin; "
             f"offending properties: {offenders}"
+        )
+
+    def test_a_glued_comment_hides_no_function_body_brace(self) -> None:
+        """The brace a glued comment carries is prose, so it closes no body.
+
+        ``cleanup_marker() {`` … ``printf 'x';#note }`` … ``}`` is valid shell: the
+        ``#`` begins a word after ``;``, so ``#note }`` is never run and the body
+        ends on the later line. A reader that opens a comment only at line start or
+        after whitespace stops at the ``}`` inside the note, judges ``printf 'x'``
+        as the body's last command, never reaches ``exit 0`` and clears the handler
+        — the fail-open the two ``errexit-trap-glued-comment-hides-body-brace``
+        masker rows above pin end to end. This case names the index instead, so the
+        failure says which brace the body was read to.
+        """
+        body = "{\n  printf 'x';#note }\n  exit 0\n}"
+        real_closer = body.rindex("}")
+
+        closing = _function_body_end(body)
+
+        assert closing == real_closer, (
+            "a '#' that starts a word opens a comment, so the '}' inside '#note }' "
+            f"closes nothing; the body closes at index {real_closer}, got {closing}"
         )
 
     @pytest.mark.parametrize(
