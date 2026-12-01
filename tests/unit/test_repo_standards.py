@@ -10336,7 +10336,7 @@ class TestPerNameMergeGate:
         expected = dict.fromkeys(PR_CHECKS_GATING_NAMES, ("COMPLETED", "SUCCESS"))
         assert verdicts == expected, (
             "on the measured Dependabot 'opened' head the surviving run of each name is "
-            "COMPLETED/SUCCESS and started four seconds after the cancelled duplicate, so "
+            "COMPLETED/SUCCESS and started after the cancelled duplicate, so "
             "§10.1's documented collapse must report SUCCESS for both names; a program "
             "that takes the earliest run reports the superseded CANCELLED one. "
             f"Got: {verdicts}"
