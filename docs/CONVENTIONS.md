@@ -718,6 +718,17 @@ ADR numbers live in `docs/adr/README.md`, a single table. The rules:
   ranges or `origin/main`; those stay review-time obligations.
 - **Citations of the webapp's records are qualified**: `openpic-webapp ADR-0318`,
   never a bare `ADR-0318`, because both repos have a number `0318`.
+- **A typo in an accepted record stays the owner's call, case by case.** The
+  prohibition stays absolute for a worker: a token-level typo is an edit of an
+  accepted record, not an exception. The record is immutable **in substance**,
+  so the owner may authorise a form-only edit for that one occurrence; the
+  closing sentence of `docs/adr/README.md` (*anything else is a superseding
+  ADR*) does not oblige a superseding record for a typo. A worker that finds a
+  typo does not edit the file: it publishes the exact diff and `sha256sum` on
+  the card, blocks with `kind="needs_input"` (§10.3 steps 2–3), and applies the
+  approved diff unchanged. Precedent: PR #155 deleted one stray token from
+  `ADR-0009` on the owner's one-time permission. A correction of fact stays a
+  dated amendment; every other change stays a superseding ADR.
 
 Reserved worker range: `0001`–`0999`. A record above `0999` needs a new range row.
 
