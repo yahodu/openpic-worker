@@ -1540,21 +1540,24 @@ def _opens_comment(text: str, position: int) -> bool:
 
 
 def _shell_code(line: str) -> str:
-    r"""Blank the comment and the quoted spans of one logical shell line.
+    r"""Return one logical shell line as the shell runs it, quotes and comments aside.
 
-    A ``#`` that starts a word opens a comment, so the rest of the line is prose
-    the shell never runs; a quoted span is one argument, so a command word inside
-    it is never executed. Both are replaced by spaces of the same width, keeping
-    every surviving character at its original index so a caller can slice the
-    line as written at a match position. A word starts at line start, after
-    whitespace and after one of the metacharacters ``; & | ( ) < >``, so a note
-    glued to a separator is prose too.
+    A ``#`` that starts a word opens a comment, so the shell never runs the rest of
+    the line: the returned text ends where that comment starts, and everything after
+    it is dropped. A quoted span is one argument, so a command word inside it is
+    never executed, and a backslash escapes the character after it; both are replaced
+    by spaces of the same width. A word starts at line start, after whitespace and
+    after one of the metacharacters ``; & | ( ) < >``, so a note glued to a separator
+    is prose too. Every position before the comment is preserved, so a caller can
+    slice the line as written at a match position, and ``len(result)`` is where that
+    comment starts.
 
     Args:
         line: One logical command line, comment and quotes still attached.
 
     Returns:
-        A line of the same width, with comments and quoted spans blanked.
+        The code the shell runs, cut at the first word-start comment, with quoted
+        spans and escaped characters blanked to spaces of the same width.
 
     """
     code = list(line)
@@ -10953,4 +10956,47 @@ class TestSpecLabelDiscipline:
         assert labels == expected, (
             "the spec labels must run from the first number this module may use, with no gap, "
             f"so the citation scheme stays readable; declared {labels}, expected {expected}"
+        )
+
+
+class TestShellCodeCommentTruncation:
+    """U21 — a word-start comment ends ``_shell_code``'s line instead of blanking to width.
+
+    ``_absorber_operator`` slices the original line at ``len(_shell_code(trailing))``
+    because that length is where the comment starts, so a rewrite that blanked a
+    comment to spaces of the same width would move the slice and change the verdict.
+    Only a quoted span keeps the line's width, because it is one argument.
+
+    The rows are characterization: they pass on the code they pin, so a future
+    "same-width comment" change reddens them instead of passing silently.
+    """
+
+    def test_a_word_start_comment_ends_the_returned_line(self) -> None:
+        """The comment and everything after it are dropped, not blanked."""
+        returned = _shell_code("exit 0;#note")
+
+        assert returned == "exit 0;", (
+            "a ``#`` at a word start must end the returned line, so ``len(result)`` is where "
+            f"the comment starts and a caller can slice the line there, got {returned!r}"
+        )
+
+    def test_a_quoted_span_is_blanked_to_spaces_of_the_same_width(self) -> None:
+        """A quoted span is one argument, so the line keeps its width."""
+        returned = _shell_code("echo '#x'")
+
+        assert returned == "echo     ", (
+            "a quoted span must be replaced by spaces of its own width, so the literal "
+            "space at index 4 still sits before four blank positions, got "
+            f"{returned!r}"
+        )
+
+    def test_a_comment_after_the_invocation_is_not_a_trailer(self) -> None:
+        """The comment ends the statement the trailer test reads, so the arm stays clean."""
+        command = "gitleaks git . --redact  # trailing note"
+        absorbed = _absorber_operator(command)
+
+        assert absorbed is None, (
+            "the flags before a trailing comment are the whole statement, because "
+            "``_shell_code`` stops at that comment; a same-width rewrite would make the "
+            f"comment itself look like a later command, got {absorbed!r}"
         )
