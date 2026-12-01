@@ -1,6 +1,6 @@
 # CI/CD
 
-Five workflows, one job each per concern. Everything is triggered by the
+Six workflows, one job each per concern. Everything is triggered by the
 branch model this repo runs on: `main` is the only long-lived branch, work
 lands there through a PR, and `main` is what deploys.
 
@@ -11,6 +11,7 @@ lands there through a PR, and `main` is what deploys.
 | `codeql.yml` | PR, push to `main`, weekly | yes (Security tab) | static analysis of the Python surface |
 | `security.yml` | PR, push to `main`, weekly, branch-protection changes | yes (dependency review) | dependency review on PRs, OpenSSF Scorecard |
 | `cd.yml` | push to `main`, manual | — | image build/scan/attest, Modal deploy, smoke test |
+| `pr-closure-notifier.yml` | PR closed | — | Discord embed on merge, or on a close without merging |
 
 ## Current state: the gates are live
 
@@ -65,8 +66,12 @@ probe finds a Python project.
   unconditionally and a real leak is still a fatal `FAILURE`; §9's "`gitleaks`
   scans every PR" is unchanged too.
 
-## Two settings that live outside the repo
+## Settings that live outside the repo
 
+- **`DISCORD_WEBHOOK_URL` is a repository secret**, and
+  `pr-closure-notifier.yml` posts one embed to it on every PR close. With it
+  unset the notifier job fails after the PR is already closed, so it blocks
+  nothing — but the channel goes quiet.
 - **CodeQL default setup is disabled** on this repository. It was enabled
   before these workflows existed, ran a second, untunable analysis, and
   failed on the empty tree. `codeql.yml` replaces it and is reviewable like
@@ -151,9 +156,14 @@ you turn on required checks.
 
 Not ported at all, and why:
 
-- **Discord notification workflows** (`pr_closure_notifier`,
-  `pr_related_notification_scheduler`, `production_deployment_monitor`) — they
-  track Vercel deployments for the web app. There is no Vercel here.
+- **The web app's remaining notification workflows**
+  (`pr_related_notification_scheduler`, `production_deployment_monitor`,
+  `production_deployment_failed_notification_scheduler`) — the two deployment
+  monitors track Vercel, and there is no Vercel here. The PR status digest
+  needs an external scheduler to dispatch its `pr-status-check` event, and the
+  web app's own scheduler stopped on 2026-10-01, so there is nothing in use to
+  port. Its `pr_closure_notifier` *is* ported, as
+  `pr-closure-notifier.yml` — see the workflow table above.
 - **`version_bump.yml`** (semantic-release) — the web app ships a library-ish
   artifact where versions matter to consumers. A worker is deployed, not
   depended on; the image is tagged by commit SHA, which is a precise enough
