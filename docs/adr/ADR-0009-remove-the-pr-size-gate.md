@@ -80,7 +80,7 @@ request is a comment on the pull request, not a red check.
   400 lines.
 - **Rejected because:** a warning-only job still publishes a check-run named
   `PR Checks / PR size`, so it stays a G3 gating name and §10.1 would keep
-  requiring a check whose verdict nobody acts on. A non-blocking variant al
+  requiring a check whose verdict nobody acts on. A non-blocking variant
   contradicts §10.1's rule that a gating name is never merely advisory; the
   repository already models that distinction with
   `Dependency audit (dev toolchain, non-blocking)`, which is deliberately not
