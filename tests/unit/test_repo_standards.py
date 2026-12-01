@@ -373,6 +373,20 @@ _CHECKSUM_FILE_ARM = (
 #: comment of its own, so the invocation stays alone on its line.
 _NOTE_ABOVE_SCAN_ARM = 'echo start\n# note\n"$RUNNER_TEMP/gitleaks" git . --redact --no-banner\n'
 
+#: The more-indented note arm: the note is written deeper than the body. YAML keeps
+#: a more-indented line literal, breaks included, so the invocation below it stands
+#: alone on its line; a reader that drops the line's indentation folds it into the
+#: paragraph and reads the scan as commented out.
+_DEEPER_NOTE_ABOVE_SCAN_ARM = (
+    'echo start\n    # note\n"$RUNNER_TEMP/gitleaks" git . --redact --no-banner\n'
+)
+
+#: The note-after-the-scan arm: a note at the body's own indentation below the
+#: invocation. A folded ``>`` body joins it to the scan's line as a trailing shell
+#: comment, and the scan keeps its exit status; a literal ``|`` body hands the shell
+#: the note as a comment of its own. Both styles run the scan, so both are legal.
+_NOTE_AFTER_SCAN_ARM = '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner\n# note\n'
+
 _COVERAGE_FLOOR_PERCENT = 90
 _LINE_LENGTH_LIMIT = 100
 _MINIMUM_REASON_WORDS = 2
@@ -1221,19 +1235,20 @@ def _job_environment(body: list[str]) -> dict[str, str]:
 def _fold_scalar_lines(lines: list[str]) -> str:
     r"""Join a folded ``>`` scalar's lines the way YAML folds them.
 
-    In a ``>`` block, consecutive non-empty lines are one paragraph and the engine
-    hands the shell one line with a single space between them, so a prefix written
-    on the line above an invocation still prefixes it. A blank line ends the
-    paragraph and the next one starts on a new line, so two paragraphs stay two
-    commands. A ``#`` line is scalar content there: the engine folds it into the
-    paragraph, ``# note command`` comments the command out, and ``_parse_step``
-    keeps the line as content for that reason. Only a literal ``|`` body's ``#``
-    line is a shell comment, and that body keeps its newlines instead of calling
-    this fold.
+    In a ``>`` block, consecutive non-empty lines at the body's content indent
+    (the first non-empty line's indent) are one paragraph and the engine hands
+    the shell one line with a single space between them, so a prefix written on
+    the line above an invocation still prefixes it. A more-indented line is
+    literal in YAML: it keeps its own line, with the indentation beyond the
+    content indent, and the next line starts a new paragraph. A blank line ends
+    the paragraph too. A ``#`` line is a shell comment in a literal ``|`` body
+    only: at the content indent of a ``>`` body it is scalar content, so
+    ``# note command`` comments the command out and ``_parse_step`` keeps it for
+    that reason.
 
     Args:
-        lines: The run body's physical lines, one entry per line, empty for a blank
-            line.
+        lines: The run body's physical lines, one entry per line with its
+            relative indent, empty for a blank line.
 
     Returns:
         The body after folding, paragraphs separated by a newline.
@@ -1241,13 +1256,23 @@ def _fold_scalar_lines(lines: list[str]) -> str:
     """
     paragraphs: list[str] = []
     current: list[str] = []
+    content_indent: int | None = None
     for line in lines:
-        if line:
-            current.append(line)
+        if not line.strip():
+            if current:
+                paragraphs.append(" ".join(current))
+                current = []
             continue
-        if current:
-            paragraphs.append(" ".join(current))
-            current = []
+        indent = len(line) - len(line.lstrip())
+        if content_indent is None:
+            content_indent = indent
+        if indent > content_indent:
+            if current:
+                paragraphs.append(" ".join(current))
+                current = []
+            paragraphs.append(line[content_indent:])
+            continue
+        current.append(line.strip())
     if current:
         paragraphs.append(" ".join(current))
     return "\n".join(paragraphs)
@@ -1280,7 +1305,7 @@ def _parse_step(position: int, lines: list[str]) -> _WorkflowStep:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             if mode == "run" and stripped and folded:
-                command_lines.append(stripped)
+                command_lines.append(line)
             elif mode == "run" and command_lines:
                 command_lines.append("")
             continue
@@ -1301,7 +1326,7 @@ def _parse_step(position: int, lines: list[str]) -> _WorkflowStep:
                 scalars[key] = value
             continue
         if mode == "run":
-            command_lines.append(stripped)
+            command_lines.append(line if folded else stripped)
         elif mode in blocks:
             blocks[mode].append(stripped)
     command = _fold_scalar_lines(command_lines) if folded else "\n".join(command_lines)
@@ -1684,7 +1709,9 @@ def _absorber_operator(command: str) -> str | None:
     if prefix:
         return prefix
     trailing = lines[last][invocation.end() :].strip()
-    return None if _INVOCATION_TRAILER.fullmatch(trailing) is not None else trailing
+    # ``_shell_code`` stops at a comment, so its length is where that comment starts.
+    statement = trailing[: len(_shell_code(trailing))].rstrip()
+    return None if _INVOCATION_TRAILER.fullmatch(statement) is not None else trailing
 
 
 def _unlicensed_arm_violations(step: _WorkflowStep) -> dict[str, str]:
@@ -5039,6 +5066,57 @@ class TestSecretScanClassifier:
         assert "echo start" in violations[_PIN_ABSORBER_TRAILER], (
             f"the detail must name the prefix it refused, 'echo start', got: "
             f"{violations[_PIN_ABSORBER_TRAILER]!r}"
+        )
+
+    def test_a_more_indented_note_line_stays_literal_so_the_scan_keeps_its_line(self) -> None:
+        """A note indented deeper than the body is not folded, so the arm is legal.
+
+        YAML folds only the lines written at the body's own indentation, so a
+        more-indented note line and both of its breaks stay literal: the engine
+        hands the shell ``echo start``, the note as a comment line of its own, and
+        then the invocation alone on its line. Bash exits 0 and the scan runs. A
+        reader that drops the line's indentation joins every line, comments the
+        scan out of its own reading and refuses a legal arm, which is this pin's
+        RED.
+        """
+        violations = _secret_scan_violations(_folded_scan_workflow(arm=_DEEPER_NOTE_ABOVE_SCAN_ARM))
+
+        assert _PIN_ABSORBER_TRAILER not in violations, (
+            "a more-indented note line is literal in a folded body, so the invocation "
+            "below it keeps a line of its own and the arm is legal; got: "
+            f"{violations.get(_PIN_ABSORBER_TRAILER)!r}"
+        )
+        assert _PIN_UNLICENSED_ARM_INVOCATION not in violations, (
+            "the invocation below the more-indented note must still be found, so the "
+            f"reading may not drop the arm to accept it; got: {violations}"
+        )
+
+    def test_a_note_after_the_scan_is_a_shell_comment_in_both_body_styles(self) -> None:
+        """A note below the scan cannot take its exit status, in either block style.
+
+        A ``>`` body folds the note onto the scan's line as a trailing shell
+        comment, and a comment cannot change the status the command before it
+        leaves behind, so the engine's string runs the scan and exits 0. The same
+        text as a ``|`` body hands the shell the note as a comment of its own. Both
+        styles run the scan, so both must read the same; the positional rule
+        refusing a folded trailing comment is this pin's RED.
+        """
+        folded = _secret_scan_violations(_folded_scan_workflow(arm=_NOTE_AFTER_SCAN_ARM))
+        literal = _secret_scan_violations(_synthetic_scan_workflow(arm=_NOTE_AFTER_SCAN_ARM))
+
+        assert _PIN_ABSORBER_TRAILER not in folded, (
+            "a note folded onto the scan's line is a shell comment, so the scan keeps "
+            f"the step's exit status and the arm is legal; got: "
+            f"{folded.get(_PIN_ABSORBER_TRAILER)!r}"
+        )
+        assert _PIN_ABSORBER_TRAILER not in literal, (
+            "the same note as a literal body is a shell comment of its own, which the "
+            f"arm accepts today, so this control must stay green; got: "
+            f"{literal.get(_PIN_ABSORBER_TRAILER)!r}"
+        )
+        assert set(folded) == set(literal), (
+            "one body must read the same whichever block style writes it; the folded "
+            f"body reported {sorted(folded)} and the literal body {sorted(literal)}"
         )
 
     def test_an_escaped_backslash_does_not_continue_the_line(self) -> None:
