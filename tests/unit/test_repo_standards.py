@@ -9685,8 +9685,8 @@ PR_CHECKS_WORKFLOW_NAME = "PR Checks"
 PR_CHECKS_GATING_NAMES = (LOCKFILE_GATING_NAME,)
 
 #: ``startedAt`` of the two ``Lockfile consistency`` check runs measured on PR #48
-#: head ``c508e36``: four seconds apart, so the order never depends on the
-#: tie-break. Both workflow runs behind them started in the same second,
+#: head ``c508e36``: the later run starts after the earlier one, so the order never
+#: depends on the tie-break. Both workflow runs behind them started in the same second,
 #: ``16:52:33Z``; PR #17 head ``0dbb5b5`` carries the same pattern at its own ids
 #: and instants (``05:47:38Z`` cancelled, ``05:47:42Z`` success).
 EARLIER_RUN_STARTED_AT = "2026-11-30T16:52:34Z"
@@ -9902,7 +9902,7 @@ def _measured_bot_rollup(*, latest: str) -> list[dict[str, object]]:
 
     Returns:
         The two measured entries of ``Lockfile consistency``: the superseded run
-        and, four seconds later, the run that survived.
+        and the run that started later and survived.
 
     """
     superseded = "SUCCESS" if latest == "CANCELLED" else "CANCELLED"
