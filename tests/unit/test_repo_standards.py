@@ -9684,11 +9684,13 @@ PR_CHECKS_WORKFLOW_NAME = "PR Checks"
 #: G3 spells it — the key G2's collapse must judge.
 PR_CHECKS_GATING_NAMES = (LOCKFILE_GATING_NAME,)
 
-#: ``startedAt`` of the two runs on the measured heads: eight seconds apart, so the
-#: order never depends on the tie-break. The ids are the measured ones from PR
-#: #48 head ``c508e36``; PR #17 head ``0dbb5b5`` carries the same pair.
-EARLIER_RUN_STARTED_AT = "2026-11-30T16:52:33Z"
-LATER_RUN_STARTED_AT = "2026-11-30T16:52:41Z"
+#: ``startedAt`` of the two ``Lockfile consistency`` check runs measured on PR #48
+#: head ``c508e36``: four seconds apart, so the order never depends on the
+#: tie-break. Both workflow runs behind them started in the same second,
+#: ``16:52:33Z``; PR #17 head ``0dbb5b5`` carries the same pattern at its own ids
+#: and instants (``05:47:38Z`` cancelled, ``05:47:42Z`` success).
+EARLIER_RUN_STARTED_AT = "2026-11-30T16:52:34Z"
+LATER_RUN_STARTED_AT = "2026-11-30T16:52:38Z"
 LOCKFILE_CANCELLED_RUN_ID = 142017892164
 LOCKFILE_SURVIVING_RUN_ID = 142017921509
 
@@ -9900,7 +9902,7 @@ def _measured_bot_rollup(*, latest: str) -> list[dict[str, object]]:
 
     Returns:
         The two measured entries of ``Lockfile consistency``: the superseded run
-        and, eight seconds later, the run that survived.
+        and, four seconds later, the run that survived.
 
     """
     superseded = "SUCCESS" if latest == "CANCELLED" else "CANCELLED"
@@ -10370,7 +10372,7 @@ class TestPerNameMergeGate:
 
         assert verdicts == {PR_CHECKS_GATING_NAMES[0]: ("COMPLETED", "SUCCESS")}, (
             "startedAt cannot order these two runs — both 'PR Checks' runs on PR #48 head "
-            "c508e36 started at 16:52:33Z — so the collapse must break the tie on the "
+            "c508e36 started in the same second — so the collapse must break the tie on the "
             "greater check-run id, which is the run that survived and succeeded. "
             f"Got: {verdicts}"
         )
