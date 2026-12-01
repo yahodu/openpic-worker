@@ -9677,26 +9677,19 @@ G2_BULLET_MARKER = "- **G2**"
 G3_BULLET_MARKER = "- **G3**"
 
 #: The workflow that fires on both ``opened`` and ``labeled``, so a bot PR spends
-#: two runs of the same names and ``cancel-in-progress`` kills the first.
+#: two runs of each job and ``cancel-in-progress`` kills the first.
 PR_CHECKS_WORKFLOW_NAME = "PR Checks"
 
-#: The two ``PR Checks`` jobs the cancelled run leaves ``COMPLETED/CANCELLED``.
-PR_SIZE_JOB_NAME = "PR size"
-
-#: Those two names as G3 spells them, the keys G2's collapse must judge.
-PR_CHECKS_GATING_NAMES = (
-    f"{PR_CHECKS_WORKFLOW_NAME} / {PR_SIZE_JOB_NAME}",
-    LOCKFILE_GATING_NAME,
-)
+#: The one ``PR Checks`` job that cancellation leaves ``COMPLETED/CANCELLED``, as
+#: G3 spells it — the key G2's collapse must judge.
+PR_CHECKS_GATING_NAMES = (LOCKFILE_GATING_NAME,)
 
 #: ``startedAt`` of the two runs on the measured heads: one second apart, so the
 #: order never depends on the tie-break. The ids are the measured ones from PR
 #: #48 head ``c508e36``; PR #17 head ``0dbb5b5`` carries the same pair.
 EARLIER_RUN_STARTED_AT = "2026-11-30T16:52:33Z"
 LATER_RUN_STARTED_AT = "2026-11-30T16:52:41Z"
-PR_SIZE_CANCELLED_RUN_ID = 142017891698
 LOCKFILE_CANCELLED_RUN_ID = 142017892164
-PR_SIZE_SURVIVING_RUN_ID = 142017922151
 LOCKFILE_SURVIVING_RUN_ID = 142017921509
 
 #: The two ``Detect project layout`` jobs share the bare job name and started in
@@ -9897,29 +9890,21 @@ def _measured_bot_rollup(*, latest: str) -> list[dict[str, object]]:
     """Return the measured two-runs-per-name rollup of a Dependabot ``opened`` head.
 
     ``.github/workflows/pr-checks.yml`` fires on ``opened`` and ``labeled``, and a
-    bot PR arrives already labelled, so two ``PR Checks`` runs start in the same
-    second; concurrency ``pr-checks-<n>`` with ``cancel-in-progress: true`` kills
-    the first mid-flight.
+    bot PR arrives already labelled, so two ``PR Checks`` runs of each job start in
+    the same second; concurrency ``pr-checks-<n>`` with ``cancel-in-progress: true``
+    kills the first mid-flight.
 
     Args:
-        latest: Conclusion of the later run of each name; the earlier run of the
+        latest: Conclusion of the later run of the name; the earlier run of the
             same name gets the opposite one.
 
     Returns:
-        The four measured entries: two of ``PR size`` and two of
-        ``Lockfile consistency``.
+        The two measured entries of ``Lockfile consistency``: the superseded run
+        and, one second later, the run that survived.
 
     """
     superseded = "SUCCESS" if latest == "CANCELLED" else "CANCELLED"
     runs = (
-        _CheckRun(
-            PR_CHECKS_WORKFLOW_NAME,
-            PR_SIZE_JOB_NAME,
-            "COMPLETED",
-            superseded,
-            EARLIER_RUN_STARTED_AT,
-            PR_SIZE_CANCELLED_RUN_ID,
-        ),
         _CheckRun(
             PR_CHECKS_WORKFLOW_NAME,
             LOCKFILE_JOB_NAME,
@@ -9927,14 +9912,6 @@ def _measured_bot_rollup(*, latest: str) -> list[dict[str, object]]:
             superseded,
             EARLIER_RUN_STARTED_AT,
             LOCKFILE_CANCELLED_RUN_ID,
-        ),
-        _CheckRun(
-            PR_CHECKS_WORKFLOW_NAME,
-            PR_SIZE_JOB_NAME,
-            "COMPLETED",
-            latest,
-            LATER_RUN_STARTED_AT,
-            PR_SIZE_SURVIVING_RUN_ID,
         ),
         _CheckRun(
             PR_CHECKS_WORKFLOW_NAME,
@@ -10109,7 +10086,10 @@ def _collapsed_verdicts(
 def _same_started_at_rollup(
     *, greater_id_conclusion: str, lesser_id_conclusion: str
 ) -> list[dict[str, object]]:
-    """Return the measured ``PR size`` pair whose two runs share one ``startedAt``.
+    """Return the measured run-id pair of one name under a shared ``startedAt``.
+
+    Two runs of one name can start in the same second, so ``startedAt`` cannot
+    order them and only the check-run id can.
 
     Args:
         greater_id_conclusion: Conclusion of the run with the greater check-run id.
@@ -10122,19 +10102,19 @@ def _same_started_at_rollup(
     runs = (
         _CheckRun(
             PR_CHECKS_WORKFLOW_NAME,
-            PR_SIZE_JOB_NAME,
+            LOCKFILE_JOB_NAME,
             "COMPLETED",
             lesser_id_conclusion,
             EARLIER_RUN_STARTED_AT,
-            PR_SIZE_CANCELLED_RUN_ID,
+            LOCKFILE_CANCELLED_RUN_ID,
         ),
         _CheckRun(
             PR_CHECKS_WORKFLOW_NAME,
-            PR_SIZE_JOB_NAME,
+            LOCKFILE_JOB_NAME,
             "COMPLETED",
             greater_id_conclusion,
             EARLIER_RUN_STARTED_AT,
-            PR_SIZE_SURVIVING_RUN_ID,
+            LOCKFILE_SURVIVING_RUN_ID,
         ),
     )
     return [run.rollup_entry() for run in runs]
@@ -10192,10 +10172,10 @@ class TestPerNameMergeGate:
     per-rollup-entry reading — "no entry in ``statusCheckRollup`` is
     ``CANCELLED``" — and every other pin stayed green. That reading cannot pass a
     Dependabot ``opened`` head: ``pr-checks.yml`` fires on ``opened`` and
-    ``labeled``, ``cancel-in-progress`` kills the first run, and its ``PR size``
-    and ``Lockfile consistency`` entries stay ``COMPLETED/CANCELLED`` beside the
-    surviving run's ``SUCCESS`` (measured on PR #48 head ``c508e36`` and PR #17
-    head ``0dbb5b5``).
+    ``labeled``, ``cancel-in-progress`` kills the first run, and its ``Lockfile
+    consistency`` entry stays ``COMPLETED/CANCELLED`` beside the surviving run's
+    ``SUCCESS`` (measured on PR #48 head ``c508e36`` and PR #17 head
+    ``0dbb5b5``).
 
     The document pins keep the collapse in the command block and the wording in
     the G2 bullet. The rule pins then apply the documented verdict to those
@@ -10243,8 +10223,9 @@ class TestPerNameMergeGate:
             "docs/CONVENTIONS.md §10.1 must keep a fenced merge-gate block whose G2 "
             "step collapses statusCheckRollup with group_by(...); without that collapse "
             "the gate is read per rollup entry, and a Dependabot 'opened' head always "
-            "carries a superseded COMPLETED/CANCELLED 'PR size' entry beside the "
-            "surviving run's SUCCESS, so a per-entry reading fails a green head"
+            "carries a superseded COMPLETED/CANCELLED 'Lockfile consistency' entry "
+            "beside the surviving run's SUCCESS, so a per-entry reading fails a green "
+            "head"
         )
         assert ".workflowName" in group and ".name" in group, (
             "G2's group_by must key each run on its workflow-qualified name "
@@ -10519,19 +10500,19 @@ class TestPerNameMergeGate:
         rollup = [
             _CheckRun(
                 PR_CHECKS_WORKFLOW_NAME,
-                PR_SIZE_JOB_NAME,
+                LOCKFILE_JOB_NAME,
                 "COMPLETED",
                 "CANCELLED",
                 EARLIER_RUN_STARTED_AT,
-                142017891698,
+                LOCKFILE_CANCELLED_RUN_ID,
             ).rollup_entry(),
             _CheckRun(
                 PR_CHECKS_WORKFLOW_NAME,
-                PR_SIZE_JOB_NAME,
+                LOCKFILE_JOB_NAME,
                 "COMPLETED",
                 "SUCCESS",
                 EARLIER_RUN_STARTED_AT,
-                142017922151,
+                LOCKFILE_SURVIVING_RUN_ID,
             ).rollup_entry(),
         ]
 
@@ -10548,19 +10529,19 @@ class TestPerNameMergeGate:
         rollup = [
             _CheckRun(
                 PR_CHECKS_WORKFLOW_NAME,
-                PR_SIZE_JOB_NAME,
+                LOCKFILE_JOB_NAME,
                 "COMPLETED",
                 "SUCCESS",
                 EARLIER_RUN_STARTED_AT,
-                142017891698,
+                LOCKFILE_CANCELLED_RUN_ID,
             ).rollup_entry(),
             _CheckRun(
                 PR_CHECKS_WORKFLOW_NAME,
-                PR_SIZE_JOB_NAME,
+                LOCKFILE_JOB_NAME,
                 "COMPLETED",
                 "CANCELLED",
                 EARLIER_RUN_STARTED_AT,
-                142017922151,
+                LOCKFILE_SURVIVING_RUN_ID,
             ).rollup_entry(),
         ]
 
