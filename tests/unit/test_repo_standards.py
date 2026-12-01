@@ -193,12 +193,12 @@ ABSENT_LOCKFILE_PATTERN = re.compile(r"(?:\[\s*!\s*-f\s+uv\.lock\s*\]|test\s+!\s
 #: match is anchored to command position on a comment- and quote-free copy of the
 #: logical line (``_errexit_disablers``), so prose that merely mentions the rule —
 #: a trailing comment, a quoted ``echo`` — does not redden the guard. A command
-#: position is the start of the line, one of ``;``, ``&``, ``|``, ``(``, ``{`` or
-#: ``!``, or a reserved word the shell reads as the start of a command (``if``,
-#: ``then``, ``elif``, ``else``, ``do``, ``while``, ``until``), so a disablement
-#: inside a branch or a loop body is seen too.
+#: position is the start of the line, one of ``;``, ``&``, ``|``, ``(``, ``)``,
+#: ``{`` or ``!``, or a reserved word the shell reads as the start of a command
+#: (``if``, ``then``, ``elif``, ``else``, ``do``, ``while``, ``until``), so a
+#: disablement inside a branch, a loop body or a ``case`` arm is seen too.
 ERREXIT_DISABLE_PATTERN = re.compile(
-    r"(?:^|[;&|({!]|\b(?:if|then|elif|else|do|while|until)\b)"
+    r"(?:^|[;&|({!)]|\b(?:if|then|elif|else|do|while|until)\b)"
     r"\s*set\s+\+(?:[a-z]*e[a-z]*|o\s+errexit)\b"
 )
 
@@ -225,6 +225,18 @@ FUNCTION_DEFINITION_PATTERN = re.compile(
 #: handler that ends on ``exit 0`` masks a failure however many commands precede
 #: it.
 HANDLER_COMMAND_SEPARATOR = re.compile(r"&&|\|\||;|\n")
+
+#: The tokens that close a shell construct without running a command of their own.
+#: A handler that ends on one of them returns the status of the construct the
+#: token closes, so the segment before it is the command that decides the status:
+#: ``if …; then exit 0; fi`` and ``{ rm -f x; exit 0; }`` mask, and judging ``fi``
+#: or ``}`` instead reads them as report-only.
+HANDLER_CLOSERS = frozenset({"fi", "done", "esac", ";;", "}"})
+
+#: A reserved word that opens a command without being one. The shell runs the
+#: command after it, so it is stripped before the status test
+#: (``then exit 0`` reports success just as ``exit 0`` does).
+HANDLER_RESERVED_PREFIX = re.compile(r"^(?:then|do|else|elif)\s+")
 
 #: The name comparison the guard must no longer decide on: it cannot see whether
 #: a ``pyproject.toml`` edit touched a dependency.
@@ -1603,13 +1615,105 @@ def _reports_success(command: str) -> bool:
     return ERREXIT_ZERO_STATUS_HANDLER.fullmatch(command) is not None
 
 
-def _zero_status_functions(logical: list[str]) -> set[str]:
-    """Return the functions whose last command reports success.
+def _expansion_end(text: str, start: int) -> int:
+    r"""Return the index just past the ``${…}`` expansion that opens at ``start``.
 
-    The body is accumulated across the logical lines until its closing brace, so
-    the one-line ``hexit() { exit 0; }`` and the four-line ``exit0() {`` … ``}``
-    hook are judged alike: only the last command the body runs decides the status
-    the trap returns.
+    Args:
+        text: The text that holds the expansion.
+        start: The index of the ``$`` that opens it.
+
+    Returns:
+        The index one past the brace that closes the expansion, or ``len(text)``
+        when it never closes.
+
+    """
+    depth = 0
+    index = start + 1
+    while index < len(text):
+        if text[index] == "{":
+            depth += 1
+        elif text[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return len(text)
+
+
+def _function_body_end(text: str) -> int | None:
+    r"""Return the index of the ``}`` that closes a function body, or ``None``.
+
+    A ``}`` that belongs to a ``${…}`` expansion, to a quoted span or to a ``#``
+    comment closes none of them, so a hook that reports an expansion
+    (``echo "cleaning ${TMPDIR}"``) is read to its real closing brace instead of
+    being truncated at the expansion, which would leave the body's last command
+    unjudged.
+
+    Args:
+        text: A function's body, from the opening ``{`` to the end of its line, or
+            further when the body closes on a later line.
+
+    Returns:
+        The index of the closing brace, or ``None`` when the text holds none.
+
+    """
+    index = 0
+    while index < len(text):
+        character = text[index]
+        if character == "\\":
+            index += 2
+            continue
+        if character in _QUOTE_CHARACTERS:
+            index = _shell_quote_end(text, index)
+            continue
+        if character == "#" and (index == 0 or text[index - 1].isspace()):
+            newline = text.find("\n", index + 1)
+            if newline < 0:
+                return None
+            index = newline + 1
+            continue
+        if character == "$" and text.startswith("${", index):
+            index = _expansion_end(text, index)
+            continue
+        if character == "}":
+            return index
+        index += 1
+    return None
+
+
+def _status_command(commands: list[str]) -> str:
+    r"""Return the command whose status a handler body returns.
+
+    The shell returns the status of the last command it runs, so a body that ends
+    on a closer (``fi``, ``done``, ``esac``, ``}``) is judged on the segment the
+    closer closes, and a reserved word that opens that segment (``then``, ``do``,
+    ``else``, ``elif``) is stripped before the status test.
+
+    Args:
+        commands: The handler's commands, in order, as ``_handler_commands``
+            returns them.
+
+    Returns:
+        The command that decides the status; empty when the body runs none.
+
+    """
+    pending = list(commands)
+    while pending and pending[-1] in HANDLER_CLOSERS:
+        pending.pop()
+    return HANDLER_RESERVED_PREFIX.sub("", pending[-1]).strip() if pending else ""
+
+
+def _zero_status_functions(logical: list[str]) -> set[str]:
+    r"""Return the functions whose last command reports success.
+
+    The body is accumulated across the logical lines until the brace that closes
+    it, so the one-line ``hexit() { exit 0; }`` and the four-line ``exit0() {`` …
+    ``}`` hook are judged alike: only the last command the body runs decides the
+    status the trap returns. The closing brace is found by
+    ``_function_body_end``, which ignores a ``}`` that belongs to a ``${…}``
+    expansion, a quoted span or a comment, so a body that reports an expansion
+    (``echo "cleaning ${TMPDIR}"``) is read whole instead of being truncated at
+    the expansion.
 
     Args:
         logical: The script's logical command lines.
@@ -1626,11 +1730,16 @@ def _zero_status_functions(logical: list[str]) -> set[str]:
         if definition is None:
             continue
         body = definition.group("body")
-        while "}" not in body and position < len(logical):
+        while True:
+            closing = _function_body_end(body)
+            if closing is not None:
+                body = body[:closing]
+                break
+            if position >= len(logical):
+                break
             body += "\n" + logical[position]
             position += 1
-        commands = _handler_commands(body.split("}", 1)[0])
-        if commands and _reports_success(commands[-1]):
+        if _reports_success(_status_command(_handler_commands(body))):
             names.add(definition.group("name"))
     return names
 
@@ -1669,7 +1778,7 @@ def _errexit_maskers(script: str) -> list[str]:
             continue
         handler = next((word for word in words[1:] if word != "--"), "")
         commands = _handler_commands(handler)
-        masks = (commands and _reports_success(commands[-1])) or handler in zero_status
+        masks = _reports_success(_status_command(commands)) or handler in zero_status
         if masks:
             maskers.append(line)
     return maskers
@@ -4256,8 +4365,19 @@ class TestLockfileConsistencyGuard:
     are blanked — command position including the reserved words the shell runs a
     command after (``then``, ``do``, ``if``, ``elif``, ``else``, ``while``,
     ``until``) and ``!``; a backslash-split ``set \\`` / ``+e`` is folded first and
-    is therefore refused rather than left as an accepted residual. Two shapes stay
-    out of scope by decision. A masking handler installed through a variable
+    is therefore refused rather than left as an accepted residual. Four shapes of
+    that judgement are pinned in their own right. A ``${…}`` expansion in a hook
+    body contributes a brace character, so a reader that stops at the first ``}``
+    judges the expansion instead of the body: the multi-line and the one-line hook
+    that end on ``exit 0`` are therefore refused, and a report-only hook that
+    carries an expansion stays green. A handler whose last separator-delimited
+    segment is a closer — ``… then exit 0; fi`` or ``{ rm -f x; exit 0; }`` — is
+    judged on the command the closer closes, not on the closer. A ``)`` closes a
+    ``case`` pattern and so opens a command position, which makes
+    ``case $x in a) set +e;; esac`` a disablement. And an unquoted
+    ``echo if set +e …`` stays refused on the fail-closed reading below, pinned by
+    its own row so a later relaxation is a decision rather than a slip. Two shapes
+    stay out of scope by decision. A masking handler installed through a variable
     (``trap "$H" ERR``) cannot be resolved without a shell, so it is not judged.
     And a ``set +e`` inside a command substitution (``x=$(set +e)``) cannot turn
     the parent shell's errexit off, yet it is still refused: a missed masker ships
@@ -4482,6 +4602,32 @@ class TestLockfileConsistencyGuard:
                 "set -euo pipefail\ntrap 'rm -f x; exit 0' ERR\n",
                 "errexit-masker",
             ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nexit0() {\n"
+                '  echo "cleaning ${TMPDIR}"\n'
+                "  exit 0\n"
+                "}\n"
+                "trap exit0 ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\n"
+                'hexit() { echo "cleaning ${TMPDIR}"; exit 0; }\n'
+                "trap hexit ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'if [ -n \"$X\" ]; then exit 0; fi' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap '{ rm -f x; exit 0; }' ERR\n",
+                "errexit-masker",
+            ),
             ("uv lock --check", "set +e\nuv lock --check", "errexit-disable"),
             ("uv lock --check", "set +eu\nuv lock --check", "errexit-disable"),
             ("uv lock --check", "set +o errexit\nuv lock --check", "errexit-disable"),
@@ -4505,6 +4651,16 @@ class TestLockfileConsistencyGuard:
             ),
             ("set -euo pipefail\n", "set -euo pipefail\n! set +e\n", "errexit-disable"),
             ("uv lock --check", "x=$(set +e)\nuv lock --check", "errexit-disable"),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ncase $x in a) set +e;; esac\n",
+                "errexit-disable",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\necho if set +e breaks the guard\n",
+                "errexit-disable",
+            ),
         ],
         ids=[
             "swallow-physical-or",
@@ -4515,6 +4671,10 @@ class TestLockfileConsistencyGuard:
             "errexit-trap-function-hook",
             "errexit-trap-multiline-function-hook",
             "errexit-trap-compound-handler",
+            "errexit-trap-multiline-hook-with-expansion",
+            "errexit-trap-one-line-hook-with-expansion",
+            "errexit-trap-if-fi-closer",
+            "errexit-trap-braced-list-closer",
             "errexit-disable-set-plus-e",
             "errexit-disable-set-plus-eu",
             "errexit-disable-set-plus-o-errexit",
@@ -4526,6 +4686,8 @@ class TestLockfileConsistencyGuard:
             "errexit-disable-in-if-position",
             "errexit-disable-after-bang",
             "errexit-disable-in-command-substitution",
+            "errexit-disable-in-case-position",
+            "errexit-disable-unquoted-prose-mention",
         ],
     )
     def test_a_mutated_guard_body_reddens_exactly_one_property(
@@ -4535,7 +4697,10 @@ class TestLockfileConsistencyGuard:
 
         The base is the shipped body's shape, so a row pins the command the job
         really runs; the anchor must occur exactly once in it, so a row cannot
-        silently edit a body it was not measured against.
+        silently edit a body it was not measured against. One row pins a refusal
+        the guard makes on purpose: unquoted prose carrying ``if … set +e`` is read
+        as a disablement, the same fail-closed reading the command-substitution
+        row states, so a later relaxation of that rule is a decision, not a slip.
         """
         assert _REFERENCE_LOCK_GUARD.count(anchor) == 1, (
             f"the mutation anchor {anchor!r} must occur exactly once in the reference "
@@ -4589,20 +4754,32 @@ class TestLockfileConsistencyGuard:
         )
 
     @pytest.mark.parametrize(
-        "handler",
-        ["echo failed", "echo failed; exit 1"],
-        ids=["reports-only", "reports-then-fails"],
+        ("anchor", "mutation"),
+        [
+            ("set -euo pipefail\n", "set -euo pipefail\ntrap 'echo failed' ERR\n"),
+            ("set -euo pipefail\n", "set -euo pipefail\ntrap 'echo failed; exit 1' ERR\n"),
+            (
+                "set -euo pipefail\n",
+                'set -euo pipefail\nreport() {\n  echo "failed ${1}"\n}\ntrap report ERR\n',
+            ),
+        ],
+        ids=[
+            "reports-only",
+            "reports-then-fails",
+            "reports-only-function-hook-with-expansion",
+        ],
     )
-    def test_a_reporting_err_handler_reddens_no_property(self, handler: str) -> None:
+    def test_a_reporting_err_handler_reddens_no_property(self, anchor: str, mutation: str) -> None:
         """A handler that only reports the failure masks nothing.
 
         The rule judges the status the handler ends on, so a handler that reports
         the failure — or reports it and then exits non-zero — must stay green;
         only a handler whose last command returns 0 turns a stale lock into a pass.
+        A function hook whose body carries a ``${…}`` expansion is the control for
+        the truncation defect: the expansion's ``}`` must not decide the judgement,
+        and the body still ends on a report, so this row stays green when the hook
+        that ends on ``exit 0`` goes red.
         """
-        anchor = "set -euo pipefail\n"
-        mutation = f"{anchor}trap '{handler}' ERR\n"
-
         assert _REFERENCE_LOCK_GUARD.count(anchor) == 1, (
             f"the mutation anchor {anchor!r} must occur exactly once in the reference "
             f"body, or the row does not measure what it names; the body is: "
@@ -4612,7 +4789,7 @@ class TestLockfileConsistencyGuard:
         offenders = _lockfile_guard_offenders(_REFERENCE_LOCK_GUARD.replace(anchor, mutation))
 
         assert offenders == {}, (
-            f"the handler {handler!r} reports the failure without masking it, so it must "
+            f"the handler {mutation!r} reports the failure without masking it, so it must "
             f"redden no property; offending properties: {offenders}"
         )
 
