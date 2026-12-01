@@ -555,9 +555,20 @@ worktree. The rule is authorised by a **merge**, never by a card completing.
 
 **One live writer per shared guard module.** At most one non-`done` card writes
 `tests/unit/test_repo_standards.py` at a time. A new card on that file is created
-with `parents=[<the live writer>]`, and each card uses its own worktree — never a
-shared path. The board graph is the serialisation, not prose in a card body
-(`ADR-0008`).
+with `parents=[<the live writer>]`; the board graph is the serialisation, not prose
+in a card body (`ADR-0008`). Two cards that write the file are never siblings, and
+each of them uses its own worktree — never a shared path.
+
+**Exception — a serialized merge/review card reuses the writer's worktree.** A card
+whose only job is to verify and land the branch a writer pushed may use that
+writer's worktree: git refuses to check out one branch in two worktrees
+(`fatal: '<branch>' is already used by worktree at '<path>'`), and the merge must
+land the tree the writer pushed. The exception holds only with all three of:
+`parents=[<the writer>]`; the same branch, at the head the writer reported; and an
+entry check — `git status --porcelain` empty and `HEAD` equal to that head, else the
+card stops and reports. A merge/review card that edits the file **is** a writer and
+does not qualify. Measured on PR #152 (`84dbaa0`): `t_8fe399a8` wrote and
+`t_33102b05` merged in `.worktrees/pr-size-drop` under a `parents` edge.
 
 ### 10.3 Protected agent-instruction files
 
