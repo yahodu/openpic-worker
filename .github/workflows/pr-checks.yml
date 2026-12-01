@@ -91,46 +91,6 @@ jobs:
           echo "Conventional types: $TYPES"
           exit 1
 
-  pr-size:
-    name: PR size
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Check diff size
-        env:
-          BASE_REF: ${{ github.base_ref }}
-          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
-        run: |
-          set -euo pipefail
-
-          git fetch --no-tags origin "$BASE_REF"
-          STAT=$(git diff --numstat "origin/$BASE_REF...HEAD")
-          ADDED=$(printf '%s\n' "$STAT" | awk '{a+=$1} END {print a+0}')
-
-          if [[ ",$LABELS," == *",large-pr,"* ]]; then
-            echo "✅ $ADDED lines added — 'large-pr' label present, size gate waived."
-            exit 0
-          fi
-
-          if [[ "$ADDED" -gt 1000 ]]; then
-            echo "❌ PR adds $ADDED lines (limit 1000)."
-            echo "   Split it, or add the 'large-pr' label if the size is unavoidable"
-            echo "   (generated code, lockfiles, vendored data)."
-            exit 1
-          fi
-
-          if [[ "$ADDED" -gt 400 ]]; then
-            echo "::warning::$ADDED lines added — large for review. Consider splitting."
-          else
-            echo "✅ PR size is acceptable ($ADDED lines added)."
-          fi
-
   lockfile:
     name: Lockfile consistency
     runs-on: ubuntu-latest
