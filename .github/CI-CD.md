@@ -70,8 +70,8 @@ probe finds a Python project.
 
 - **`DISCORD_WEBHOOK_URL` is a repository secret**, and
   `pr-closure-notifier.yml` posts one embed to it on every PR close. With it
-  unset the notifier job fails after the PR is already closed, so it blocks
-  nothing — but the channel goes quiet.
+  unset the step emits a `::notice::` naming the missing secret and exits 0, so
+  the close run stays green and the channel simply goes quiet.
 - **CodeQL default setup is disabled** on this repository. It was enabled
   before these workflows existed, ran a second, untunable analysis, and
   failed on the empty tree. `codeql.yml` replaces it and is reviewable like

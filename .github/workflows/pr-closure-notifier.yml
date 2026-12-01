@@ -38,6 +38,13 @@ jobs:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
           REPO: ${{ github.repository }}
         run: |
+          # An unprovisioned secret is a configuration gap, not a failed close:
+          # report it as an annotation and leave the run green.
+          if [ -z "${DISCORD_WEBHOOK_URL:-}" ]; then
+            echo "::notice::DISCORD_WEBHOOK_URL is not set — skipping the PR-close Discord notification."
+            exit 0
+          fi
+
           if [ "$MERGED" = "true" ]; then
             COLOR=5763719          # green
             HEADLINE="✅ Merged by ${MERGED_BY}"
@@ -72,6 +79,8 @@ jobs:
             }')
 
           curl -sS --fail \
+            --connect-timeout 5 \
+            --max-time 10 \
             -H "Content-Type: application/json" \
             -d "$PAYLOAD" \
             "$DISCORD_WEBHOOK_URL"
