@@ -9684,7 +9684,7 @@ PR_CHECKS_WORKFLOW_NAME = "PR Checks"
 #: G3 spells it — the key G2's collapse must judge.
 PR_CHECKS_GATING_NAMES = (LOCKFILE_GATING_NAME,)
 
-#: ``startedAt`` of the two runs on the measured heads: one second apart, so the
+#: ``startedAt`` of the two runs on the measured heads: eight seconds apart, so the
 #: order never depends on the tie-break. The ids are the measured ones from PR
 #: #48 head ``c508e36``; PR #17 head ``0dbb5b5`` carries the same pair.
 EARLIER_RUN_STARTED_AT = "2026-11-30T16:52:33Z"
@@ -9890,8 +9890,8 @@ def _measured_bot_rollup(*, latest: str) -> list[dict[str, object]]:
     """Return the measured two-runs-per-name rollup of a Dependabot ``opened`` head.
 
     ``.github/workflows/pr-checks.yml`` fires on ``opened`` and ``labeled``, and a
-    bot PR arrives already labelled, so two ``PR Checks`` runs of each job start in
-    the same second; concurrency ``pr-checks-<n>`` with ``cancel-in-progress: true``
+    bot PR arrives already labelled, so two ``PR Checks`` runs of each job start
+    seconds apart; concurrency ``pr-checks-<n>`` with ``cancel-in-progress: true``
     kills the first mid-flight.
 
     Args:
@@ -9900,7 +9900,7 @@ def _measured_bot_rollup(*, latest: str) -> list[dict[str, object]]:
 
     Returns:
         The two measured entries of ``Lockfile consistency``: the superseded run
-        and, one second later, the run that survived.
+        and, eight seconds later, the run that survived.
 
     """
     superseded = "SUCCESS" if latest == "CANCELLED" else "CANCELLED"
