@@ -1,0 +1,77 @@
+# Notify Discord when a PR closes — merged, or closed without merging.
+#
+# Ported from the web app repo's `pr_closure_notifier.yml` (OP-83 there), the
+# notification workflow that repository actually runs on every close, so both
+# repositories post to the same channel. `closed` is the whole trigger: GitHub
+# reports a merge as a close with `merged: true`, which is where the "merged"
+# headline comes from, and the web app sends nothing on `opened` to port.
+#
+# Read-only: the job holds no write scope and never checks out the head, so a
+# pull request from an untrusted branch cannot reach anything but the webhook.
+name: Notify Discord on PR Close
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: read
+
+jobs:
+  notify-discord:
+    name: Notify Discord
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Send Discord notification
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          MERGED: ${{ github.event.pull_request.merged }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_AUTHOR_AVATAR: ${{ github.event.pull_request.user.avatar_url }}
+          MERGED_BY: ${{ github.event.pull_request.merged_by.login }}
+          CLOSED_AT: ${{ github.event.pull_request.closed_at }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "$MERGED" = "true" ]; then
+            COLOR=5763719          # green
+            HEADLINE="✅ Merged by ${MERGED_BY}"
+          else
+            COLOR=15548997         # red
+            HEADLINE="🔴 Closed without merging"
+          fi
+
+          PAYLOAD=$(jq -n \
+            --arg title "#${PR_NUMBER} ${PR_TITLE}" \
+            --arg url "$PR_URL" \
+            --arg desc "$HEADLINE" \
+            --arg author "$PR_AUTHOR" \
+            --arg avatar "$PR_AUTHOR_AVATAR" \
+            --arg branch "\`${HEAD_REF}\` → \`${BASE_REF}\`" \
+            --arg repo "$REPO" \
+            --arg ts "$CLOSED_AT" \
+            --argjson color "$COLOR" \
+            '{
+              embeds: [{
+                title: ($title | .[0:250]),
+                url: $url,
+                description: $desc,
+                color: $color,
+                author: { name: $author, icon_url: $avatar },
+                fields: [
+                  { name: "Branch", value: $branch, inline: true }
+                ],
+                footer: { text: $repo },
+                timestamp: $ts
+              }]
+            }')
+
+          curl -sS --fail \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD" \
+            "$DISCORD_WEBHOOK_URL"
