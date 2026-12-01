@@ -452,6 +452,9 @@ _INLINE_COMMENT = re.compile(r"\s+#.*$")
 #: The characters YAML, dotenv and TOML use to quote a scalar; one matching pair
 #: may wrap it.
 _QUOTE_CHARACTERS = frozenset({'"', "'"})
+#: The unquoted characters besides whitespace that end a shell word, so a ``#``
+#: after one of them begins a word and opens a comment (bash 3.1.2 Comments).
+_COMMENT_METACHARACTERS = frozenset(";&|()<>")
 #: The values the two placeholder definitions must agree on: the shapes compose's
 #: env parser normalises, the placeholders, and the working values it must reject.
 PLACEHOLDER_VALUE_MATRIX = (
@@ -1514,6 +1517,28 @@ def _shell_quote_end(line: str, start: int) -> int:
     return len(line)
 
 
+def _opens_comment(text: str, position: int) -> bool:
+    r"""Report whether the ``#`` at ``position`` opens a shell comment.
+
+    Bash opens a comment where a ``#`` begins a word — at the start of the text,
+    after unquoted whitespace, or after an unquoted metacharacter — because every
+    other ``#`` is part of the word it sits in (``$#``, ``a#b``, ``${v#x}``).
+
+    Args:
+        text: A logical shell line, or a function body.
+        position: The index of a ``#`` in ``text``.
+
+    Returns:
+        True when the rest of the line is prose the shell never runs.
+
+    """
+    return (
+        position == 0
+        or text[position - 1].isspace()
+        or text[position - 1] in _COMMENT_METACHARACTERS
+    )
+
+
 def _shell_code(line: str) -> str:
     r"""Blank the comment and the quoted spans of one logical shell line.
 
@@ -1521,7 +1546,9 @@ def _shell_code(line: str) -> str:
     the shell never runs; a quoted span is one argument, so a command word inside
     it is never executed. Both are replaced by spaces of the same width, keeping
     every surviving character at its original index so a caller can slice the
-    line as written at a match position.
+    line as written at a match position. A word starts at line start, after
+    whitespace and after one of the metacharacters ``; & | ( ) < >``, so a note
+    glued to a separator is prose too.
 
     Args:
         line: One logical command line, comment and quotes still attached.
@@ -1547,7 +1574,7 @@ def _shell_code(line: str) -> str:
         index += 1
     text = "".join(code)
     for position, character in enumerate(text):
-        if character == "#" and (position == 0 or text[position - 1].isspace()):
+        if character == "#" and _opens_comment(text, position):
             return text[:position]
     return text
 
@@ -1680,7 +1707,7 @@ def _function_body_end(text: str) -> int | None:
         if character in _QUOTE_CHARACTERS:
             index = _shell_quote_end(text, index)
             continue
-        if character == "#" and (index == 0 or text[index - 1].isspace()):
+        if character == "#" and _opens_comment(text, index):
             newline = text.find("\n", index + 1)
             if newline < 0:
                 return None
@@ -4801,6 +4828,66 @@ class TestLockfileConsistencyGuard:
                 "set -euo pipefail\nexit0() {\n  exit 0\n}\ntrap 'exit0' ERR\n",
                 "errexit-masker",
             ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0;# note; exit 1' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0;#note; exit 1' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0 ;#note; exit 1' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0;#note && rm -f x' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0;#note || echo x' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nexit0() {\n  exit 0\n}\ntrap 'exit0;#note; exit 1' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nexit0() {\n  exit 0\n}\ntrap 'exit0 ;#note; exit 1' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0;#note' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nexit0() {\n  exit 0\n}\ntrap 'exit0;#note' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'echo ${v#x}; exit 0' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'echo a#b; exit 0' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'echo $#; exit 0' ERR\n",
+                "errexit-masker",
+            ),
         ],
         ids=[
             "swallow-physical-or",
@@ -4846,6 +4933,18 @@ class TestLockfileConsistencyGuard:
             "errexit-trap-comment-after-function-handler",
             "errexit-trap-semicolon-then-comment-after-function-handler",
             "errexit-trap-function-handler-quoted",
+            "errexit-trap-comment-glued-to-semicolon",
+            "errexit-trap-glued-comment-holds-semicolon",
+            "errexit-trap-space-then-glued-comment",
+            "errexit-trap-glued-comment-holds-and-and",
+            "errexit-trap-glued-comment-holds-or-or",
+            "errexit-trap-glued-comment-after-function-handler",
+            "errexit-trap-space-then-glued-comment-after-function-handler",
+            "errexit-trap-glued-comment-alone",
+            "errexit-trap-glued-comment-alone-after-function-handler",
+            "errexit-trap-expansion-hash-is-not-a-comment",
+            "errexit-trap-word-hash-is-not-a-comment",
+            "errexit-trap-positional-count-hash-is-not-a-comment",
         ],
     )
     def test_a_mutated_guard_body_reddens_exactly_one_property(
@@ -4871,6 +4970,22 @@ class TestLockfileConsistencyGuard:
         segment boundary — and a comment after a function-name handler still names
         that function, so both families are refused exactly as their comment-free
         spellings are.
+
+        The comment-opener rule is bash's, which is positional: a ``#`` opens a
+        comment where it begins a word — at line start, after whitespace, or after
+        a metacharacter (``;``, ``&``, ``|``, ``(``, ``)``, ``<``, ``>``) — so a
+        note glued to the separator masks exactly as the spaced spelling does.
+        Seven rows pin that family: ``;# note``, the glued ``;#note``, a space
+        before the ``;#note``, the same note before ``&&`` and before ``||``, and
+        both glued spellings after a function-name handler. Two must-stay rows are
+        green today only by accident — ``trap 'exit 0;#note' ERR`` and its
+        function-handler twin are flagged because the phantom ``#note`` segment
+        the split manufactures is dropped by the empty-code filter, so the masker
+        is found by luck rather than by the comment rule — and they must stay
+        flagged once that rule is fixed. The last three must-stay rows forbid
+        reading every ``#`` as a comment: ``echo ${v#x}``, ``echo a#b`` and
+        ``echo $#`` all sit before the ``;``, so a ``#``-anywhere rule truncates
+        them there and never sees their ``exit 0``.
         """
         assert _REFERENCE_LOCK_GUARD.count(anchor) == 1, (
             f"the mutation anchor {anchor!r} must occur exactly once in the reference "
