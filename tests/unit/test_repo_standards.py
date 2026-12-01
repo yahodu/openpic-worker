@@ -16,6 +16,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import os
 import re
 import shlex
 import shutil
@@ -11197,3 +11198,859 @@ class TestSerializedWorktreeException:
             "writer paragraph now names each writer's own worktree and the exception carves "
             f"out a serialized merge/review card only. §10.2 as written: {section}"
         )
+
+
+# --- PR-close notifier (PR #162) ----------------------------------------------
+
+#: The workflow that posts one Discord embed when a pull request closes.
+PR_NOTIFIER_WORKFLOW = f"{WORKFLOWS_DIRECTORY}/pr-closure-notifier.yml"
+
+#: The one step that builds the embed and calls the webhook.
+PR_NOTIFIER_STEP_NAME = "Send Discord notification"
+
+#: The repository secret the step consumes. It is read through the step's ``env:``
+#: map and never inlined, so the URL itself never appears in the workflow text.
+PR_NOTIFIER_WEBHOOK_VARIABLE = "DISCORD_WEBHOOK_URL"
+
+#: The step-level value that reads the repository secret.
+PR_NOTIFIER_WEBHOOK_EXPRESSION = f"${{{{ secrets.{PR_NOTIFIER_WEBHOOK_VARIABLE} }}}}"
+
+#: The only pull-request action the notifier may trigger on.
+PR_NOTIFIER_CLOSE_TYPE = "closed"
+
+#: The workflow annotation a skipped post must emit.
+PR_NOTIFIER_NOTICE = "::notice::"
+
+#: The only scopes the workflow may hold: it reads the repository and nothing else.
+PR_NOTIFIER_PERMISSIONS = {"contents": "read"}
+
+#: The job's own bound. The job-level ``timeout-minutes`` caps the step but not a
+#: stalled connection inside it, so the invocation carries a bound of its own.
+_CURL_TIMEOUT = re.compile(r"--(?:max-time|connect-timeout)\s+\S+")
+
+#: The emptiness test an unconfigured-secret guard must run before the call:
+#: ``[ -z "$DISCORD_WEBHOOK_URL" ]``, ``[[ -z "${DISCORD_WEBHOOK_URL:-}" ]]``,
+#: ``test -z "$DISCORD_WEBHOOK_URL"`` or ``[ "$DISCORD_WEBHOOK_URL" = "" ]``.
+_SECRET_EMPTY_TEST = re.compile(
+    r"(?:\[\[?|\btest)\s+-z\s+\"?\s*\$\{?DISCORD_WEBHOOK_URL(?::-)?\}?"
+    r"|\[\[?\s+\"?\s*\$\{?DISCORD_WEBHOOK_URL(?::-)?\}?\"?\s*=\s*(?:\"\"|'')"
+)
+
+#: The pull-request context the step reads, so a replay exercises the shipped body
+#: and not an empty environment. A test overrides only the secret it judges.
+_PR_NOTIFIER_ENVIRONMENT = {
+    "MERGED": "true",
+    "PR_TITLE": "Pin the PR-close notifier",
+    "PR_URL": "https://github.com/yahodu/openpic-worker/pull/1",
+    "PR_NUMBER": "1",
+    "PR_AUTHOR": "writer",
+    "PR_AUTHOR_AVATAR": "https://avatars.example/1.png",
+    "MERGED_BY": "reviewer",
+    "CLOSED_AT": "2026-12-01T00:00:00Z",
+    "HEAD_REF": "ci/pr-closure-notifier-pins",
+    "BASE_REF": "main",
+    "REPO": "yahodu/openpic-worker",
+}
+
+#: How long a replayed step body may run before the pin calls it hung.
+_PR_NOTIFIER_TIMEOUT_SECONDS = 30
+
+#: The trigger is one event with one action filter, and nothing else.
+_PIN_PR_TRIGGER = "pr-notifier-trigger"
+#: The document-root permission map is not exactly ``contents: read``.
+_PIN_PR_PERMISSIONS = "pr-notifier-permissions"
+#: A job or step declares a scope the workflow must not hold.
+_PIN_PR_PERMISSIONS_WIDENED = "pr-notifier-permissions-widened"
+#: A ``run:`` body interpolates a ``${{ … }}`` expression instead of an env value.
+_PIN_PR_RUN_EXPRESSION = "pr-notifier-run-expression"
+#: The job has no positive ``timeout-minutes`` bound.
+_PIN_PR_TIMEOUT_MISSING = "pr-notifier-timeout-missing"
+#: The webhook secret is not one step-level ``${{ secrets.… }}`` value.
+_PIN_PR_WEBHOOK_NOT_STEP_LEVEL = "pr-notifier-secret-not-step-level"
+#: No step carries the posting step's name.
+_PIN_PR_STEP_MISSING = "pr-notifier-step-missing"
+#: Nothing tests the secret for emptiness before the call.
+_PIN_PR_GUARD_MISSING = "pr-notifier-guard-missing"
+#: Nothing announces the missing secret before the call.
+_PIN_PR_NOTICE_MISSING = "pr-notifier-notice-missing"
+#: The empty-secret branch does not exit 0 before the call.
+_PIN_PR_EXIT_ZERO_MISSING = "pr-notifier-exit-zero-missing"
+#: The step never calls curl at all.
+_PIN_PR_CURL_MISSING = "pr-notifier-curl-missing"
+#: The webhook call carries no connect or overall timeout.
+_PIN_PR_CURL_UNBOUNDED = "pr-notifier-curl-unbounded"
+#: A shipped workflow is absent from the CI/CD document's file table.
+_PIN_DOC_WORKFLOW_UNLISTED = "ci-cd-workflow-unlisted"
+
+
+def _workflow_event_types(text: str) -> frozenset[str]:
+    """Return the ``types:`` filter a workflow's ``pull_request`` trigger carries.
+
+    ``_workflow_events`` reads only the event keys, so it cannot see the action
+    filter one level below them: a notifier that fires on every pull-request
+    action reads as the same one-event trigger. Both the flow form
+    (``types: [closed]``) and the block list are read, and the value names are
+    returned exactly as written.
+
+    Args:
+        text: Workflow YAML as written.
+
+    Returns:
+        The action names, empty when the ``pull_request`` trigger filters none.
+
+    """
+    inside_on = False
+    event_indent: int | None = None
+    event: str | None = None
+    list_indent: int | None = None
+    values: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 0:
+            inside_on = stripped == "on:"
+            event_indent = None
+            event = None
+            list_indent = None
+            continue
+        if not inside_on:
+            continue
+        if list_indent is not None and indent > list_indent:
+            if stripped.startswith("- "):
+                values.append(stripped[2:].strip().strip("\"'"))
+            continue
+        match = _WORKFLOW_KEY.match(stripped)
+        if match is None:
+            continue
+        key = str(match.group("key"))
+        if event_indent is None:
+            event_indent = indent
+        if indent == event_indent:
+            event = key
+            list_indent = None
+            continue
+        if event != "pull_request" or key != "types":
+            continue
+        inline = _strip_inline_comment(match.group("value")).strip()
+        if inline:
+            return frozenset(re.findall(r"[A-Za-z_][A-Za-z0-9_-]*", inline))
+        list_indent = indent
+    return frozenset(values)
+
+
+def _workflow_permissions(text: str) -> dict[str, str]:
+    """Return the document-root ``permissions:`` map of a workflow file.
+
+    Args:
+        text: Workflow YAML as written.
+
+    Returns:
+        The scope-to-access mapping; empty when the file declares none.
+
+    """
+    permissions: dict[str, str] = {}
+    inside = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if len(line) - len(line.lstrip()) == 0:
+            inside = stripped == "permissions:"
+            continue
+        if not inside:
+            continue
+        match = _WORKFLOW_KEY.match(stripped)
+        if match is None:
+            continue
+        permissions[str(match.group("key"))] = _unquote_scalar(
+            _strip_inline_comment(match.group("value")).strip()
+        )
+    return permissions
+
+
+def _nested_permission_entries(text: str) -> list[str]:
+    """Return every scope a job- or step-level ``permissions:`` block declares.
+
+    A nested block replaces the document-root map for that job or step, so it is
+    the only place a workflow can hold a scope the root does not grant.
+
+    Args:
+        text: Workflow YAML as written.
+
+    Returns:
+        One ``scope: access`` entry per declared nested scope, in file order.
+
+    """
+    entries: list[str] = []
+    collecting: int | None = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if collecting is not None:
+            if indent > collecting:
+                match = _WORKFLOW_KEY.match(stripped)
+                if match is not None:
+                    value = _unquote_scalar(_strip_inline_comment(match.group("value")).strip())
+                    entries.append(f"{match.group('key')}: {value}")
+                continue
+            collecting = None
+        if indent > 0 and stripped == "permissions:":
+            collecting = indent
+    return entries
+
+
+def _logical_shell_lines(run: str) -> list[str]:
+    """Join a ``run:`` body into the logical lines the shell executes.
+
+    A trailing backslash continues a command onto the next physical line, so a
+    multi-line ``curl`` is one logical line and a bound written on a continuation
+    still belongs to the invocation.
+
+    Args:
+        run: The step's ``run:`` body as written, comments already removed.
+
+    Returns:
+        One entry per logical line, stripped, in file order.
+
+    """
+    logical: list[str] = []
+    current = ""
+    for line in run.splitlines():
+        stripped = line.rstrip()
+        if stripped.endswith("\\"):
+            current += f"{stripped[:-1]} "
+            continue
+        logical.append(f"{current}{stripped}".strip())
+        current = ""
+    if current.strip():
+        logical.append(current.strip())
+    return logical
+
+
+def _curl_lines(run: str) -> list[str]:
+    """Return the logical lines that invoke ``curl``.
+
+    Args:
+        run: The step's ``run:`` body as written.
+
+    Returns:
+        Each logical line whose command is ``curl``, in file order.
+
+    """
+    return [line for line in _logical_shell_lines(run) if line.startswith("curl ")]
+
+
+def _pr_notifier_step(text: str) -> tuple[list[str], _WorkflowStep] | None:
+    """Return the job block and the step that posts the Discord embed.
+
+    The step is found by the name the contract gives it, so renaming the job or
+    its id does not move the pin onto a line the contract never named.
+
+    Args:
+        text: Workflow YAML as written.
+
+    Returns:
+        The owning job's raw lines and the parsed step, or ``None`` when no step
+        carries that name.
+
+    """
+    for block in _workflow_job_blocks(text).values():
+        steps = _workflow_steps(block)
+        if steps is None:
+            continue
+        for step in steps:
+            if step.name == PR_NOTIFIER_STEP_NAME:
+                return block, step
+    return None
+
+
+def _require_pr_notifier_step(text: str) -> tuple[list[str], _WorkflowStep]:
+    """Return the posting step, failing loudly when the workflow has none.
+
+    Args:
+        text: Workflow YAML as written.
+
+    Returns:
+        The owning job's raw lines and the parsed step.
+
+    """
+    resolved = _pr_notifier_step(text)
+    assert resolved is not None, (
+        f"{PR_NOTIFIER_WORKFLOW} must declare a '{PR_NOTIFIER_STEP_NAME}' step: the "
+        "workflow exists to post one embed when a pull request closes"
+    )
+    return resolved
+
+
+def _unconfigured_secret_violations(run: str) -> dict[str, str]:
+    """Report a step body that hands an empty webhook URL straight to ``curl``.
+
+    The contract is: test the secret for emptiness before the call, emit a
+    ``::notice::`` naming the missing secret, and leave with status 0 instead of
+    calling ``curl``. Run 46614993997 measured the shipped behaviour — ``curl:
+    option : blank argument where content is expected``, exit 2 — so an
+    unprovisioned secret reddens one check on every PR close.
+
+    Args:
+        run: The posting step's ``run:`` body as written.
+
+    Returns:
+        Violation code to detail; empty when the guard is in place.
+
+    """
+    invocations = _curl_lines(run)
+    if not invocations:
+        return {
+            _PIN_PR_CURL_MISSING: (
+                f"the '{PR_NOTIFIER_STEP_NAME}' step must call curl to post the embed; "
+                "no logical line of its run body invokes it"
+            )
+        }
+    before = _logical_shell_lines(run)[: _logical_shell_lines(run).index(invocations[0])]
+    violations: dict[str, str] = {}
+    if not any(_SECRET_EMPTY_TEST.search(line) for line in before):
+        violations[_PIN_PR_GUARD_MISSING] = (
+            f"the step must test {PR_NOTIFIER_WEBHOOK_VARIABLE} for emptiness before it "
+            "calls curl, otherwise an unconfigured secret reaches curl as an empty URL and "
+            "the step "
+            "fails after the pull request has already closed (run 46614993997: 'curl: "
+            f"option : blank argument where content is expected', exit 2); body:\n{run}"
+        )
+    if not any(
+        PR_NOTIFIER_NOTICE in line and PR_NOTIFIER_WEBHOOK_VARIABLE in line for line in before
+    ):
+        violations[_PIN_PR_NOTICE_MISSING] = (
+            f"the step must emit a '{PR_NOTIFIER_NOTICE}' annotation naming "
+            f"{PR_NOTIFIER_WEBHOOK_VARIABLE} before it calls curl, so a skipped post is visible in "
+            f"the run summary instead of silent; body:\n{run}"
+        )
+    if not any(re.search(r"\bexit\s+0\b", line) for line in before):
+        violations[_PIN_PR_EXIT_ZERO_MISSING] = (
+            "the unconfigured-secret branch must leave with status 0 before the call, "
+            "because a missing webhook is a configuration gap and must not redden the "
+            f"close of an unrelated pull request; body:\n{run}"
+        )
+    return violations
+
+
+def _curl_bound_violations(run: str) -> dict[str, str]:
+    """Report a webhook call that carries no connect or overall timeout.
+
+    Args:
+        run: The posting step's ``run:`` body as written.
+
+    Returns:
+        Violation code to detail; empty when the call is bounded.
+
+    """
+    invocations = _curl_lines(run)
+    if not invocations:
+        return {
+            _PIN_PR_CURL_MISSING: (
+                f"the '{PR_NOTIFIER_STEP_NAME}' step must call curl to post the embed; "
+                "no logical line of its run body invokes it"
+            )
+        }
+    if any(_CURL_TIMEOUT.search(line) for line in invocations):
+        return {}
+    return {
+        _PIN_PR_CURL_UNBOUNDED: (
+            "the webhook call must carry '--max-time' and/or '--connect-timeout', "
+            "otherwise the only bound is the job's timeout-minutes and a stalled "
+            f"connection holds the runner for the whole job budget; invocations: {invocations}"
+        )
+    }
+
+
+def _pr_closure_notifier_violations(text: str) -> dict[str, str]:
+    """Report every way a workflow breaks the PR-close notifier contract.
+
+    The contract is the shipped workflow plus the two findings routed to this
+    card: the notifier runs on ``pull_request: [closed]`` only, holds read-only
+    permissions, passes every context through the step ``env:`` map, keeps a job
+    timeout, reads the webhook secret at step level, stays quiet with status 0
+    when the secret is unconfigured, and bounds its own call.
+
+    Args:
+        text: Workflow YAML as written, so a synthetic or mutated copy can be
+            checked too.
+
+    Returns:
+        Violation code to detail; empty when every pin holds.
+
+    """
+    violations: dict[str, str] = {}
+    events = _workflow_events(text)
+    types = _workflow_event_types(text)
+    if events != frozenset({"pull_request"}) or types != frozenset({PR_NOTIFIER_CLOSE_TYPE}):
+        violations[_PIN_PR_TRIGGER] = (
+            "the notifier must run on 'pull_request' with 'types: [closed]' and on no "
+            f"other event or action, got events={sorted(events)} types={sorted(types)}: a "
+            "wider trigger posts for heads that never closed, and the workflow carries no "
+            "checkout that an untrusted head could reach"
+        )
+    permissions = _workflow_permissions(text)
+    if permissions != PR_NOTIFIER_PERMISSIONS:
+        violations[_PIN_PR_PERMISSIONS] = (
+            "the document-root permissions must be exactly "
+            f"{PR_NOTIFIER_PERMISSIONS}, got {permissions}"
+        )
+    widened = [entry for entry in _nested_permission_entries(text) if entry != "contents: read"]
+    if widened:
+        violations[_PIN_PR_PERMISSIONS_WIDENED] = (
+            "no job or step may declare a scope the workflow must not hold, because the "
+            f"job only posts an embed; job/step scopes: {widened}"
+        )
+    for command in _workflow_commands(text):
+        if "${{" in command:
+            violations[_PIN_PR_RUN_EXPRESSION] = (
+                "no '${{ … }}' expression may appear in a run: body: every context is "
+                "passed through the step env: map, so the shell never interpolates an "
+                f"unquoted value; offending body:\n{command}"
+            )
+            break
+    resolved = _pr_notifier_step(text)
+    if resolved is None:
+        violations[_PIN_PR_STEP_MISSING] = (
+            f"the workflow must keep a step named '{PR_NOTIFIER_STEP_NAME}': it is the one "
+            "step that posts the embed"
+        )
+        return violations
+    block, step = resolved
+    timeout = _job_scalar(block, "timeout-minutes")
+    if timeout is None or not timeout.isdigit() or int(timeout) <= 0:
+        violations[_PIN_PR_TIMEOUT_MISSING] = (
+            "the job must keep a positive 'timeout-minutes' bound, otherwise a stalled "
+            f"step holds a runner for the default six hours; got {timeout!r}"
+        )
+    secret = step.environment.get(PR_NOTIFIER_WEBHOOK_VARIABLE)
+    if secret != PR_NOTIFIER_WEBHOOK_EXPRESSION:
+        violations[_PIN_PR_WEBHOOK_NOT_STEP_LEVEL] = (
+            f"the step's env: map must pass {PR_NOTIFIER_WEBHOOK_VARIABLE} as "
+            f"{PR_NOTIFIER_WEBHOOK_EXPRESSION!r}, never as an inline or job-level value, "
+            f"got {secret!r}"
+        )
+    violations.update(_unconfigured_secret_violations(step.run))
+    violations.update(_curl_bound_violations(step.run))
+    return violations
+
+
+def _documented_workflow_names(document: str) -> set[str]:
+    """Return the workflow file names the CI/CD document's file table lists.
+
+    Only the table is read: the document also names a workflow in prose, and a
+    prose mention is not a row. The table is the census the count sentence above
+    it describes, so a row is what makes a workflow documented.
+
+    Args:
+        document: The ``.github/CI-CD.md`` text as written.
+
+    Returns:
+        The backticked file names in the table's first column; empty when the
+        document carries no table.
+
+    """
+    names: set[str] = set()
+    lines = document.splitlines()
+    start = next(
+        (index for index, line in enumerate(lines) if line.strip().startswith("| Workflow")),
+        None,
+    )
+    if start is None:
+        return names
+    for line in lines[start + 1 :]:
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            break
+        first_cell = stripped.split("|")[1]
+        match = re.search(r"`([^`]+)`", first_cell)
+        if match is not None:
+            names.add(match.group(1))
+    return names
+
+
+def _ci_cd_workflow_table_violations(
+    document: str, workflow_files: Collection[str]
+) -> dict[str, str]:
+    """Report each shipped workflow the CI/CD document's file table omits.
+
+    The table is the document's only census of the workflows it describes, and the
+    sentence above it counts them. A seventh workflow that lands without a row
+    leaves both wrong with no failure, so the list is checked against the
+    directory itself.
+
+    Args:
+        document: The ``.github/CI-CD.md`` text as written.
+        workflow_files: The file names the workflows directory holds.
+
+    Returns:
+        Violation code to detail; empty when every file is listed.
+
+    """
+    documented = _documented_workflow_names(document)
+    missing = sorted(name for name in workflow_files if name not in documented)
+    if not missing:
+        return {}
+    return {
+        _PIN_DOC_WORKFLOW_UNLISTED: (
+            f"{CI_CD_DOCUMENT}'s workflow table must list every file under "
+            f"{WORKFLOWS_DIRECTORY} by name, or its own count drifts silently when a "
+            f"workflow lands; unlisted: {', '.join(missing)} (table lists "
+            f"{sorted(documented)})"
+        )
+    }
+
+
+def _write_curl_stub(directory: Path) -> None:
+    """Write a fake ``curl`` that records its arguments instead of posting.
+
+    Args:
+        directory: Directory to place the executable in, prepended to ``PATH``.
+
+    """
+    stub = directory / "curl"
+    stub.write_text(
+        '#!/usr/bin/env bash\nprintf \'%s\\n\' "$@" > "${CURL_LOG:?}"\n',
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+
+
+def _run_pr_notifier_step(
+    step: _WorkflowStep,
+    tmp_path: Path,
+    environment: Mapping[str, str],
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    """Execute a step's body under bash with a stub ``curl`` on ``PATH``.
+
+    The body is the shipped one, so the replay measures the behaviour the runner
+    would give it; only ``curl`` is replaced, because the pin never reaches the
+    network.
+
+    Args:
+        step: The parsed posting step.
+        tmp_path: Directory for the stub and its argument log.
+        environment: Variables the step reads, layered over the pull-request
+            context in ``_PR_NOTIFIER_ENVIRONMENT``.
+
+    Returns:
+        The completed process, and the stub's recorded arguments — empty when the
+        body never invoked ``curl``.
+
+    """
+    binary_directory = tmp_path / "bin"
+    binary_directory.mkdir()
+    _write_curl_stub(binary_directory)
+    curl_log = tmp_path / "curl.log"
+    bash = shutil.which("bash")
+    assert bash is not None, "bash must be installed to replay the notifier step"
+    run_environment = dict(os.environ)
+    run_environment.update(_PR_NOTIFIER_ENVIRONMENT)
+    run_environment.update(environment)
+    run_environment["PATH"] = os.pathsep.join(
+        (str(binary_directory), run_environment.get("PATH", ""))
+    )
+    run_environment["CURL_LOG"] = str(curl_log)
+    result = subprocess.run(
+        [bash, "-c", step.run],
+        env=run_environment,
+        capture_output=True,
+        text=True,
+        timeout=_PR_NOTIFIER_TIMEOUT_SECONDS,
+        check=False,
+    )
+    recorded = curl_log.read_text(encoding="utf-8") if curl_log.is_file() else ""
+    return result, recorded
+
+
+class TestPrClosureNotifierWorkflow:
+    """U23 — the PR-close notifier posts one embed, and stays quiet when unconfigured.
+
+    PR #162 shipped ``.github/workflows/pr-closure-notifier.yml`` as a port of the
+    web app's notifier and pinned nothing: every other shipped workflow has a spec
+    class here, this one had none. Its close run then failed — the repository
+    secret ``DISCORD_WEBHOOK_URL`` is unprovisioned, so the body handed ``curl``
+    an empty URL and the step exited 2 with ``curl: option : blank argument where
+    content is expected``.
+
+    The first group pins the shape the port must keep (trigger, permissions, env
+    indirection, job timeout, step-level secret, a complete CI/CD table) and reads
+    the shipped file. The second group pins the two findings from PR #162's own
+    close, and those specs are the RED half of this card: the step must guard an
+    empty secret with a ``::notice::`` and exit 0 without calling curl, and the
+    call must carry its own timeout. Each violation code has a negative control
+    that feeds a mutated copy of the text, so the reader cannot pass by returning
+    nothing.
+
+    """
+
+    def test_the_trigger_is_pull_request_closed_and_nothing_else(self, repo_root: Path) -> None:
+        """One event, one action filter: ``pull_request`` with ``types: [closed]``."""
+        violations = _pr_closure_notifier_violations(_read(repo_root, PR_NOTIFIER_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_PR_TRIGGER)
+
+    def test_a_second_trigger_event_is_reported(self, repo_root: Path) -> None:
+        """An added ``push:`` trigger must be refused, not read as the same one event."""
+        text = _mutate_workflow(
+            _read(repo_root, PR_NOTIFIER_WORKFLOW),
+            "    types: [closed]\n",
+            "    types: [closed]\n  push:\n",
+        )
+
+        violations = _pr_closure_notifier_violations(text)
+
+        assert _PIN_PR_TRIGGER in violations, (
+            f"a workflow that also fires on push must report {_PIN_PR_TRIGGER}, got: {violations}"
+        )
+
+    @pytest.mark.parametrize(
+        "types",
+        ["[opened]", "[opened, synchronize, reopened]", "[closed, reopened]"],
+    )
+    def test_a_wider_action_filter_is_reported(self, repo_root: Path, types: str) -> None:
+        """``_workflow_events`` cannot see ``types:``, so the filter is pinned on its own."""
+        text = _mutate_workflow(
+            _read(repo_root, PR_NOTIFIER_WORKFLOW), "    types: [closed]\n", f"    types: {types}\n"
+        )
+
+        violations = _pr_closure_notifier_violations(text)
+
+        assert _PIN_PR_TRIGGER in violations, (
+            f"types: {types} must report {_PIN_PR_TRIGGER}: only the close action may "
+            f"post the embed, got: {violations}"
+        )
+
+    def test_the_permissions_are_contents_read_only(self, repo_root: Path) -> None:
+        """The document-root map is exactly ``contents: read``."""
+        violations = _pr_closure_notifier_violations(_read(repo_root, PR_NOTIFIER_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_PR_PERMISSIONS)
+
+    def test_a_job_level_write_scope_is_reported(self, repo_root: Path) -> None:
+        """A scope declared below the root replaces the read-only map."""
+        text = _mutate_workflow(
+            _read(repo_root, PR_NOTIFIER_WORKFLOW),
+            "    timeout-minutes: 5\n",
+            "    permissions:\n      pull-requests: write\n    timeout-minutes: 5\n",
+        )
+
+        violations = _pr_closure_notifier_violations(text)
+
+        assert _PIN_PR_PERMISSIONS_WIDENED in violations, (
+            "a job-level pull-requests: write must report "
+            f"{_PIN_PR_PERMISSIONS_WIDENED}, got: {violations}"
+        )
+        assert "pull-requests: write" in violations[_PIN_PR_PERMISSIONS_WIDENED], (
+            "the detail must name the scope it refused, got: "
+            f"{violations[_PIN_PR_PERMISSIONS_WIDENED]!r}"
+        )
+
+    def test_no_expression_appears_in_a_run_body(self, repo_root: Path) -> None:
+        """Every context reaches the shell through the step ``env:`` map."""
+        violations = _pr_closure_notifier_violations(_read(repo_root, PR_NOTIFIER_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_PR_RUN_EXPRESSION)
+
+    def test_an_expression_in_a_run_body_is_reported(self, repo_root: Path) -> None:
+        """An interpolated ``${{ … }}`` in the body must be refused."""
+        text = _mutate_workflow(
+            _read(repo_root, PR_NOTIFIER_WORKFLOW),
+            '            -d "$PAYLOAD" \\\n',
+            '            -d "$PAYLOAD" "${{ github.server_url }}" \\\n',
+        )
+
+        violations = _pr_closure_notifier_violations(text)
+
+        assert _PIN_PR_RUN_EXPRESSION in violations, (
+            "an expression interpolated into the run body must report "
+            f"{_PIN_PR_RUN_EXPRESSION}, got: {violations}"
+        )
+
+    def test_the_job_keeps_a_timeout_bound(self, repo_root: Path) -> None:
+        """The posting job keeps a positive ``timeout-minutes``."""
+        violations = _pr_closure_notifier_violations(_read(repo_root, PR_NOTIFIER_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_PR_TIMEOUT_MISSING)
+
+    def test_a_job_without_a_timeout_is_reported(self, repo_root: Path) -> None:
+        """A job that drops the bound holds a runner for the default six hours."""
+        text = _mutate_workflow(
+            _read(repo_root, PR_NOTIFIER_WORKFLOW), "    timeout-minutes: 5\n", "\n"
+        )
+
+        violations = _pr_closure_notifier_violations(text)
+
+        assert _PIN_PR_TIMEOUT_MISSING in violations, (
+            f"a job without timeout-minutes must report {_PIN_PR_TIMEOUT_MISSING}, "
+            f"got: {violations}"
+        )
+
+    def test_the_webhook_secret_is_read_at_step_level(self, repo_root: Path) -> None:
+        """The step env entry is one ``${{ secrets.DISCORD_WEBHOOK_URL }}`` value."""
+        violations = _pr_closure_notifier_violations(_read(repo_root, PR_NOTIFIER_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_PR_STEP_MISSING, _PIN_PR_WEBHOOK_NOT_STEP_LEVEL)
+
+    def test_an_inlined_webhook_secret_is_reported(self, repo_root: Path) -> None:
+        """A literal webhook URL in the env map must be refused."""
+        text = _mutate_workflow(
+            _read(repo_root, PR_NOTIFIER_WORKFLOW),
+            f"          {PR_NOTIFIER_WEBHOOK_VARIABLE}: {PR_NOTIFIER_WEBHOOK_EXPRESSION}\n",
+            f"          {PR_NOTIFIER_WEBHOOK_VARIABLE}: https://discord.com/api/webhooks/1/token\n",
+        )
+
+        violations = _pr_closure_notifier_violations(text)
+
+        assert _PIN_PR_WEBHOOK_NOT_STEP_LEVEL in violations, (
+            "an inlined webhook URL must report "
+            f"{_PIN_PR_WEBHOOK_NOT_STEP_LEVEL}, got: {violations}"
+        )
+
+    def test_the_ci_cd_table_lists_every_shipped_workflow(self, repo_root: Path) -> None:
+        """The document's file table names every ``*.yml`` under the workflows directory."""
+        files = _shipped_workflow_files(repo_root)
+        violations = _ci_cd_workflow_table_violations(_read(repo_root, CI_CD_DOCUMENT), files)
+
+        _assert_no_violations(violations, _PIN_DOC_WORKFLOW_UNLISTED)
+
+    def test_a_workflow_missing_from_the_ci_cd_table_is_named(self, repo_root: Path) -> None:
+        """Dropping the notifier's row must redden and name the unlisted file."""
+        row = (
+            "| `pr-closure-notifier.yml` | PR closed | — | Discord embed on merge, or on a "
+            "close without merging |\n"
+        )
+        document = _mutate_workflow(_read(repo_root, CI_CD_DOCUMENT), row, "")
+
+        violations = _ci_cd_workflow_table_violations(document, _shipped_workflow_files(repo_root))
+
+        assert _PIN_DOC_WORKFLOW_UNLISTED in violations, (
+            "a table that omits pr-closure-notifier.yml must report "
+            f"{_PIN_DOC_WORKFLOW_UNLISTED}, got: {violations}"
+        )
+        assert "pr-closure-notifier.yml" in violations[_PIN_DOC_WORKFLOW_UNLISTED], (
+            "the detail must name the unlisted file, got: "
+            f"{violations[_PIN_DOC_WORKFLOW_UNLISTED]!r}"
+        )
+
+    def test_a_complete_ci_cd_table_reports_nothing(self, repo_root: Path) -> None:
+        """The shipped table over the shipped files is the accepted calibration."""
+        violations = _ci_cd_workflow_table_violations(
+            _read(repo_root, CI_CD_DOCUMENT), _shipped_workflow_files(repo_root)
+        )
+
+        assert violations == {}, f"the shipped table lists every workflow, got: {violations}"
+
+    def test_the_step_guards_an_unconfigured_secret_before_the_call(self, repo_root: Path) -> None:
+        """The body must test the secret for emptiness before it calls curl.
+
+        Run 46614993997 is the measurement: the shipped body passed the empty
+        secret to ``curl`` and the step exited 2.
+        """
+        violations = _pr_closure_notifier_violations(_read(repo_root, PR_NOTIFIER_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_PR_STEP_MISSING, _PIN_PR_GUARD_MISSING)
+
+    def test_the_step_announces_the_missing_secret(self, repo_root: Path) -> None:
+        """A skipped post must emit a ``::notice::`` naming the secret."""
+        violations = _pr_closure_notifier_violations(_read(repo_root, PR_NOTIFIER_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_PR_STEP_MISSING, _PIN_PR_NOTICE_MISSING)
+
+    def test_the_step_exits_zero_when_the_secret_is_missing(self, repo_root: Path) -> None:
+        """The empty-secret branch must leave with status 0 before the call."""
+        violations = _pr_closure_notifier_violations(_read(repo_root, PR_NOTIFIER_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_PR_STEP_MISSING, _PIN_PR_EXIT_ZERO_MISSING)
+
+    def test_an_empty_secret_exits_zero_without_posting(
+        self, repo_root: Path, tmp_path: Path
+    ) -> None:
+        """The shipped body, replayed with an empty secret, must not reach curl."""
+        _, step = _require_pr_notifier_step(_read(repo_root, PR_NOTIFIER_WORKFLOW))
+
+        result, recorded = _run_pr_notifier_step(
+            step, tmp_path, {PR_NOTIFIER_WEBHOOK_VARIABLE: "", "MERGED": "false"}
+        )
+
+        assert recorded == "", (
+            "an unconfigured secret must skip the post instead of calling curl with an "
+            f"empty URL (run 46614993997 failed that way); curl was called with: {recorded!r}"
+        )
+        assert result.returncode == 0, (
+            "a missing webhook is a configuration gap, so the step must exit 0 and leave "
+            f"the close of an unrelated pull request green; exit={result.returncode}\n"
+            f"STDOUT:\n{_tail(result.stdout)}\nSTDERR:\n{_tail(result.stderr)}"
+        )
+        assert (
+            PR_NOTIFIER_NOTICE in result.stdout and PR_NOTIFIER_WEBHOOK_VARIABLE in result.stdout
+        ), (
+            "the skipped post must be visible as a '::notice::' annotation naming "
+            f"{PR_NOTIFIER_WEBHOOK_VARIABLE}, got:\n{_tail(result.stdout)}"
+        )
+
+    def test_a_configured_secret_still_posts_the_embed(
+        self, repo_root: Path, tmp_path: Path
+    ) -> None:
+        """The guard must not swallow the configured arm: curl still gets the URL."""
+        _, step = _require_pr_notifier_step(_read(repo_root, PR_NOTIFIER_WORKFLOW))
+        url = "https://discord.example/api/webhooks/1/token"
+
+        result, recorded = _run_pr_notifier_step(
+            step, tmp_path, {PR_NOTIFIER_WEBHOOK_VARIABLE: url, "MERGED": "true"}
+        )
+
+        assert result.returncode == 0, (
+            "a configured secret must still post the embed and exit 0; "
+            f"exit={result.returncode}\nSTDOUT:\n{_tail(result.stdout)}\n"
+            f"STDERR:\n{_tail(result.stderr)}"
+        )
+        assert recorded.splitlines() == [*recorded.splitlines()[:-1], url], (
+            f"the webhook call must receive the URL from the environment, got: {recorded!r}"
+        )
+        assert "--fail" in recorded.splitlines(), (
+            "the posted call must keep '--fail', so an HTTP error status fails the step "
+            f"instead of passing silently; curl received: {recorded!r}"
+        )
+
+    def test_the_webhook_call_is_bounded(self, repo_root: Path) -> None:
+        """The curl invocation carries ``--max-time`` and/or ``--connect-timeout``."""
+        violations = _pr_closure_notifier_violations(_read(repo_root, PR_NOTIFIER_WORKFLOW))
+
+        _assert_no_violations(violations, _PIN_PR_CURL_MISSING, _PIN_PR_CURL_UNBOUNDED)
+
+    def test_a_workflow_without_the_posting_step_is_reported(self, repo_root: Path) -> None:
+        """A renamed step must redden the pin instead of passing it silently."""
+        text = _mutate_workflow(
+            _read(repo_root, PR_NOTIFIER_WORKFLOW),
+            f"      - name: {PR_NOTIFIER_STEP_NAME}\n",
+            "      - name: Post the embed\n",
+        )
+
+        violations = _pr_closure_notifier_violations(text)
+
+        assert _PIN_PR_STEP_MISSING in violations, (
+            f"a workflow with no '{PR_NOTIFIER_STEP_NAME}' step must report "
+            f"{_PIN_PR_STEP_MISSING}, got: {violations}"
+        )
+
+
+def _shipped_workflow_files(repo_root: Path) -> list[str]:
+    """Return the file names the workflows directory holds.
+
+    Args:
+        repo_root: Repository root.
+
+    Returns:
+        Every ``*.yml``/``*.yaml`` file name, sorted, so a table gap is reported
+        in a stable order.
+
+    """
+    directory = repo_root / WORKFLOWS_DIRECTORY
+    files = sorted(path.name for path in [*directory.glob("*.yml"), *directory.glob("*.yaml")])
+    assert files, f"{WORKFLOWS_DIRECTORY} must hold at least one workflow file"
+    return files
