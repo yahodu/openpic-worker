@@ -4801,6 +4801,66 @@ class TestLockfileConsistencyGuard:
                 "set -euo pipefail\nexit0() {\n  exit 0\n}\ntrap 'exit0' ERR\n",
                 "errexit-masker",
             ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0;# note; exit 1' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0;#note; exit 1' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0 ;#note; exit 1' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0;#note && rm -f x' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0;#note || echo x' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nexit0() {\n  exit 0\n}\ntrap 'exit0;#note; exit 1' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nexit0() {\n  exit 0\n}\ntrap 'exit0 ;#note; exit 1' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'exit 0;#note' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\nexit0() {\n  exit 0\n}\ntrap 'exit0;#note' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'echo ${v#x}; exit 0' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'echo a#b; exit 0' ERR\n",
+                "errexit-masker",
+            ),
+            (
+                "set -euo pipefail\n",
+                "set -euo pipefail\ntrap 'echo $#; exit 0' ERR\n",
+                "errexit-masker",
+            ),
         ],
         ids=[
             "swallow-physical-or",
@@ -4846,6 +4906,18 @@ class TestLockfileConsistencyGuard:
             "errexit-trap-comment-after-function-handler",
             "errexit-trap-semicolon-then-comment-after-function-handler",
             "errexit-trap-function-handler-quoted",
+            "errexit-trap-comment-glued-to-semicolon",
+            "errexit-trap-glued-comment-holds-semicolon",
+            "errexit-trap-space-then-glued-comment",
+            "errexit-trap-glued-comment-holds-and-and",
+            "errexit-trap-glued-comment-holds-or-or",
+            "errexit-trap-glued-comment-after-function-handler",
+            "errexit-trap-space-then-glued-comment-after-function-handler",
+            "errexit-trap-glued-comment-alone",
+            "errexit-trap-glued-comment-alone-after-function-handler",
+            "errexit-trap-expansion-hash-is-not-a-comment",
+            "errexit-trap-word-hash-is-not-a-comment",
+            "errexit-trap-positional-count-hash-is-not-a-comment",
         ],
     )
     def test_a_mutated_guard_body_reddens_exactly_one_property(
@@ -4871,6 +4943,22 @@ class TestLockfileConsistencyGuard:
         segment boundary — and a comment after a function-name handler still names
         that function, so both families are refused exactly as their comment-free
         spellings are.
+
+        The comment-opener rule is bash's, which is positional: a ``#`` opens a
+        comment where it begins a word — at line start, after whitespace, or after
+        a metacharacter (``;``, ``&``, ``|``, ``(``, ``)``, ``<``, ``>``) — so a
+        note glued to the separator masks exactly as the spaced spelling does.
+        Seven rows pin that family: ``;# note``, the glued ``;#note``, a space
+        before the ``;#note``, the same note before ``&&`` and before ``||``, and
+        both glued spellings after a function-name handler. Two must-stay rows are
+        green today only by accident — ``trap 'exit 0;#note' ERR`` and its
+        function-handler twin are flagged because the phantom ``#note`` segment
+        the split manufactures is dropped by the empty-code filter, so the masker
+        is found by luck rather than by the comment rule — and they must stay
+        flagged once that rule is fixed. The last three must-stay rows forbid
+        reading every ``#`` as a comment: ``echo ${v#x}``, ``echo a#b`` and
+        ``echo $#`` all sit before the ``;``, so a ``#``-anywhere rule truncates
+        them there and never sees their ``exit 0``.
         """
         assert _REFERENCE_LOCK_GUARD.count(anchor) == 1, (
             f"the mutation anchor {anchor!r} must occur exactly once in the reference "
