@@ -10983,3 +10983,217 @@ class TestShellCodeCommentTruncation:
             "``_shell_code`` stops at that comment; a same-width rewrite would make the "
             f"comment itself look like a later command, got {absorbed!r}"
         )
+
+
+#: The heading that opens conventions §10.2; the next level-3 heading closes it.
+_SECTION_10_2_HEADING_PREFIX = "### 10.2 "
+
+#: The lead of the writer paragraph, which still sends every writer to its own tree.
+_WRITER_PARAGRAPH_LEAD = "**One live writer per shared guard module.**"
+
+#: The lead of the exception paragraph PR #154 added, as the document words it.
+_EXCEPTION_PARAGRAPH_LEAD = (
+    "**Exception — a serialized merge/review card reuses the writer's worktree.**"
+)
+
+#: The sentence that keeps a card that edits the file out of the carve-out.
+_EXCEPTION_DISQUALIFIER = (
+    "A merge/review card that edits the file **is** a writer and does not qualify."
+)
+
+#: The sentence that still serialises two cards writing the same guard module.
+_WRITER_NEVER_SIBLINGS = "Two cards that write the file are never siblings"
+
+#: The clause the writer paragraph ends on: every writer takes its own worktree.
+_WRITER_PARAGRAPH_ENDING = "never a shared path."
+
+#: The writer-only worktree clause §10.2 retired, in any dash spelling, so it stays out.
+_RETIRED_WRITER_CLAUSE = re.compile(
+    r", and each card uses its own worktree\s*[-\u2013\u2014]\s*never a shared path\."
+)
+
+
+def _section_10_2(text: str) -> str:
+    """Return the body of conventions §10.2, from its heading to the next level-3 one.
+
+    Args:
+        text: ``docs/CONVENTIONS.md`` as written.
+
+    Returns:
+        The section's lines, still hand-wrapped; empty when the heading is missing, so a
+        missing section and a drifted sentence read as different failures.
+
+    """
+    collected: list[str] = []
+    collecting = False
+    for line in text.splitlines():
+        if line.startswith(_SECTION_10_2_HEADING_PREFIX):
+            collecting = True
+            continue
+        if collecting and line.startswith("### "):
+            break
+        if collecting:
+            collected.append(line)
+    return "\n".join(collected)
+
+
+def _prose_block(text: str) -> str:
+    """Return ``text`` with its hand-wrapping collapsed to single spaces.
+
+    The document is wrapped near 80 columns, so a raw multi-line pin reddens on an
+    innocent re-flow; collapsing keeps the pin on the words that are the contract.
+
+    Args:
+        text: A slice of the document.
+
+    Returns:
+        The slice as one line, with every run of whitespace reduced to one space.
+
+    """
+    return " ".join(text.split())
+
+
+def _normalised_paragraph(text: str, lead: str) -> str:
+    """Return the paragraph that opens with ``lead``, collapsed to a single line.
+
+    Args:
+        text: A slice of the document.
+        lead: The exact opening of the wanted paragraph.
+
+    Returns:
+        The paragraph's collapsed text; empty when no line opens with ``lead``, so a
+        deleted lead reads as the whole paragraph being gone.
+
+    """
+    collected: list[str] = []
+    collecting = False
+    for line in text.splitlines():
+        if not collecting:
+            collecting = line.strip().startswith(lead)
+            if collecting:
+                collected.append(line)
+            continue
+        if not line.strip():
+            break
+        collected.append(line)
+    return _prose_block("\n".join(collected))
+
+
+def _paragraph_10_2(repo_root: Path, lead: str) -> str:
+    """Return one paragraph of conventions §10.2, collapsed to a single line.
+
+    Args:
+        repo_root: Repository root.
+        lead: The exact opening of the wanted paragraph.
+
+    Returns:
+        The paragraph as written, with its hand-wrapping collapsed.
+
+    """
+    return _normalised_paragraph(_section_10_2(_read(repo_root, CONVENTIONS_DOCUMENT)), lead)
+
+
+class TestSerializedWorktreeException:
+    """U22 — §10.2 keeps the serialized-worktree exception and its three conditions.
+
+    PR #154 (squash ``aeebdda``) let a serialized merge/review card reuse the writer's
+    worktree, because git refuses to check one branch out in two worktrees and the merge
+    must land the tree the writer pushed. It is a narrow carve-out from the writer rule,
+    and the writer paragraph keeps its own-worktree clause for every other card.
+
+    Nothing pinned that prose. §10.1 G3 reads this document through ``_gating_names``
+    only, so dropping one of the three conditions, the disqualifier or the lead left
+    every guard green. Each sentence is asserted on its own here, inside the paragraph
+    that must carry it, so a partial deletion reddens the sentence it removed.
+
+    The comparison is whitespace-normalised on purpose: the document is hand-wrapped near
+    80 columns, so a raw multi-line pin would redden on a re-flow that keeps the rule.
+    The retired writer-only clause is pinned as absent, so restoring it fails even though
+    the writer paragraph still ends on the same three words.
+
+    """
+
+    def test_the_exception_lead_opens_its_own_paragraph(self, repo_root: Path) -> None:
+        """§10.2 still carries the exception under its own paragraph lead."""
+        section = _prose_block(_section_10_2(_read(repo_root, CONVENTIONS_DOCUMENT)))
+
+        assert _EXCEPTION_PARAGRAPH_LEAD in section, (
+            "docs/CONVENTIONS.md §10.2 must keep the serialized-worktree exception PR #154 "
+            "added, because git cannot check one branch out in two worktrees and a merge "
+            f"must land the pushed tree; expected {_EXCEPTION_PARAGRAPH_LEAD!r} as a "
+            f"paragraph lead. §10.2 as written: {section}"
+        )
+
+    def test_the_exception_requires_the_parents_edge(self, repo_root: Path) -> None:
+        """The first condition is the board edge from the merge card to the writer."""
+        paragraph = _paragraph_10_2(repo_root, _EXCEPTION_PARAGRAPH_LEAD)
+
+        assert "`parents=[<the writer>]`" in paragraph, (
+            "the exception holds only with all three conditions, and the first is the board "
+            "edge `parents=[<the writer>]`; without it any card may take a writer's "
+            f"worktree. The §10.2 exception paragraph as written: {paragraph!r}"
+        )
+
+    def test_the_exception_requires_the_writers_branch_at_the_reported_head(
+        self, repo_root: Path
+    ) -> None:
+        """The second condition is the writer's own branch, at the head it reported."""
+        paragraph = _paragraph_10_2(repo_root, _EXCEPTION_PARAGRAPH_LEAD)
+
+        assert "the same branch, at the head the writer reported" in paragraph, (
+            "the second of the three conditions is the writer's own branch, at the head the "
+            "writer reported; a card on another branch, or on a moved head, must stop "
+            f"instead. The §10.2 exception paragraph as written: {paragraph!r}"
+        )
+
+    def test_the_exception_requires_the_entry_check(self, repo_root: Path) -> None:
+        """The third condition is the clean-tree and equal-head entry check."""
+        paragraph = _paragraph_10_2(repo_root, _EXCEPTION_PARAGRAPH_LEAD)
+
+        assert "`git status --porcelain` empty and `HEAD` equal to that head" in paragraph, (
+            "the third of the three conditions is the entry check — `git status --porcelain` "
+            "empty and `HEAD` equal to the head the writer reported, else the card stops and "
+            "reports; deleting it lets a card merge a tree it never verified. The §10.2 "
+            f"exception paragraph as written: {paragraph!r}"
+        )
+
+    def test_the_exception_disqualifies_a_card_that_edits_the_file(self, repo_root: Path) -> None:
+        """A merge/review card that edits the file is a writer, so it does not qualify."""
+        paragraph = _paragraph_10_2(repo_root, _EXCEPTION_PARAGRAPH_LEAD)
+
+        assert _EXCEPTION_DISQUALIFIER in paragraph, (
+            "the exception must keep its disqualifier: a card that edits "
+            "tests/unit/test_repo_standards.py is a writer, so it takes its own worktree and "
+            f"gets no carve-out. The §10.2 exception paragraph as written: {paragraph!r}"
+        )
+
+    def test_the_writer_paragraph_keeps_the_never_siblings_sentence(self, repo_root: Path) -> None:
+        """The one-live-writer paragraph still serialises two cards on the same file."""
+        paragraph = _paragraph_10_2(repo_root, _WRITER_PARAGRAPH_LEAD)
+
+        assert _WRITER_NEVER_SIBLINGS in paragraph, (
+            "the writer paragraph must still say two cards that write the file are never "
+            "siblings, otherwise the exception has no serialisation to narrow (ADR-0008); "
+            f"the §10.2 writer paragraph as written: {paragraph!r}"
+        )
+
+    def test_the_writer_paragraph_ends_at_a_shared_path(self, repo_root: Path) -> None:
+        """The writer paragraph still closes on the own-worktree rule."""
+        paragraph = _paragraph_10_2(repo_root, _WRITER_PARAGRAPH_LEAD)
+
+        assert paragraph.endswith(_WRITER_PARAGRAPH_ENDING), (
+            "the writer paragraph must still end on its own-worktree rule, "
+            f"{_WRITER_PARAGRAPH_ENDING!r}, for every card that writes the file; a writer "
+            f"takes its own worktree and never a shared path. Got: {paragraph!r}"
+        )
+
+    def test_the_retired_writer_only_worktree_clause_is_absent(self, repo_root: Path) -> None:
+        """The writer-only clause PR #154 retired must not return in any dash spelling."""
+        section = _prose_block(_section_10_2(_read(repo_root, CONVENTIONS_DOCUMENT)))
+
+        assert _RETIRED_WRITER_CLAUSE.search(section) is None, (
+            "§10.2 retired the writer-only clause `, and each card uses its own worktree "
+            "— never a shared path.` because git refuses one branch in two worktrees; the "
+            "writer paragraph now names each writer's own worktree and the exception carves "
+            f"out a serialized merge/review card only. §10.2 as written: {section}"
+        )
