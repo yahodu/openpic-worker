@@ -29,12 +29,20 @@ The stack-dependent half is ``tests/integration/test_harness_services.py``; this
 module also proves the skip path end to end by running that module against a
 compose project that cannot exist.
 
+The credential source is pinned twice, for the reason the finding names: the
+helper rows above stay green for a harness that ships ``resolve_credentials`` and
+keeps supplying the fixtures from ``os.environ``, which skips I3 in CI, where a
+skip is green. ``TestCredentialCallSite`` therefore reads
+``tests/integration/conftest.py`` from disk and fails when a credential-shaped
+environment read never reaches the resolver.
+
 The harness does not exist yet: this module is the specification the
 implementation is written against.
 """
 
 from __future__ import annotations
 
+import ast
 import re
 import subprocess
 from typing import TYPE_CHECKING
@@ -73,6 +81,9 @@ SERVICES_MODULE = "tests/integration/test_harness_services.py"
 #: One nested run starts a full interpreter; 120 s only bounds a hung one.
 _PROBE_TIMEOUT_SECONDS = 120
 
+#: The module that owns the compose-backed fixtures: the call site under test.
+INTEGRATION_CONFTEST = "tests/integration/conftest.py"
+
 #: ``docker compose ps --format json`` writes one JSON object per line, not an
 #: array: a healthy service and the same service after it exited.
 RUNNING_PS = '{"Service": "mongo", "State": "running", "Health": "healthy"}\n'
@@ -100,6 +111,10 @@ TEMPLATE_CREDENTIALS = {
     "MINIO_ROOT_USER": "<minio-root-user>",
     "MINIO_ROOT_PASSWORD": "<minio-root-password>",
 }
+
+#: The three names a compose fixture must take from the resolver. Derived from the
+#: template table above, so the call-site pin cannot drift from what the stack needs.
+COMPOSE_VARIABLES: tuple[str, ...] = tuple(TEMPLATE_CREDENTIALS)
 
 
 class _FakeCollection:
@@ -168,6 +183,283 @@ def _skip_message(services: Sequence[str], ps_output: str | None) -> str:
         require_compose(services, ps_output=ps_output)
 
     return str(skipped.value)
+
+
+def _integration_conftest(repo_root: Path) -> str:
+    """Read the compose-backed fixtures' ``conftest.py``.
+
+    Args:
+        repo_root: The checkout under test.
+
+    Returns:
+        The source text of ``tests/integration/conftest.py``.
+
+    """
+    path = repo_root / INTEGRATION_CONFTEST
+
+    assert path.is_file(), (
+        f"the compose-backed service fixtures must live in {INTEGRATION_CONFTEST} "
+        "(conventions §3), and that module does not exist"
+    )
+
+    return path.read_text(encoding="utf-8")
+
+
+def _names_the_dotenv(text: str) -> bool:
+    """Whether a literal names the ``.env`` file itself.
+
+    ``.env.example`` is the template CI copies, and ``.env.example``'s prefix is
+    also the first four characters of ``os.environ``, so a plain substring test
+    would pass on a docstring. Only the path literal counts.
+
+    Args:
+        text: A string literal from the module.
+
+    Returns:
+        True for ``.env`` written alone or as the last path component.
+
+    """
+    return text == ".env" or text.endswith("/.env")
+
+
+def _is_named(node: ast.AST, name: str) -> bool:
+    """Whether a node names ``name``, imported bare or reached through a module.
+
+    Args:
+        node: The node to classify.
+        name: The symbol to look for.
+
+    Returns:
+        True for ``name`` written as a ``Name`` or as an ``Attribute``.
+
+    """
+    if isinstance(node, ast.Name):
+        return node.id == name
+
+    if isinstance(node, ast.Attribute):
+        return node.attr == name
+
+    return False
+
+
+def _constant_text(node: ast.AST) -> str | None:
+    """Return the string a literal node holds.
+
+    Args:
+        node: The node to read.
+
+    Returns:
+        The literal's value, or ``None`` when the node is not a string literal.
+
+    """
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+
+    return None
+
+
+def _parent_map(module: ast.AST) -> dict[ast.AST, ast.AST]:
+    """Map every node of a module to its parent, so a read can be traced upward.
+
+    Args:
+        module: The parsed module.
+
+    Returns:
+        A node -> parent mapping; the module itself has no entry.
+
+    """
+    parents: dict[ast.AST, ast.AST] = {}
+
+    for parent in ast.walk(module):
+        for child in ast.iter_child_nodes(parent):
+            parents[child] = parent
+
+    return parents
+
+
+def _environment_reads(module: ast.AST) -> list[ast.expr]:
+    """Every node that reads the process environment.
+
+    Both shapes count: the mapping itself (``os.environ``, also inside
+    ``dict(os.environ)`` or ``os.environ.items()``) and the keyed lookup
+    (``os.environ["NAME"]``, ``os.environ.get(...)``, ``os.getenv(...)``).
+
+    Args:
+        module: The parsed module.
+
+    Returns:
+        The read nodes; their order carries no meaning.
+
+    """
+    return [
+        node
+        for node in ast.walk(module)
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == "environ"
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "os"
+        )
+        or (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "getenv"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "os"
+        )
+    ]
+
+
+def _read_key(node: ast.expr, parents: dict[ast.AST, ast.AST]) -> str | None:
+    """Return the constant key a read selects.
+
+    Args:
+        node: One node from :func:`_environment_reads`.
+        parents: The parent map of the module.
+
+    Returns:
+        The literal key when the read names one, and ``None`` when it reads the
+        whole mapping or a name this pin cannot resolve.
+
+    """
+    if isinstance(node, ast.Call):
+        return _constant_text(node.args[0]) if node.args else None
+
+    parent = parents.get(node)
+
+    if isinstance(parent, ast.Subscript):
+        return _constant_text(parent.slice)
+
+    if isinstance(parent, ast.Attribute) and parent.attr in {"get", "items", "keys", "values"}:
+        call = parents.get(parent)
+
+        if isinstance(call, ast.Call) and call.args:
+            return _constant_text(call.args[0])
+
+    return None
+
+
+def _inside_resolver(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
+    """Whether ``node`` is an argument of a ``resolve_credentials(...)`` call.
+
+    Args:
+        node: The node to trace.
+        parents: The parent map of the module.
+
+    Returns:
+        True when a ``resolve_credentials`` call encloses the node.
+
+    """
+    current = node
+
+    while current in parents:
+        current = parents[current]
+
+        if isinstance(current, ast.Call) and _is_named(current.func, "resolve_credentials"):
+            return True
+
+    return False
+
+
+def _bound_name(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> str | None:
+    """Return the simple name the read's value is assigned to, if any.
+
+    Args:
+        node: The node to trace.
+        parents: The parent map of the module.
+
+    Returns:
+        The assigned identifier, or ``None`` when the value is not bound to one.
+
+    """
+    current = node
+
+    while current in parents:
+        current = parents[current]
+
+        if isinstance(current, ast.Assign):
+            target = current.targets[0]
+
+            return target.id if isinstance(target, ast.Name) else None
+
+        if isinstance(current, ast.AnnAssign) and isinstance(current.target, ast.Name):
+            return current.target.id
+
+    return None
+
+
+def _reaches_the_resolver(node: ast.expr, module: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
+    """Whether the value a read produced is handed to ``resolve_credentials``.
+
+    The value reaches the resolver directly when the read is an argument of the
+    call (possibly inside ``dict(...)``), or through a simple name whose every load
+    is inside such a call.
+
+    Args:
+        node: The read to trace.
+        module: The parsed module.
+        parents: The parent map of the module.
+
+    Returns:
+        True when nothing but the resolver can consume the value.
+
+    """
+    if _inside_resolver(node, parents):
+        return True
+
+    bound = _bound_name(node, parents)
+
+    if bound is None:
+        return False
+
+    loads = [
+        candidate
+        for candidate in ast.walk(module)
+        if isinstance(candidate, ast.Name)
+        and candidate.id == bound
+        and isinstance(candidate.ctx, ast.Load)
+    ]
+
+    return bool(loads) and all(_inside_resolver(load, parents) for load in loads)
+
+
+def _unresolved_credential_reads(relpath: str, source: str) -> list[str]:
+    """Report each credential read whose value never reaches the resolver.
+
+    A read is credential-shaped when it names one of :data:`COMPOSE_VARIABLES`, or
+    when it reads the environment mapping as a whole (``os.environ``,
+    ``dict(os.environ)``) — the argument ``resolve_credentials`` exists to consume.
+    A read of an unrelated variable (``os.environ.get("COMPOSE_PROJECT_NAME")``) is
+    not credential-shaped and is left alone.
+
+    Args:
+        relpath: The module's path, used in the report.
+        source: The module source.
+
+    Returns:
+        One ``path:line: text`` entry per offending read; empty when every
+        credential the fixtures use comes from the resolver.
+
+    """
+    module = ast.parse(source)
+    parents = _parent_map(module)
+    lines = source.splitlines()
+    offending: list[str] = []
+
+    for node in _environment_reads(module):
+        key = _read_key(node, parents)
+
+        if key is not None and key not in COMPOSE_VARIABLES:
+            continue
+
+        if _reaches_the_resolver(node, module, parents):
+            continue
+
+        lineno = node.lineno
+        text = lines[lineno - 1].strip() if lineno <= len(lines) else ""
+        offending.append(f"{relpath}:{lineno}: {text}")
+
+    return offending
 
 
 class TestReplicaSetUri:
@@ -422,4 +714,80 @@ class TestCredentialSource:
         assert resolved.get("MINIO_ROOT_USER") == "harness-user", (
             "an inline comment must be stripped from the value, got "
             f"{resolved.get('MINIO_ROOT_USER')!r}"
+        )
+
+
+class TestCredentialCallSite:
+    """I3 — the fixtures, not only the helper, take their credentials from ``.env``.
+
+    The helper rows above stay green for a harness that ships
+    ``resolve_credentials`` and still supplies the fixtures from ``os.environ``:
+    in CI, where the integration job exports no credential, that fixture skips I3
+    and a skip is green. These rows pin the call site the defect lives at, in the
+    same style as the other guard specs: the artefact is read from disk, so the
+    check runs without the compose stack and fails at the module that owns it.
+    """
+
+    def test_the_integration_conftest_calls_the_resolver(self, repo_root: Path) -> None:
+        """The module must call the resolver, not merely import it.
+
+        Args:
+            repo_root: The checkout under test.
+
+        """
+        module = ast.parse(_integration_conftest(repo_root))
+
+        calls = [
+            node
+            for node in ast.walk(module)
+            if isinstance(node, ast.Call) and _is_named(node.func, "resolve_credentials")
+        ]
+
+        assert calls, (
+            f"{INTEGRATION_CONFTEST} must call resolve_credentials(environ, dotenv_text) (I3): "
+            "docker compose reads the credentials from .env and the pytest process does not, so "
+            "a fixture that reads os.environ alone skips the queue and storage rows in CI, where "
+            "a skip is green"
+        )
+
+    def test_the_integration_conftest_reads_the_dotenv_text(self, repo_root: Path) -> None:
+        """The resolver needs the ``.env`` text, so a literal naming it must exist.
+
+        Args:
+            repo_root: The checkout under test.
+
+        """
+        module = ast.parse(_integration_conftest(repo_root))
+
+        literals = [
+            text
+            for text in (_constant_text(node) for node in ast.walk(module))
+            if text is not None and _names_the_dotenv(text)
+        ]
+
+        assert literals, (
+            f"{INTEGRATION_CONFTEST} must read the .env text (I3): the integration job seeds it "
+            "with 'cp .env.example .env' and exports nothing, so .env is the one credential "
+            "source the fixtures can use; no .env path literal was found"
+        )
+
+    def test_no_credential_is_taken_from_the_process_environment_alone(
+        self, repo_root: Path
+    ) -> None:
+        """A credential read whose value never reaches the resolver is the defect.
+
+        Args:
+            repo_root: The checkout under test.
+
+        """
+        offending = _unresolved_credential_reads(
+            INTEGRATION_CONFTEST, _integration_conftest(repo_root)
+        )
+
+        assert offending == [], (
+            "the compose-backed fixtures must take MINIO_ROOT_USER, MINIO_ROOT_PASSWORD and "
+            "UPSTASH_REDIS_REST_TOKEN from resolve_credentials(environ, dotenv_text), never "
+            "from os.environ or os.getenv alone: the pytest process exports no credential in "
+            "CI, so such a fixture skips I3 and a skip is green. Offending reads: "
+            f"{offending}"
         )

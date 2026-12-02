@@ -32,10 +32,7 @@ implementation is written against.
 
 from __future__ import annotations
 
-import shutil
 import subprocess
-import tempfile
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import httpx
@@ -43,7 +40,7 @@ import pytest
 from fixtures.network import NetworkAccessError, is_loopback, router_applies_to
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from pathlib import Path
 
     import respx
 
@@ -67,11 +64,6 @@ LOOPBACK_HOSTS = [
 ]
 
 LOOPBACK_HOST_IDS = [f"{host}={expected}" for host, expected in LOOPBACK_HOSTS]
-
-#: The prefix of the throwaway directory the layer probes are written into. A leading
-#: dot keeps it out of every later collection (pytest's default ``norecursedirs``
-#: skips ``.*``), and the pin removes the directory when it ends.
-PROBE_DIRECTORY_PREFIX = ".harness-guard-probe-"
 
 #: A loopback port nothing listens on: the connection is refused at once, so the
 #: integration arm needs neither a service nor a wait.
@@ -215,31 +207,6 @@ class TestAutouseRouter:
         assert response.status_code == 200
         assert response.json() == {"result": "OK"}
         assert route.called, "the routed request must be recorded on the route the test built"
-
-
-@pytest.fixture
-def probe_directory(repo_root: Path) -> Iterator[Path]:
-    """Create a throwaway layer-probe package under ``tests/``.
-
-    ``tmp_path`` cannot be used here: pytest loads ``conftest.py`` only for the
-    ancestors of a collected path that lie inside ``rootdir``, so a module outside
-    the checkout would run without the harness's autouse fixtures and the pin would
-    fail for its environment instead of its rule. The leading dot keeps the
-    directory out of every later collection.
-
-    Args:
-        repo_root: The checkout under test.
-
-    Yields:
-        The probe directory, removed when the pin ends.
-
-    """
-    directory = Path(tempfile.mkdtemp(prefix=PROBE_DIRECTORY_PREFIX, dir=repo_root / "tests"))
-
-    try:
-        yield directory
-    finally:
-        shutil.rmtree(directory, ignore_errors=True)
 
 
 class TestGuardScopeEndToEnd:
