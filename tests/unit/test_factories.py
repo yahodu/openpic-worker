@@ -279,6 +279,12 @@ OTHER_EVENT_ID = "6706dd00000000000000000f"
 #: An envelope id no generated image carries, so a dropped id copy is provable.
 ENVELOPE_ID = "6706dd0000000000000000b1"
 
+#: A tenant and event id the seeded stream never draws, so a lone image stating both
+#: gives the row a scope no field-ordering coincidence can reproduce: a dropped copy
+#: stays red whatever the generated streams do.
+LONE_IMAGE_TENANT_ID = "6706dd0000000000000000b1"
+LONE_IMAGE_EVENT_ID = "6706dd0000000000000000b2"
+
 #: A profile owner no generated subject carries: the subject factory leaves both account
 #: ids empty, so a dropped copy of the profile's subject is provable.
 PROFILE_USER_ID = "6706dd0000000000000000a2"
@@ -479,7 +485,7 @@ class TestRelatedFactories:
 
     def test_a_face_match_built_from_an_image_alone_carries_the_image_scope(self) -> None:
         """A lone image still scopes the row: a match cannot outlive the image it names."""
-        image = _build(EventImageDoc)
+        image = _build(EventImageDoc, tenant_id=LONE_IMAGE_TENANT_ID, event_id=LONE_IMAGE_EVENT_ID)
 
         match = cast("_MatchRow", _helper("build_face_match")(image=image))
 
