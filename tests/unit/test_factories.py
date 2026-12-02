@@ -276,15 +276,14 @@ def _refused_fields(refusal: ValidationError) -> list[object]:
 #: An event id no generated document carries, so a cross-event pair is provably crossed.
 OTHER_EVENT_ID = "6706dd00000000000000000f"
 
+#: An envelope id no generated image carries, so a dropped id copy is provable.
+ENVELOPE_ID = "6706dd0000000000000000b1"
+
 #: A tenant and event id the seeded stream never draws, so a lone image stating both
 #: gives the row a scope no field-ordering coincidence can reproduce: a dropped copy
 #: stays red whatever the generated streams do.
 LONE_IMAGE_TENANT_ID = "6706dd0000000000000000b1"
 LONE_IMAGE_EVENT_ID = "6706dd0000000000000000b2"
-
-#: A seed whose generated stream differs from the default one, so a value copied from
-#: another document reddens the row instead of coinciding with the generated value.
-OTHER_SEED = 7
 
 #: A profile owner no generated subject carries: the subject factory leaves both account
 #: ids empty, so a dropped copy of the profile's subject is provable.
@@ -504,9 +503,9 @@ class TestRelatedFactories:
 
     def test_an_event_image_built_from_an_event_image_envelope_carries_its_id(self) -> None:
         """§10.4 spends the envelope's ``id`` slot on the work item id, which is the image _id."""
-        # A different seed gives the envelope the id the image's own stream cannot draw,
-        # so a dropped copy reddens the row instead of coinciding with the generated one.
-        envelope = _build(QueueEnvelope, kind=QueueKind.event_image, seed=OTHER_SEED)
+        # The id is stated, not seeded: no generated stream draws it, so a dropped copy
+        # reddens the row whatever the factories' own default seed is.
+        envelope = _build(QueueEnvelope, kind=QueueKind.event_image, id=ENVELOPE_ID)
 
         assert "id" in EventImageDoc.model_fields, (
             "an eventImages document must expose the `_id` the claim/lease write targets"
@@ -514,7 +513,7 @@ class TestRelatedFactories:
 
         image = _build(EventImageDoc, envelope=envelope)
 
-        assert cast("_IdentityDocument", image).id == envelope.id
+        assert cast("_IdentityDocument", image).id == ENVELOPE_ID
 
     def test_an_event_image_envelope_of_another_kind_is_refused(self) -> None:
         """A selfie envelope's id is a selfie id; an image pointed at it is impossible."""
