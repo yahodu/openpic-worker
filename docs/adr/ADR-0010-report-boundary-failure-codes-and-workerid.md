@@ -55,9 +55,9 @@ behaviour (3), and tells the worker to stop and raise a divergence rather than
 pick a side. The contract therefore outranks the shipped route; the divergence
 is recorded here, and the closing step is a contract amendment on the webapp
 lane, not a worker change. This record governs the worker until that amendment
-lands, and the OP-157 spec pins it now
-(`tests/unit/test_contracts_errors.py:32-51,73-85`;
-`tests/unit/test_contracts_report.py:5,75-97`).
+lands, and the OP-157 spec pins it now on the spec branch `a1cdfec` (PR #173):
+`tests/unit/test_contracts_errors.py:32-51,73-85` and
+`tests/unit/test_contracts_report.py:5,75-97` there.
 
 **The route is not optional for this worker.** §10.3.2 calls it "Optional — for
 workers that prefer not to write `processing` directly"
