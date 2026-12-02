@@ -13,9 +13,12 @@ operator one ``worker.boot.failed`` line naming every offending key, and the
 documented default has to be the value in effect.
 
 These specs pin that fallback one knob at a time, pin the four knobs together,
-and pin the fatal line the fallback protects. The transport is intercepted with
-``respx`` (conventions §3), so the module is hermetic and no spec touches the
-network.
+and pin the fatal line the fallback protects. A further three pin the *value*
+each fallback lands on — the documented 100 records per ship, 1000 buffered
+records and 5000 ms deadline — because "some plausible default" is not the
+contract: a fallback of 50, 500 or 1000 ms keeps every spec above green while
+changing what the worker ships. The transport is intercepted with ``respx``
+(conventions §3), so the module is hermetic and no spec touches the network.
 
 Each shipping spec drains the batch through the sink's documented draining close
 (``await aclose()``), so the attempt count is asserted on a resolved batch rather
@@ -51,6 +54,17 @@ SOURCE_CREDENTIAL = "log-sink-token-value"
 
 #: The documented default of ``LOG_SINK_RETRY_BUDGET``: retries, not attempts.
 DEFAULT_RETRY_BUDGET = 3
+
+#: The documented default of ``LOG_SINK_BATCH_SIZE``: records in one ship.
+DEFAULT_BATCH_SIZE = 100
+
+#: The documented default of ``LOG_SINK_QUEUE_MAX``: records buffered before the
+#: oldest waiting one is dropped.
+DEFAULT_QUEUE_MAX = 1000
+
+#: The documented default of ``LOG_SINK_TIMEOUT_MS``, as the sink holds it:
+#: ``max(1, timeout_ms) / 1000`` seconds, so 5000 ms is five seconds.
+DEFAULT_TIMEOUT_SECONDS = 5.0
 
 #: The one line a boot with an invalid environment owes the operator (§6.1, §7).
 FATAL_EVENT = "worker.boot.failed"
@@ -310,6 +324,110 @@ async def test_an_over_budget_retry_budget_falls_back_to_the_documented_default(
     assert route.call_count == DEFAULT_RETRY_BUDGET + 1, (
         "LOG_SINK_RETRY_BUDGET=99 must fall back to the documented budget of 3, "
         f"which is 4 attempts; got {route.call_count}"
+    )
+
+
+# --- The documented value, not merely a plausible one ------------------------
+#
+# The four specs above prove the factory is total, and all of them still pass
+# while the fallback is 50 / 500 / 1000 ms: a three-record batch sits under every
+# candidate batch size, and a fifty-millisecond ingest sits under every candidate
+# deadline. These three hold each fallback to the number `.env.example` and
+# `Settings` document.
+
+
+async def test_a_malformed_batch_size_falls_back_to_exactly_one_hundred_records(
+    monkeypatch: pytest.MonkeyPatch, worker_environment: dict[str, str]
+) -> None:
+    """``LOG_SINK_BATCH_SIZE=abc`` must fall back to exactly 100 records per ship.
+
+    One record past the documented batch is the cheapest discriminating shape:
+    with a fallback of 100 it posts twice, 100 then 1; 50 posts three times and
+    1000 posts once. A default of "ship everything pending" also passes the
+    three-record spec above, and fails here.
+    """
+    overshoot = DEFAULT_BATCH_SIZE + 1
+    _install(monkeypatch, _environment(worker_environment, LOG_SINK_BATCH_SIZE="abc"))
+
+    with respx.mock(assert_all_mocked=True) as router:
+        route = router.post(INGEST_URL).mock(return_value=httpx.Response(202, json={}))
+        logger = get_logger(level="info", context={"traceId": TRACE_ID, "workerId": WORKER_ID})
+        _emit(logger, overshoot)
+        logger.flush()
+        await _drain(logger, what="LOG_SINK_BATCH_SIZE=abc")
+
+    assert route.call_count == 2, (
+        "LOG_SINK_BATCH_SIZE=abc must fall back to the documented "
+        f"{DEFAULT_BATCH_SIZE} records per ship, so {overshoot} records are two "
+        f"posts; got {route.call_count} posts"
+    )
+    assert _items(route, 0) == _expected_items(DEFAULT_BATCH_SIZE), (
+        f"the first post must carry exactly the documented {DEFAULT_BATCH_SIZE} records"
+    )
+    assert _items(route, 1) == _expected_items(overshoot)[DEFAULT_BATCH_SIZE:], (
+        "the second post must carry the one record past the documented batch"
+    )
+
+
+async def test_a_malformed_queue_max_falls_back_to_exactly_one_thousand_records(
+    monkeypatch: pytest.MonkeyPatch, worker_environment: dict[str, str]
+) -> None:
+    """``LOG_SINK_QUEUE_MAX=-1`` must fall back to exactly 1000 buffered records.
+
+    ``emit`` is synchronous, so the flush task cannot run between the emits and
+    the queue bound alone decides what survives. One record past the documented
+    queue evicts exactly the oldest: ``item-1`` ships first and one record was
+    dropped. A fallback of 500 evicts 501 and ships ``item-501`` first; an
+    unbounded queue ships ``item-0`` first and drops nothing.
+    """
+    overshoot = DEFAULT_QUEUE_MAX + 1
+    _install(monkeypatch, _environment(worker_environment, LOG_SINK_QUEUE_MAX="-1"))
+
+    with respx.mock(assert_all_mocked=True) as router:
+        route = router.post(INGEST_URL).mock(return_value=httpx.Response(202, json={}))
+        logger = get_logger(level="info", context={"traceId": TRACE_ID, "workerId": WORKER_ID})
+        sink = cast("BetterStackSink", logger.sink)
+        _emit(logger, overshoot)
+        logger.flush()
+        await _drain(logger, what="LOG_SINK_QUEUE_MAX=-1")
+
+    assert sink.dropped_count == 1, (
+        "LOG_SINK_QUEUE_MAX=-1 must fall back to the documented "
+        f"{DEFAULT_QUEUE_MAX} buffered records, so {overshoot} emits must evict "
+        f"exactly the oldest one; got {sink.dropped_count} dropped"
+    )
+    shipped = [item for index in range(route.call_count) for item in _items(route, index)]
+    assert shipped == _expected_items(overshoot)[1:], (
+        "the documented queue must drop the oldest record only, keeping the rest in "
+        "order: the survivors start at item-1 and end at the last emit"
+    )
+
+
+def test_a_malformed_timeout_ms_falls_back_to_exactly_five_seconds(
+    monkeypatch: pytest.MonkeyPatch, worker_environment: dict[str, str]
+) -> None:
+    """``LOG_SINK_TIMEOUT_MS=0`` must fall back to exactly the documented 5000 ms.
+
+    Characterization pin that reads one private attribute on purpose: the
+    behaviour a 5000 ms deadline states is "an ingest taking four seconds still
+    ships", and a spec that proves it spends four seconds of the suite's wall
+    clock on a sleep. The sink stores the deadline it hands ``httpx`` as
+    ``max(1, timeout_ms) / 1000`` seconds, so 5.0 is the documented 5000 ms while
+    a 1000 ms fallback reads 1.0. Nothing is emitted, so no task starts and no
+    socket is opened.
+    """
+    _install(monkeypatch, _environment(worker_environment, LOG_SINK_TIMEOUT_MS="0"))
+
+    logger = get_logger(level="info", context={"traceId": TRACE_ID, "workerId": WORKER_ID})
+
+    assert type(logger.sink).__name__ == "BetterStackSink", (
+        f"a malformed deadline must not cost the selected sink, got {type(logger.sink).__name__}"
+    )
+    sink = cast("BetterStackSink", logger.sink)
+    assert sink._timeout_seconds == DEFAULT_TIMEOUT_SECONDS, (
+        "LOG_SINK_TIMEOUT_MS=0 must fall back to the documented 5000 ms per ship "
+        f"attempt, which the sink holds as {DEFAULT_TIMEOUT_SECONDS} s; "
+        f"got {sink._timeout_seconds} s"
     )
 
 
