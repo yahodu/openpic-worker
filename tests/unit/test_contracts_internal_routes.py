@@ -6,7 +6,9 @@ channel** (``activeSpaceKey``, ``leaseMinutes``, ``maxAttempts``,
 ``pauseRequested``), so the response is read leniently while the request is
 exact. The derivative body is strict too, and it refuses a raw ``objectKey``
 locally rather than letting a body-supplied storage key reach the server
-(conventions §9).
+(conventions §9). The route's allow-list is WebP only
+(``DERIVATIVE_FORMATS = ["webp"]``), so the worker's format enum is closed on
+that one member even though it can encode jpeg and avif.
 
 The label ``U12`` is a deliberate extension of the card's U1-U11 list: both
 models are in the implementation's scope, and an unpinned model is untested code.
@@ -133,10 +135,15 @@ class TestDerivativeRequest:
 
         assert ("derivative",) in error_locations(refusal.value)
 
-    def test_refuses_an_unknown_format(self) -> None:
-        """A format outside the allow-list would bypass the sniffing the worker did."""
+    def test_the_format_enum_is_the_one_value_the_route_accepts(self) -> None:
+        """The route's allow-list is ``["webp"]``, so the worker advertises no other format."""
+        assert {member.value for member in DerivativeFormat} == {"webp"}
+
+    @pytest.mark.parametrize("media_type", ["jpeg", "avif", "png"])
+    def test_refuses_a_format_outside_the_webp_only_allow_list(self, media_type: str) -> None:
+        """JPEG and AVIF encode fine, but the route refuses them, so a send would be a 422."""
         with pytest.raises(ValidationError) as refusal:
-            DerivativeCompleteRequest.model_validate(derivative_fields(format="png"))
+            DerivativeCompleteRequest.model_validate(derivative_fields(format=media_type))
 
         assert ("format",) in error_locations(refusal.value)
 

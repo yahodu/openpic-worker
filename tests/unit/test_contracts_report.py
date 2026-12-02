@@ -2,9 +2,12 @@
 
 Contract: `docs/API Contract.md` §10.3.2 (the report body, its ``done | failed |
 skipped`` outcomes, its 200 response) and §10.3.3 (the error object's ``code``,
-``message`` and ``retryable``). Conventions §4 makes a write model strict, so an
-item carrying a key the server does not know is refused here rather than 422'd
-after a batch.
+``message`` and ``retryable``). The shipped body is ``{workerId, items}``, not
+the ``{items}`` the stale §10.3.2 shows: one lease per worker process, and the
+route rejects every item whose stored lease names another worker
+(openpic-webapp `report/route.ts`, ``reportBodySchema`` and the ``unknown_item``
+branch). Conventions §4 makes a write model strict, so an item carrying a key
+the server does not know is refused here rather than 422'd after a batch.
 
 The models do not exist yet: this module is the specification the implementation
 is written against.
@@ -16,6 +19,7 @@ import pytest
 from contracts_fixtures import (
     IMAGE_ID,
     SELFIE_ID,
+    WORKER_ID,
     error_locations,
     event_image_report_fields,
     failed_event_image_report_fields,
@@ -66,6 +70,30 @@ class TestReportBatch:
         assert isinstance(request.items[1], SelfieReportItem)
         assert request.items[0].face_count == 3
         assert request.items[1].matches_created == 38
+
+    def test_carries_the_top_level_worker_id_the_route_matches_the_lease_on(self) -> None:
+        """The worker id is a snake_case attribute that serialises as ``workerId``."""
+        request = ReportRequest.model_validate(report_fields(workerId=WORKER_ID))
+
+        assert request.worker_id == WORKER_ID
+        assert request.model_dump(mode="json")["workerId"] == WORKER_ID
+
+    def test_refuses_a_body_without_the_worker_id(self) -> None:
+        """The shipped route requires it, so a body that omits it would be a 422."""
+        fields = report_fields()
+        del fields["workerId"]
+
+        with pytest.raises(ValidationError) as refusal:
+            ReportRequest.model_validate(fields)
+
+        assert ("workerId",) in error_locations(refusal.value)
+
+    def test_refuses_an_empty_worker_id(self) -> None:
+        """An empty id matches no lease, so every item in the batch would be rejected."""
+        with pytest.raises(ValidationError) as refusal:
+            ReportRequest.model_validate(report_fields(workerId=""))
+
+        assert ("workerId",) in error_locations(refusal.value)
 
     def test_accepts_a_batch_of_exactly_one_hundred(self) -> None:
         """The cap's inclusive side is what a full claim batch sends."""

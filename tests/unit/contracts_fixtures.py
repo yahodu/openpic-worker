@@ -33,6 +33,11 @@ CONTENT_HASH = "0123456789abcdef" * 4
 #: The trace the control plane hands the worker, propagated to every log line.
 TRACE_ID = "req_01JBQ7X3M2"
 
+#: The worker process's own lease id. Every heartbeat and every report body names
+#: it, and the shipped report route refuses an item whose lease names another
+#: worker (openpic-webapp `report/route.ts`, ``reportBodySchema``).
+WORKER_ID = "w-3f2a"
+
 #: The queue message's enqueue instant, in the canonical serialised shape.
 ENQUEUED_AT = "2026-09-25T09:12:00.000Z"
 
@@ -278,7 +283,7 @@ def heartbeat_fields(**overrides: object) -> dict[str, object]:
 
     """
     fields: dict[str, object] = {
-        "workerId": "w-3f2a",
+        "workerId": WORKER_ID,
         "version": "1.4.2",
         "modelKeys": {"detection": DETECTION_MODEL, "recognition": RECOGNITION_MODEL},
         "inFlight": 8,
@@ -444,6 +449,10 @@ def failed_selfie_report_fields(**overrides: object) -> dict[str, object]:
 def report_fields(**overrides: object) -> dict[str, object]:
     """Return a report request body holding the two arm examples.
 
+    The shipped body is ``{workerId, items}``: one lease per worker process, so
+    the id is top-level and the route matches the lease on it
+    (openpic-webapp `report/route.ts`, ``reportBodySchema``).
+
     Args:
         **overrides: Field values to replace, or fields to add.
 
@@ -452,6 +461,7 @@ def report_fields(**overrides: object) -> dict[str, object]:
 
     """
     fields: dict[str, object] = {
+        "workerId": WORKER_ID,
         "items": [event_image_report_fields(), selfie_report_fields()],
     }
     fields.update(overrides)
