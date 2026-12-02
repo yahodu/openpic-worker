@@ -114,13 +114,13 @@ def _serialise_utc(value: datetime) -> str:
 
 
 #: A Mongo ObjectId: exactly 24 lowercase hexadecimal characters.
-type ObjectIdHex = Annotated[str, AfterValidator(_object_id)]
+ObjectIdHex = Annotated[str, AfterValidator(_object_id)]
 #: A SHA-256 digest: exactly 64 lowercase hexadecimal characters.
-type Sha256Hex = Annotated[str, AfterValidator(_sha256)]
+Sha256Hex = Annotated[str, AfterValidator(_sha256)]
 #: An embedding-space key: a lowercase snake token of at most 64 characters.
-type SpaceKey = Annotated[str, AfterValidator(_space_key)]
+SpaceKey = Annotated[str, AfterValidator(_space_key)]
 #: An instant: timezone-aware UTC, serialised as ``YYYY-MM-DDTHH:MM:SS.mmmZ``.
-type UtcDateTime = Annotated[
+UtcDateTime = Annotated[
     datetime,
     AfterValidator(_utc_only),
     PlainSerializer(_serialise_utc, return_type=str, when_used="json"),
