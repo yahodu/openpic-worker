@@ -105,6 +105,17 @@ ignore = [
 [tool.ruff.lint.pylint]
 max-args = 11
 
+[tool.ruff.lint.flake8-type-checking]
+# Pydantic resolves a model's field annotations at class creation, so an imported
+# identifier used only in a field annotation is a runtime import; TC001 must not
+# ask for it to move into a TYPE_CHECKING block.
+runtime-evaluated-base-classes = [
+    "openpic_worker.contracts._base.ContractModel",
+    "openpic_worker.contracts._base.ReadModel",
+    "openpic_worker.contracts._base.WriteModel",
+    "openpic_worker.contracts.report._ErrorWhenFailed",
+]
+
 [tool.ruff.lint.per-file-ignores]
 # Tests assert with bare `assert` (S101), compare literal ids (PLR2004) and run
 # the gate commands themselves through subprocess with a fixed argument vector
