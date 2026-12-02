@@ -1,17 +1,60 @@
-"""Builders for the contract-boundary fixtures (conventions §4).
+"""Wire mappings for the contract boundaries, projected from ``tests/factories``.
 
-One builder per boundary returns the raw mapping the control plane would send,
-with keyword overrides, so no spec hand-writes a document and one changed field
-reaches every case. Every builder is fed straight to ``Model.model_validate`` in
-the spec that uses it, which is what keeps a fixture from drifting from its
-schema.
+Contract: `docs/CONVENTIONS.md` §4 — "Fixtures are built only through
+``build_x(overrides)`` factories ... Never hand-write a fixture dict." Every
+builder here states the field values the specs assert and takes the *mapping* from
+a factory-built model, so no document in this module can drift from its schema.
 
-``polyfactory`` is not a declared dependency of this repository, so these are
-plain functions: the schema check happens in the spec's ``model_validate`` call,
-not in a ``ModelFactory``.
+A spec still needs the raw mapping, not only the model: the validator itself is
+what several specs test (a missing field, an unknown enum, a key the contract
+forbids). ``_wire`` therefore dumps the validated model to its wire spelling and
+then lets the caller replace or add wire keys — which is how an illegal value
+reaches the validator under test without this module ever writing a mapping.
 """
 
 from __future__ import annotations
+
+from typing import TYPE_CHECKING, cast
+
+from factories import (
+    build_attendee_event_profile,
+    build_derivative_complete_request,
+    build_event_image,
+    build_event_image_report_item,
+    build_face_model,
+    build_face_settings,
+    build_gpu_state,
+    build_heartbeat_request,
+    build_heartbeat_response,
+    build_media_asset,
+    build_model_keys,
+    build_pipeline_settings,
+    build_platform_settings,
+    build_processing_state,
+    build_queue_depth,
+    build_queue_envelope,
+    build_queue_ref,
+    build_rejected_item,
+    build_report_error,
+    build_report_request,
+    build_report_response,
+    build_selfie,
+    build_selfie_quality,
+    build_selfie_report_item,
+    build_selfie_report_liveness,
+    build_selfie_report_quality,
+    build_stored_object,
+    build_subject,
+    build_thresholds,
+)
+from factories._common import FIXTURE_INSTANT
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from openpic_worker.contracts.report import EventImageReportItem, SelfieReportItem
+    from openpic_worker.contracts.work_items import ModelKeys, ProcessingState
+    from pydantic import BaseModel
 
 #: Identifier literals, spelled in the 24 lowercase hex characters the contract
 #: uses for every Mongo ObjectId. Fixed values keep the specs deterministic.
@@ -45,6 +88,9 @@ ENQUEUED_AT = "2026-09-25T09:12:00.000Z"
 DETECTION_MODEL = "scrfd_10g_bnkps"
 RECOGNITION_MODEL = "insightface_antelopev2"
 
+#: The attempt budget a generated processing state carries here (schema §18.2).
+MAX_ATTEMPTS = 5
+
 #: The ten envelope fields §10.4 lists, spelled as the control plane sends them.
 ENVELOPE_CONTRACT_FIELDS: tuple[str, ...] = (
     "v",
@@ -60,336 +106,385 @@ ENVELOPE_CONTRACT_FIELDS: tuple[str, ...] = (
 )
 
 
+def _wire(model: BaseModel, overrides: Mapping[str, object]) -> dict[str, object]:
+    """Dump a validated model to its wire mapping and apply the caller's overrides.
+
+    Args:
+        model: The factory-built, already validated model.
+        overrides: Wire keys that replace or extend the dumped mapping.
+
+    Returns:
+        The raw mapping a validator would receive from the control plane.
+
+    """
+    document = cast("dict[str, object]", model.model_dump(mode="json"))
+    document.update(overrides)
+    return document
+
+
+def _model_keys() -> ModelKeys:
+    """Return the detection and recognition model pair the document records.
+
+    Returns:
+        The validated ``ModelKeys``.
+
+    """
+    return build_model_keys(detection=DETECTION_MODEL, recognition=RECOGNITION_MODEL)
+
+
+def _processing(*, priority: str = "normal") -> ProcessingState:
+    """Return the documented durable job state.
+
+    Args:
+        priority: The pipeline priority the state carries.
+
+    Returns:
+        The validated ``ProcessingState``.
+
+    """
+    return build_processing_state(
+        status="queued",
+        priority=priority,
+        attempts=0,
+        max_attempts=MAX_ATTEMPTS,
+        lease_expires_at=None,
+        worker_id=None,
+        queued_at=FIXTURE_INSTANT,
+        started_at=None,
+        finished_at=None,
+        duration_ms=None,
+        last_error=None,
+        queue_ref=build_queue_ref(queue_key="image", provider="upstash", message_id=TRACE_ID),
+        model_keys=_model_keys(),
+    )
+
+
 def envelope_fields(**overrides: object) -> dict[str, object]:
     """Return the ten pointer fields of the queue envelope (contract §10.4).
 
     Args:
-        **overrides: Field values to replace, or fields to add.
+        **overrides: Wire keys to replace, or fields to add.
 
     Returns:
         The raw envelope mapping, ready for ``model_validate``.
 
     """
-    fields: dict[str, object] = {
-        "v": 1,
-        "kind": "event_image",
-        "id": IMAGE_ID,
-        "tenantId": TENANT_ID,
-        "eventId": EVENT_ID,
-        "priority": "normal",
-        "spaceKey": SPACE_KEY,
-        "enqueuedAt": ENQUEUED_AT,
-        "attempt": 1,
-        "traceId": TRACE_ID,
-    }
-    fields.update(overrides)
-    return fields
+    envelope = build_queue_envelope(
+        v=1,
+        kind="event_image",
+        id=IMAGE_ID,
+        tenant_id=TENANT_ID,
+        event_id=EVENT_ID,
+        priority="normal",
+        space_key=SPACE_KEY,
+        enqueued_at=FIXTURE_INSTANT,
+        attempt=1,
+        trace_id=TRACE_ID,
+    )
+    return _wire(envelope, overrides)
 
 
 def processing_fields(**overrides: object) -> dict[str, object]:
     """Return the durable job state sub-document (schema §18.2).
 
     Args:
-        **overrides: Field values to replace, or fields to add.
+        **overrides: Wire keys to replace, or fields to add.
 
     Returns:
         The raw ``processing`` mapping.
 
     """
-    fields: dict[str, object] = {
-        "status": "queued",
-        "priority": "normal",
-        "attempts": 0,
-        "maxAttempts": 5,
-        "leaseExpiresAt": None,
-        "workerId": None,
-        "queuedAt": ENQUEUED_AT,
-        "startedAt": None,
-        "finishedAt": None,
-        "durationMs": None,
-        "lastError": None,
-        "queueRef": {"queueKey": "image", "provider": "upstash", "messageId": TRACE_ID},
-        "modelKeys": {"detection": DETECTION_MODEL, "recognition": RECOGNITION_MODEL},
-    }
-    fields.update(overrides)
-    return fields
+    return _wire(_processing(), overrides)
 
 
 def event_image_fields(**overrides: object) -> dict[str, object]:
     """Return an ``eventImages`` document (schema §16.3).
 
     Args:
-        **overrides: Field values to replace, or fields to add.
+        **overrides: Wire keys to replace, or fields to add.
 
     Returns:
         The raw document mapping.
 
     """
-    fields: dict[str, object] = {
-        "id": IMAGE_ID,
-        "tenantId": TENANT_ID,
-        "eventId": EVENT_ID,
-        "assetId": ASSET_ID,
-        "uploadedByUserId": USER_ID,
-        "sequence": 12,
-        "processing": processing_fields(),
-        "faceCount": 3,
-        "visibility": "visible",
-        "createdAt": ENQUEUED_AT,
-        "deletedAt": None,
-    }
-    fields.update(overrides)
-    return fields
+    image = build_event_image(
+        id=IMAGE_ID,
+        tenant_id=TENANT_ID,
+        event_id=EVENT_ID,
+        asset_id=ASSET_ID,
+        uploaded_by_user_id=USER_ID,
+        sequence=12,
+        processing=_processing(),
+        face_count=3,
+        visibility="visible",
+        created_at=FIXTURE_INSTANT,
+        deleted_at=None,
+    )
+    return _wire(image, overrides)
 
 
 def selfie_fields(**overrides: object) -> dict[str, object]:
     """Return a ``selfies`` document (schema §16.4).
 
     Args:
-        **overrides: Field values to replace, or fields to add.
+        **overrides: Wire keys to replace, or fields to add.
 
     Returns:
         The raw document mapping.
 
     """
-    fields: dict[str, object] = {
-        "id": SELFIE_ID,
-        "tenantId": TENANT_ID,
-        "eventId": EVENT_ID,
-        "subject": {"kind": "user", "userId": USER_ID},
-        "profileId": PROFILE_ID,
-        "assetId": ASSET_ID,
-        "quality": {"faceCount": 1, "accepted": True},
-        "processing": processing_fields(priority="high"),
-        "spaceKey": SPACE_KEY,
-        "isActive": True,
-        "createdAt": ENQUEUED_AT,
-    }
-    fields.update(overrides)
-    return fields
+    selfie = build_selfie(
+        id=SELFIE_ID,
+        tenant_id=TENANT_ID,
+        event_id=EVENT_ID,
+        subject=build_subject(kind="user", user_id=USER_ID),
+        profile_id=PROFILE_ID,
+        asset_id=ASSET_ID,
+        quality=build_selfie_quality(face_count=1, accepted=True),
+        processing=_processing(priority="high"),
+        space_key=SPACE_KEY,
+        is_active=True,
+        created_at=FIXTURE_INSTANT,
+    )
+    return _wire(selfie, overrides)
 
 
 def profile_fields(**overrides: object) -> dict[str, object]:
     """Return an ``attendeeEventProfiles`` document (schema §15.3).
 
     Args:
-        **overrides: Field values to replace, or fields to add.
+        **overrides: Wire keys to replace, or fields to add.
 
     Returns:
         The raw document mapping.
 
     """
-    fields: dict[str, object] = {
-        "id": PROFILE_ID,
-        "tenantId": TENANT_ID,
-        "eventId": EVENT_ID,
-        "subject": {"kind": "user", "userId": USER_ID},
-        "status": "ready",
-        "activeSelfieId": SELFIE_ID,
-        "matchCount": 38,
-        "lastMatchRunAt": ENQUEUED_AT,
-        "firstMatchNotifiedAt": None,
-        "claimedAt": None,
-        "createdAt": ENQUEUED_AT,
-        "updatedAt": ENQUEUED_AT,
-    }
-    fields.update(overrides)
-    return fields
+    profile = build_attendee_event_profile(
+        id=PROFILE_ID,
+        tenant_id=TENANT_ID,
+        event_id=EVENT_ID,
+        subject=build_subject(kind="user", user_id=USER_ID),
+        status="ready",
+        active_selfie_id=SELFIE_ID,
+        match_count=38,
+        last_match_run_at=FIXTURE_INSTANT,
+        first_match_notified_at=None,
+        claimed_at=None,
+        created_at=FIXTURE_INSTANT,
+        updated_at=FIXTURE_INSTANT,
+    )
+    return _wire(profile, overrides)
 
 
 def media_asset_fields(**overrides: object) -> dict[str, object]:
     """Return a ``mediaAssets`` document (schema §16.1).
 
     Args:
-        **overrides: Field values to replace, or fields to add.
+        **overrides: Wire keys to replace, or fields to add.
 
     Returns:
         The raw document mapping.
 
     """
-    fields: dict[str, object] = {
-        "tenantId": TENANT_ID,
-        "contentHash": CONTENT_HASH,
-        "kind": "event_image",
-        "storage": {
-            "objectKey": "originals/0123456789abcdef",
-            "bytes": 4_812_000,
-            "contentType": "image/jpeg",
-        },
-        "status": "stored",
-        "refCount": 1,
-        "createdAt": ENQUEUED_AT,
-    }
-    fields.update(overrides)
-    return fields
+    asset = build_media_asset(
+        tenant_id=TENANT_ID,
+        content_hash=CONTENT_HASH,
+        kind="event_image",
+        storage=build_stored_object(
+            object_key="originals/0123456789abcdef",
+            bytes=4_812_000,
+            content_type="image/jpeg",
+        ),
+        status="stored",
+        ref_count=1,
+        created_at=FIXTURE_INSTANT,
+    )
+    return _wire(asset, overrides)
 
 
 def face_model_fields(**overrides: object) -> dict[str, object]:
     """Return a ``faceModels`` document (schema §17.2).
 
     Args:
-        **overrides: Field values to replace, or fields to add.
+        **overrides: Wire keys to replace, or fields to add.
 
     Returns:
         The raw document mapping.
 
     """
-    fields: dict[str, object] = {
-        "modelKey": RECOGNITION_MODEL,
-        "role": "recognition",
-        "spaceKey": SPACE_KEY,
-        "vectorPath": f"vectors.{SPACE_KEY}",
-        "dimensions": 512,
-        "similarity": "dotProduct",
-        "vectorIndexName": f"imageFaces_vec_{SPACE_KEY}",
-        "thresholds": {"match": 0.38, "strongMatch": 0.55, "reviewFloor": 0.30},
-        "status": "active",
-        "activatedAt": ENQUEUED_AT,
-        "retiredAt": None,
-    }
-    fields.update(overrides)
-    return fields
+    model = build_face_model(
+        model_key=RECOGNITION_MODEL,
+        role="recognition",
+        space_key=SPACE_KEY,
+        vector_path=f"vectors.{SPACE_KEY}",
+        dimensions=512,
+        similarity="dotProduct",
+        vector_index_name=f"imageFaces_vec_{SPACE_KEY}",
+        thresholds=build_thresholds(match=0.38, strong_match=0.55, review_floor=0.3),
+        status="active",
+        activated_at=FIXTURE_INSTANT,
+        retired_at=None,
+    )
+    return _wire(model, overrides)
 
 
 def platform_settings_fields(**overrides: object) -> dict[str, object]:
     """Return the ``platformSettings`` singleton (schema §20.4).
 
     Args:
-        **overrides: Field values to replace, or fields to add.
+        **overrides: Wire keys to replace, or fields to add.
 
     Returns:
         The raw document mapping.
 
     """
-    fields: dict[str, object] = {
-        "face": {
-            "activeSpaceKey": SPACE_KEY,
-            "matchLimit": 500,
-            "minDetScore": 0.55,
-            "exactSearch": True,
-        },
-        "pipeline": {"leaseMinutes": 10, "maxAttempts": 5, "sweepIntervalSeconds": 120},
-        "updatedAt": ENQUEUED_AT,
-    }
-    fields.update(overrides)
-    return fields
+    settings = build_platform_settings(
+        face=build_face_settings(
+            active_space_key=SPACE_KEY,
+            match_limit=500,
+            min_det_score=0.55,
+            exact_search=True,
+        ),
+        pipeline=build_pipeline_settings(
+            lease_minutes=10,
+            max_attempts=MAX_ATTEMPTS,
+            sweep_interval_seconds=120,
+        ),
+        updated_at=FIXTURE_INSTANT,
+    )
+    return _wire(settings, overrides)
 
 
 def heartbeat_fields(**overrides: object) -> dict[str, object]:
     """Return the heartbeat request body (contract §10.3.2).
 
     Args:
-        **overrides: Field values to replace, or fields to add.
+        **overrides: Wire keys to replace, or fields to add.
 
     Returns:
         The raw request mapping.
 
     """
-    fields: dict[str, object] = {
-        "workerId": WORKER_ID,
-        "version": "1.4.2",
-        "modelKeys": {"detection": DETECTION_MODEL, "recognition": RECOGNITION_MODEL},
-        "inFlight": 8,
-        "capacity": 16,
-        "throughputPerMin": 220,
-        "queueDepthObserved": {"selfie": 0, "image": 4120},
-        "gpu": {"present": True, "utilizationPercent": 78, "memoryUsedMb": 4120},
-    }
-    fields.update(overrides)
-    return fields
+    request = build_heartbeat_request(
+        worker_id=WORKER_ID,
+        version="1.4.2",
+        model_keys=_model_keys(),
+        in_flight=8,
+        capacity=16,
+        throughput_per_min=220,
+        queue_depth_observed=build_queue_depth(selfie=0, image=4120),
+        gpu=build_gpu_state(present=True, utilization_percent=78, memory_used_mb=4120),
+    )
+    return _wire(request, overrides)
 
 
 def heartbeat_response_fields(**overrides: object) -> dict[str, object]:
     """Return the heartbeat response body, the worker's config channel (§10.3.2).
 
     Args:
-        **overrides: Field values to replace, or fields to add.
+        **overrides: Wire keys to replace, or fields to add.
 
     Returns:
         The raw response mapping.
 
     """
-    fields: dict[str, object] = {
-        "acknowledged": True,
-        "activeSpaceKey": SPACE_KEY,
-        "leaseMinutes": 10,
-        "maxAttempts": 5,
-        "pauseRequested": False,
-    }
-    fields.update(overrides)
-    return fields
+    response = build_heartbeat_response(
+        acknowledged=True,
+        active_space_key=SPACE_KEY,
+        lease_minutes=10,
+        max_attempts=MAX_ATTEMPTS,
+        pause_requested=False,
+    )
+    return _wire(response, overrides)
 
 
 def derivative_fields(**overrides: object) -> dict[str, object]:
     """Return the derivative-complete request body (contract §10.3.2).
 
     Args:
-        **overrides: Field values to replace, or fields to add.
+        **overrides: Wire keys to replace, or fields to add.
 
     Returns:
         The raw request mapping.
 
     """
-    fields: dict[str, object] = {
-        "assetId": ASSET_ID,
-        "derivative": "thumbnail",
-        "objectKeyRef": "handle-6c1f",
-        "bytes": 48_120,
-        "width": 600,
-        "height": 900,
-        "format": "webp",
-        "processorVersion": 3,
-        "watermarkVersion": 2,
-        "contentHash": CONTENT_HASH,
-    }
-    fields.update(overrides)
-    return fields
+    request = build_derivative_complete_request(
+        asset_id=ASSET_ID,
+        derivative="thumbnail",
+        object_key_ref="handle-6c1f",
+        bytes=48_120,
+        width=600,
+        height=900,
+        format="webp",
+        processor_version=3,
+        watermark_version=2,
+        content_hash=CONTENT_HASH,
+    )
+    return _wire(request, overrides)
+
+
+def _event_image_report_item() -> EventImageReportItem:
+    """Return the documented successful ``event_image`` report item.
+
+    Returns:
+        The validated ``EventImageReportItem``.
+
+    """
+    item = build_event_image_report_item(
+        kind="event_image",
+        id=IMAGE_ID,
+        outcome="done",
+        face_count=3,
+        duration_ms=3400,
+        model_keys=_model_keys(),
+    )
+    return item
+
+
+def _selfie_report_item() -> SelfieReportItem:
+    """Return the documented successful ``selfie`` report item.
+
+    Returns:
+        The validated ``SelfieReportItem``.
+
+    """
+    item = build_selfie_report_item(
+        kind="selfie",
+        id=SELFIE_ID,
+        outcome="done",
+        quality=build_selfie_report_quality(face_count=1, accepted=True),
+        liveness=build_selfie_report_liveness(passed=True, score=0.91),
+        matches_created=38,
+        match_run_started_at=FIXTURE_INSTANT,
+        duration_ms=900,
+    )
+    return item
 
 
 def event_image_report_fields(**overrides: object) -> dict[str, object]:
     """Return one successful ``event_image`` report item (contract §10.3.2).
 
     Args:
-        **overrides: Field values to replace, or fields to add.
+        **overrides: Wire keys to replace, or fields to add.
 
     Returns:
         The raw item mapping.
 
     """
-    fields: dict[str, object] = {
-        "kind": "event_image",
-        "id": IMAGE_ID,
-        "outcome": "done",
-        "faceCount": 3,
-        "durationMs": 3400,
-        "modelKeys": {"detection": DETECTION_MODEL, "recognition": RECOGNITION_MODEL},
-    }
-    fields.update(overrides)
-    return fields
+    return _wire(_event_image_report_item(), overrides)
 
 
 def selfie_report_fields(**overrides: object) -> dict[str, object]:
     """Return one successful ``selfie`` report item (contract §10.3.2).
 
     Args:
-        **overrides: Field values to replace, or fields to add.
+        **overrides: Wire keys to replace, or fields to add.
 
     Returns:
         The raw item mapping.
 
     """
-    fields: dict[str, object] = {
-        "kind": "selfie",
-        "id": SELFIE_ID,
-        "outcome": "done",
-        "quality": {"faceCount": 1, "accepted": True},
-        "liveness": {"passed": True, "score": 0.91},
-        "matchesCreated": 38,
-        "matchRunStartedAt": ENQUEUED_AT,
-        "durationMs": 900,
-    }
-    fields.update(overrides)
-    return fields
+    return _wire(_selfie_report_item(), overrides)
 
 
 def failed_event_image_report_fields(**overrides: object) -> dict[str, object]:
@@ -400,24 +495,26 @@ def failed_event_image_report_fields(**overrides: object) -> dict[str, object]:
     ``processing.status`` (§1.2), so that verdict has to be reportable.
 
     Args:
-        **overrides: Field values to replace, or fields to add.
+        **overrides: Wire keys to replace, or fields to add.
 
     Returns:
         The raw item mapping.
 
     """
-    fields: dict[str, object] = {
-        "kind": "event_image",
-        "id": IMAGE_ID,
-        "outcome": "failed",
-        "error": {
-            "code": "internal_error",
-            "message": "unclassified pipeline fault",
-            "retryable": True,
-        },
-    }
-    fields.update(overrides)
-    return fields
+    item = build_event_image_report_item(
+        kind="event_image",
+        id=IMAGE_ID,
+        outcome="failed",
+        face_count=3,
+        duration_ms=3400,
+        model_keys=_model_keys(),
+        error=build_report_error(
+            code="internal_error",
+            message="unclassified pipeline fault",
+            retryable=True,
+        ),
+    )
+    return _wire(item, overrides)
 
 
 def failed_selfie_report_fields(**overrides: object) -> dict[str, object]:
@@ -428,25 +525,24 @@ def failed_selfie_report_fields(**overrides: object) -> dict[str, object]:
     §10.3.3) instead of swallowing it.
 
     Args:
-        **overrides: Field values to replace, or fields to add.
+        **overrides: Wire keys to replace, or fields to add.
 
     Returns:
         The raw item mapping.
 
     """
-    fields: dict[str, object] = {
-        "kind": "selfie",
-        "id": SELFIE_ID,
-        "outcome": "failed",
-        "liveness": {"passed": False, "score": 0.11},
-        "error": {
-            "code": "liveness_failed",
-            "message": "screen replay detected",
-            "retryable": False,
-        },
-    }
-    fields.update(overrides)
-    return fields
+    item = build_selfie_report_item(
+        kind="selfie",
+        id=SELFIE_ID,
+        outcome="failed",
+        liveness=build_selfie_report_liveness(passed=False, score=0.11),
+        error=build_report_error(
+            code="liveness_failed",
+            message="screen replay detected",
+            retryable=False,
+        ),
+    )
+    return _wire(item, overrides)
 
 
 def report_fields(**overrides: object) -> dict[str, object]:
@@ -457,18 +553,17 @@ def report_fields(**overrides: object) -> dict[str, object]:
     (openpic-webapp `report/route.ts`, ``reportBodySchema``).
 
     Args:
-        **overrides: Field values to replace, or fields to add.
+        **overrides: Wire keys to replace, or fields to add.
 
     Returns:
         The raw request mapping.
 
     """
-    fields: dict[str, object] = {
-        "workerId": WORKER_ID,
-        "items": [event_image_report_fields(), selfie_report_fields()],
-    }
-    fields.update(overrides)
-    return fields
+    request = build_report_request(worker_id=WORKER_ID)
+    return _wire(
+        request,
+        {"items": [event_image_report_fields(), selfie_report_fields()], **overrides},
+    )
 
 
 def rejected_report_fields(**overrides: object) -> dict[str, object]:
@@ -479,34 +574,28 @@ def rejected_report_fields(**overrides: object) -> dict[str, object]:
     shape the worker's ingress must parse.
 
     Args:
-        **overrides: Field values to replace, or fields to add.
+        **overrides: Wire keys to replace, or fields to add.
 
     Returns:
         The raw rejected-entry mapping.
 
     """
-    fields: dict[str, object] = {
-        "index": 0,
-        "id": IMAGE_ID,
-        "reason": "unknown_item",
-    }
-    fields.update(overrides)
-    return fields
+    entry = build_rejected_item(index=0, id=IMAGE_ID, reason="unknown_item")
+    return _wire(entry, overrides)
 
 
 def report_response_fields(**overrides: object) -> dict[str, object]:
     """Return the report route's 200 body (contract §10.3.2).
 
     Args:
-        **overrides: Field values to replace, or fields to add.
+        **overrides: Wire keys to replace, or fields to add.
 
     Returns:
         The raw response mapping.
 
     """
-    fields: dict[str, object] = {"applied": 0, "leaseLost": 0, "rejected": []}
-    fields.update(overrides)
-    return fields
+    response = build_report_response(applied=0, lease_lost=0)
+    return _wire(response, overrides)
 
 
 def error_locations(refusal: BaseException) -> list[tuple[object, ...]]:
