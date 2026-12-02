@@ -83,8 +83,8 @@ def build_face_match(
     """Build a validated ``FaceMatchDoc``, mirroring schema §17.5.
 
     A profile given here supplies the scope, the subject and ``profileId``; an
-    image supplies ``imageId``. The row is event-scoped, so a profile and an image
-    whose tenant or event disagree is refused.
+    image supplies the scope and ``imageId``. The row is event-scoped, so a
+    profile and an image whose tenant or event disagree is refused.
 
     Args:
         seed: The generation seed.
@@ -114,5 +114,7 @@ def build_face_match(
                 "different (tenantId, eventId) pair"
             )
             raise ValueError(message)
+        overrides.setdefault("tenant_id", image.tenant_id)
+        overrides.setdefault("event_id", image.event_id)
         overrides.setdefault("image_id", image.id)
     return build(FaceMatchDocFactory, seed=seed, **overrides)
