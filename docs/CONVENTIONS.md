@@ -653,7 +653,7 @@ watermark rule assumes the worker owns that write.
 (default 300 s). Upserts are idempotent, so re-scoring is free; the only cost is
 a larger candidate set.
 - **Route:** ADR-0007 here; the durable fix is the sweep carrying the pre-claim
-watermark in the envelope (a §10.4 change), which needs a webapp lane card.
+  watermark in the envelope (a §10.4 change), which needs a webapp lane card.
 
 **Q3 — the contract's §10.3.3 table lists nine codes; the worker reports nine
 reportable ones, two of which that table omits.**
@@ -700,7 +700,8 @@ When one of these is resolved, amend this section **and** the ADR in the same PR
 a note left behind after the contract changes is how the next agent inherits a
 stale rule.
 
----|---|---|---|---|
+| Question | The divergence | Evidence | Behaviour until resolved | Route |
+|---|---|---|---|---|
 | **Q1** | Does the worker emit domain events, or does the report route publish every outcome? §10.3.2 documents `POST /internal/domain-events` as available to the worker and the §10.3 diagram shows the call; the shipped report route publishes the arm itself (`attendee.selfie.rejected` at `report/route.ts:296`, match outcomes per ADR-0808 §3) and no worker producer exists. | `openpic-webapp` `apps/web/src/app/api/v1/internal/worker/report/route.ts`, ADR-0808 §3, ADR-0830 §1 | **Report-only.** The worker opens no outbox client and emits nothing; a duplicate publisher would double-send match notifications. | ADR-0004 here; ask the webapp lane to amend §10.3.2 (remove the worker's outbox option or scope it to future events). |
 | **Q2a** | `match_incremental` has no report kind, so how is the profile projection (`status`, `matchCount`, `lastMatchRunAt`) written? The report body's discriminated union is `event_image \| selfie` only, and its lease predicate cannot match a profile row that was never leased. | `report/route.ts:70-90` (union), `report/route.ts:255-285` (pointer-guarded profile write on the selfie arm only) | The worker writes the projection directly for this kind, pointer-guarded on `activeSelfieId`, and reports nothing. | ADR-0007 here; ask for a `match_incremental` report kind or an explicit "the worker owns this projection" clause. |
 | **Q2b** | The sweep sets `lastMatchRunAt = now` **before** enqueueing, as its claim (`pipeline-sweep.ts:300-305`). The worker's incremental query uses that field as its lower bound, so the faces that triggered the run — created between the last run and the sweep's `now` — fall below it and are never scored. §10.3.1's watermark rule assumes the worker owns the write. | `apps/web/src/server/jobs/pipeline-sweep.ts` step 4; §10.3.1 "watermark rule"; schema §18.1 | Query from `lastMatchRunAt - INCREMENTAL_LOOKBACK_SECONDS` (default 300 s), relying on idempotent upserts to make re-scoring free. | ADR-0007 here; the durable fix is the sweep carrying the pre-claim watermark in the envelope (a §10.4 change), which needs a webapp lane card. |
