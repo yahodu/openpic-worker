@@ -17,8 +17,9 @@ here, landing in the same pull request as the record.
 | --- | ----- | ------ | ---- |
 | `ADR-0008` | Test-spec labels are class-owned, and one card writes the guard module at a time | Accepted | 2026-11-30 |
 | `ADR-0009` | The PR size gate is removed from `pr-checks.yml` | Accepted | 2026-12-01 |
+| `ADR-0011` | Selfie report items carry `durationMs`, and the report route writes it on both arms | Accepted | 2026-12-02 |
 
-**Next free: 0010** — informational only. Never derive a number from this cell;
+**Next free: 0012** — informational only. Never derive a number from this cell;
 see *Allocation* below.
 
 ## Reserved numbers
