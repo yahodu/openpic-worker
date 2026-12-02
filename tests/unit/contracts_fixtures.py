@@ -126,6 +126,7 @@ def event_image_fields(**overrides: object) -> dict[str, object]:
 
     """
     fields: dict[str, object] = {
+        "id": IMAGE_ID,
         "tenantId": TENANT_ID,
         "eventId": EVENT_ID,
         "assetId": ASSET_ID,
@@ -152,6 +153,7 @@ def selfie_fields(**overrides: object) -> dict[str, object]:
 
     """
     fields: dict[str, object] = {
+        "id": SELFIE_ID,
         "tenantId": TENANT_ID,
         "eventId": EVENT_ID,
         "subject": {"kind": "user", "userId": USER_ID},
@@ -178,6 +180,7 @@ def profile_fields(**overrides: object) -> dict[str, object]:
 
     """
     fields: dict[str, object] = {
+        "id": PROFILE_ID,
         "tenantId": TENANT_ID,
         "eventId": EVENT_ID,
         "subject": {"kind": "user", "userId": USER_ID},
