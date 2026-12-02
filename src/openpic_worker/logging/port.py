@@ -28,7 +28,7 @@ from openpic_worker.logging.redaction import redact_fields
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-__all__ = ["LEVELS", "LogRecord", "Logger", "Sink"]
+__all__ = ["LEVELS", "LogRecord", "Logger", "Sink", "now_rfc3339"]
 
 #: The six levels, most severe first (conventions §6.2). The order is the
 #: threshold order: a logger keeps its own level and everything more severe.
@@ -147,7 +147,9 @@ class Logger:
         if _RANK[level] > _RANK[self._level]:
             return
         fields_ = redact_fields({**self._context, **fields}, level=level)
-        record = LogRecord.model_validate({"ts": _now(), "level": level, "event": event, **fields_})
+        record = LogRecord.model_validate(
+            {"ts": now_rfc3339(), "level": level, "event": event, **fields_}
+        )
         self.sink.emit(record)
 
     def fatal(self, event: str, **fields: object) -> None:
@@ -213,6 +215,15 @@ def _checked_level(level: str) -> str:
     return level
 
 
-def _now() -> str:
-    """Return the call's UTC instant as RFC 3339 with milliseconds and ``Z``."""
+def now_rfc3339() -> str:
+    """Return the call's UTC instant as RFC 3339 with milliseconds and ``Z``.
+
+    The shape is the one conventions §6.3 fixes, and it is public because a sink
+    that writes a line of its own (the remote sink's drop line) needs the same
+    timestamp shape.
+
+    Returns:
+        The current UTC instant, e.g. ``2026-12-02T00:00:00.000Z``.
+
+    """
     return datetime.now(UTC).strftime(_TS_FORMAT)[:-3] + "Z"

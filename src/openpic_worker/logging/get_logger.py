@@ -10,6 +10,9 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING
 
+from pydantic import SecretStr
+
+from openpic_worker.config.settings import _INTEGER_BOUNDS, Settings
 from openpic_worker.logging.memory_sink import MemorySink
 from openpic_worker.logging.null_sink import NullSink
 from openpic_worker.logging.port import Logger
@@ -26,6 +29,8 @@ _DEFAULT_SINK = "stdout"
 _DEFAULT_LEVEL = "info"
 _SINK_VARIABLE = "LOG_SINK"
 _LEVEL_VARIABLE = "LOG_LEVEL"
+_SINK_URL_VARIABLE = "LOG_SINK_URL"
+_SINK_CREDENTIAL_VARIABLE = "LOG_SINK_TOKEN"
 
 
 def get_logger(
@@ -53,7 +58,7 @@ def get_logger(
 
 
 def _sink_from_environment() -> Sink:
-    """Return the sink ``LOG_SINK`` names: stdout, memory or null.
+    """Return the sink ``LOG_SINK`` names: stdout, betterstack, memory or null.
 
     Returns:
         The selected sink; stdout is the default and the fallback, because the
@@ -65,6 +70,54 @@ def _sink_from_environment() -> Sink:
         return MemorySink()
     if name == "null":
         return NullSink()
-    # shortcut: only these three sinks exist; betterstack lands in adapters/logging,
-    # and an unknown value keeps the local stdout line instead of killing the boot.
+    if name == "betterstack":
+        return _betterstack_sink()
+    # shortcut: an unknown value is a typo, and it keeps the local stdout line
+    # instead of killing the boot an operator cannot then read.
     return StdoutSink()
+
+
+def _betterstack_sink() -> Sink:
+    """Return the remote sink over its environment endpoint and bounds.
+
+    The import stays here because the adapter pulls ``asyncio`` and ``httpx``,
+    and importing the package must stay free of side effects (conventions §7).
+
+    Returns:
+        The sink the port tees to stdout and ships through ``httpx``.
+
+    """
+    from openpic_worker.adapters.logging.betterstack import BetterStackSink
+
+    return BetterStackSink(
+        url=os.environ.get(_SINK_URL_VARIABLE, ""),
+        token=SecretStr(os.environ.get(_SINK_CREDENTIAL_VARIABLE, "")),
+        batch_size=_sink_integer("LOG_SINK_BATCH_SIZE"),
+        queue_max=_sink_integer("LOG_SINK_QUEUE_MAX"),
+        timeout_ms=_sink_integer("LOG_SINK_TIMEOUT_MS"),
+        retry_budget=_sink_integer("LOG_SINK_RETRY_BUDGET"),
+    )
+
+
+def _sink_integer(name: str) -> int:
+    """Return one ``LOG_SINK_*`` integer, falling back to its documented default.
+
+    ``get_logger()`` runs before ``load_settings()`` (``boot.main``), so the value
+    is still unvalidated and a malformed or out-of-range one must not raise: the
+    boot still owes its fatal line (conventions §6.1, §7).
+
+    Args:
+        name: The environment name, for example ``LOG_SINK_BATCH_SIZE``.
+
+    Returns:
+        The parsed value when it is inside the ``Settings`` bound, otherwise the
+        default ``Settings`` documents for it.
+
+    """
+    default = int(Settings.model_fields[name.lower()].default)
+    minimum, maximum = _INTEGER_BOUNDS[name]
+    try:
+        value = int(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return value if minimum <= value <= maximum else default
