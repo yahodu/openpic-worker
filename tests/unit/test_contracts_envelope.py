@@ -179,11 +179,18 @@ class TestQueueRouting:
         [
             (QueueKind.selfie, Priority.high),
             (QueueKind.event_image, Priority.normal),
-            (QueueKind.match_incremental, Priority.normal),
+            (QueueKind.match_incremental, Priority.high),
         ],
     )
     def test_a_kind_has_one_default_priority(self, kind: QueueKind, priority: Priority) -> None:
-        """A selfie is high; a batch and an incremental re-run can wait."""
+        """Both attendee-facing kinds are high; only a batch image can wait.
+
+        The shipped control plane derives the same way: it enqueues an incremental
+        re-run with ``priority: "high"`` (`openpic-webapp`
+        ``apps/web/src/server/jobs/pipeline-sweep.ts:320``) and its
+        ``defaultPriorityFor`` returns ``high`` for every kind but ``event_image``
+        (``apps/web/src/server/queue/envelope.ts:59``).
+        """
         assert default_priority_for(kind) is priority
 
 

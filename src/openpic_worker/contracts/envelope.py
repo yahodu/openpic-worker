@@ -103,7 +103,7 @@ _QUEUE_BY_PRIORITY: dict[Priority, str] = {
 _DEFAULT_PRIORITY_BY_KIND: dict[QueueKind, Priority] = {
     QueueKind.selfie: Priority.high,
     QueueKind.event_image: Priority.normal,
-    QueueKind.match_incremental: Priority.normal,
+    QueueKind.match_incremental: Priority.high,
 }
 
 
@@ -123,11 +123,15 @@ def queue_key_for(priority: Priority) -> str:
 def default_priority_for(kind: QueueKind) -> Priority:
     """Return the priority a work kind is enqueued with when none is stated.
 
+    The shipped control plane derives the same way: an incremental match re-run
+    is enqueued ``high`` (`openpic-webapp` ``apps/web/src/server/jobs/pipeline-sweep.ts``),
+    and only a batch image drains on ``q:image``.
+
     Args:
         kind: The work kind.
 
     Returns:
-        High for a selfie, normal for a batch image and an incremental re-run.
+        High for a selfie or an incremental re-run, normal for a batch image.
 
     """
     return _DEFAULT_PRIORITY_BY_KIND[kind]
