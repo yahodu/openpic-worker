@@ -99,19 +99,19 @@ class TestLayerVocabulary:
             f"(conventions §3), unregistered {missing}"
         )
 
-    def test_the_default_selection_is_not_gpu_and_not_e2e(
-        self, pytestconfig: pytest.Config
-    ) -> None:
-        """The harness constant and the expression in force must be the same."""
+    def test_the_default_selection_is_not_gpu_and_not_e2e(self) -> None:
+        """The harness constant is the expression conventions §3 states.
+
+        The live ``-m`` option is deliberately not compared: ``pytest -m unit`` and
+        ``pytest -m integration`` are legitimate invocations and must not redden this
+        module, and the configured expression is already pinned from ``pyproject.toml``
+        by ``tests/unit/test_repo_standards.py::TestPytestConfiguration::
+        test_default_selection_excludes_gpu_and_e2e``. What a run actually selects is
+        measured by ``TestCollectedItems`` below.
+        """
         assert DEFAULT_MARKEXPR == "not gpu and not e2e", (
             "the default selection must be 'not gpu and not e2e' (conventions §3), "
             f"got {DEFAULT_MARKEXPR!r}"
-        )
-
-        in_force = " ".join(pytestconfig.option.markexpr.split())
-
-        assert in_force == DEFAULT_MARKEXPR, (
-            f"this run must use the harness default expression, got {in_force!r} from the session"
         )
 
 

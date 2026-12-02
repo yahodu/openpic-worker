@@ -12,6 +12,10 @@ CI and must be able to say so without editing the harness:
 
 - ``DEFAULT_UNIT_BUDGET_SECONDS`` — 60.0, the documented ceiling;
 - ``UNIT_BUDGET_ENV_VAR`` — ``OPENPIC_UNIT_BUDGET_SECONDS``, the override;
+- ``budget_applies_to(markexpr)`` — whether the ceiling governs this run at all: the
+  default selection (and an expression that was not narrowed) only, never
+  ``-m integration`` (the job legitimately runs for 20 minutes), ``-m e2e`` or
+  ``-m unit``;
 - ``budget_violation(durations, limit_seconds)`` — ``None`` inside the budget, a
   message naming the total, the limit and the slowest test outside it. Equal
   durations break on the lexicographically first node id, so the report is stable
@@ -35,6 +39,7 @@ from fixtures import budget
 from fixtures.budget import (
     DEFAULT_UNIT_BUDGET_SECONDS,
     UNIT_BUDGET_ENV_VAR,
+    budget_applies_to,
     budget_violation,
 )
 
@@ -58,6 +63,33 @@ TIED = {
     "tests/unit/test_beta.py::test_two": 30.0,
     "tests/unit/test_alpha.py::test_one": 30.0,
 }
+
+#: The marker expressions the ceiling must and must not govern, with the verdict.
+#: The shipped default and its whitespace variants are the default run; an expression
+#: that names a layer narrows the run to a layer conventions §3 does not bound. The
+#: empty expression stays in the default set: the plugin cannot tell an option the
+#: caller cleared from one the ini file never set.
+BUDGET_SCOPES = [
+    ("not gpu and not e2e", True),
+    ("", True),
+    ("not  gpu and not e2e", True),
+    (" not gpu and not e2e", True),
+    ("not gpu and not e2e ", True),
+    ("integration", False),
+    ("e2e", False),
+    ("unit", False),
+]
+
+BUDGET_SCOPE_IDS = [
+    "default",
+    "empty",
+    "double-space",
+    "leading-space",
+    "trailing-space",
+    "integration",
+    "e2e",
+    "unit",
+]
 
 #: The one node the end-to-end probe runs; it holds a single test, so the slowest
 #: test the plugin names is known in advance.
@@ -110,6 +142,25 @@ class TestBudgetArithmetic:
         assert "tests/unit/test_alpha.py::test_one" in message, (
             "a tie must break on the lexicographically first node id so the report is "
             f"stable, got {message!r}"
+        )
+
+
+class TestBudgetScope:
+    """U8 — the 60 s ceiling belongs to the default run, not to every run."""
+
+    @pytest.mark.parametrize(("markexpr", "expected"), BUDGET_SCOPES, ids=BUDGET_SCOPE_IDS)
+    def test_the_ceiling_governs_the_default_run_only(self, markexpr: str, expected: bool) -> None:
+        """A layer-scoped run must not be failed by the default suite's ceiling.
+
+        Args:
+            markexpr: The ``-m`` expression the session ran under.
+            expected: Whether the budget must be enforced for that expression.
+
+        """
+        assert budget_applies_to(markexpr) is expected, (
+            f"budget_applies_to({markexpr!r}) must be {expected}: conventions §3 binds the "
+            "default run ('not gpu and not e2e'), while '-m integration' is the 20-minute job "
+            "with the compose stack up and '-m e2e' is not the default run either"
         )
 
 

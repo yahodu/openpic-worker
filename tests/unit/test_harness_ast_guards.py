@@ -95,12 +95,14 @@ FORBIDDEN_READS = [
 
 FORBIDDEN_READ_IDS = [call for _, call in FORBIDDEN_READS]
 
-#: The shapes that must stay legal: the injected seam, a seeded generator, a
-#: reference instead of a call, and one timed sleep that is a documented yield.
+#: The shapes that must stay legal: the injected seam, a seeded generator, a state
+#: snapshot that draws nothing, a reference instead of a call, and one timed sleep
+#: that is a documented yield.
 ACCEPTED_SOURCES = [
     ("def read(clock):\n    return clock.now()\n"),
     ("def draw(rng):\n    return rng.random()\n"),
     ("import random\n\n\ndef draw():\n    return random.Random(0).random()\n"),
+    ("import random\n\n\ndef snapshot():\n    return random.getstate()\n"),
     ("import datetime\n\nNOW = datetime.datetime.now\n"),
     ("class Reader:\n    def read(self):\n        return self._clock.now()\n"),
 ]
@@ -109,6 +111,7 @@ ACCEPTED_SOURCE_IDS = [
     "injected-clock",
     "injected-random",
     "seeded-generator",
+    "generator-state",
     "reference",
     "method",
 ]

@@ -18,7 +18,12 @@ where it always runs:
   and never dropped, so the indexes the harness created survive;
 - ``require_compose(services, ps_output)`` — the skip path: when the stack is not
   running the service fixtures ``skip`` with a message naming
-  ``docker compose up -d``, and they never fail.
+  ``docker compose up -d``, and they never fail;
+- ``resolve_credentials(environ, dotenv_text)`` with ``require_credentials(names,
+  credentials)`` — the **one** credential source: the compose stack's credentials
+  come from the ``.env`` text CI seeds with ``cp .env.example .env``, a real export
+  wins over the template, and a name neither supplies (or an exported empty value)
+  skips the service instead of reaching it with a 401.
 
 The stack-dependent half is ``tests/integration/test_harness_services.py``; this
 module also proves the skip path end to end by running that module against a
@@ -42,6 +47,7 @@ from fixtures.services import (
     replica_set_uri,
     require_compose,
     require_credentials,
+    resolve_credentials,
     truncate_all,
 )
 
@@ -73,6 +79,27 @@ RUNNING_PS = '{"Service": "mongo", "State": "running", "Health": "healthy"}\n'
 
 #: The same service after it exited.
 EXITED_PS = '{"Service": "mongo", "State": "exited", "ExitCode": 1}\n'
+
+#: ``.env`` text shaped like the shipped template: a comment, a non-credential key
+#: and the three credentials the compose stack refuses to start without. CI writes
+#: the real ``.env`` from that template, so this is the credential source.
+TEMPLATE_TEXT = "\n".join(
+    (
+        "# --- docker compose only (never read by the worker) ---",
+        "UPSTASH_REDIS_REST_URL=https://redis.example.test",
+        "UPSTASH_REDIS_REST_TOKEN=<upstash-rest-token>",
+        "MINIO_ROOT_USER=<minio-root-user>",
+        "MINIO_ROOT_PASSWORD=<minio-root-password>",
+        "",
+    )
+)
+
+#: The name -> placeholder pairs :data:`TEMPLATE_TEXT` must resolve to.
+TEMPLATE_CREDENTIALS = {
+    "UPSTASH_REDIS_REST_TOKEN": "<upstash-rest-token>",
+    "MINIO_ROOT_USER": "<minio-root-user>",
+    "MINIO_ROOT_PASSWORD": "<minio-root-password>",
+}
 
 
 class _FakeCollection:
@@ -315,4 +342,84 @@ class TestCredentialSkipPath:
         require_credentials(
             ("MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD"),
             {"MINIO_ROOT_USER": "harness-user", "MINIO_ROOT_PASSWORD": "harness-password"},
+        )
+
+
+class TestCredentialSource:
+    """I3 — one credential source, so the integration layer runs in CI and not only by hand.
+
+    ``docker compose`` reads the stack's credentials from ``.env``, which the
+    integration job seeds with ``cp .env.example .env`` and then runs
+    ``pytest -m integration`` without exporting one. A fixture that looked only at
+    ``os.environ`` would skip in the one environment that has the stack up, so the
+    harness resolves the credentials once, from the process environment **and** the
+    ``.env`` text, and ``require_credentials`` refuses only what neither supplies.
+    """
+
+    def test_a_missing_export_falls_back_to_the_template(self) -> None:
+        """A bare process environment must still resolve all three credentials."""
+        resolved = resolve_credentials({}, TEMPLATE_TEXT)
+
+        found = {name: resolved.get(name) for name in TEMPLATE_CREDENTIALS}
+
+        assert found == TEMPLATE_CREDENTIALS, (
+            "the resolver must read NAME=VALUE lines from the .env text, so a process "
+            f"environment with no credential resolves it from the template, got {found}"
+        )
+
+    def test_the_template_credentials_do_not_skip_the_services(self) -> None:
+        """What the template supplies is enough for the fixtures to run, not to skip."""
+        require_credentials(tuple(TEMPLATE_CREDENTIALS), resolve_credentials({}, TEMPLATE_TEXT))
+
+    def test_the_shipped_template_supplies_every_credential(self, repo_root: Path) -> None:
+        """The file CI copies to ``.env`` must satisfy the skip check on its own.
+
+        Args:
+            repo_root: The checkout under test.
+
+        """
+        template = (repo_root / ".env.example").read_text(encoding="utf-8")
+
+        resolved = resolve_credentials({}, template)
+
+        missing = sorted(name for name in TEMPLATE_CREDENTIALS if not resolved.get(name))
+        assert missing == [], (
+            "the integration job seeds .env with 'cp .env.example .env' and exports no "
+            f"credential, so the template must supply all three; {missing} resolved empty"
+        )
+        require_credentials(tuple(TEMPLATE_CREDENTIALS), resolved)
+
+    def test_an_empty_export_is_still_a_missing_credential(self) -> None:
+        """An exported but empty value must not fall back to the template placeholder."""
+        resolved = resolve_credentials({"MINIO_ROOT_USER": ""}, TEMPLATE_TEXT)
+
+        assert resolved.get("MINIO_ROOT_USER") == "", (
+            "an exported empty value is a value the stack cannot accept; it must not be "
+            f"replaced by the template placeholder, got {resolved.get('MINIO_ROOT_USER')!r}"
+        )
+        with pytest.raises(pytest.skip.Exception):
+            require_credentials(("MINIO_ROOT_USER",), resolved)
+
+    def test_an_export_wins_over_the_template(self) -> None:
+        """A real value in the process environment is the one the fixture uses."""
+        resolved = resolve_credentials({"MINIO_ROOT_USER": "harness-user"}, TEMPLATE_TEXT)
+
+        assert resolved.get("MINIO_ROOT_USER") == "harness-user", (
+            "the exported value must win over the template, got "
+            f"{resolved.get('MINIO_ROOT_USER')!r}"
+        )
+        assert resolved.get("MINIO_ROOT_PASSWORD") == "<minio-root-password>", (
+            "an export for one name must not disturb the other names, got "
+            f"{resolved.get('MINIO_ROOT_PASSWORD')!r}"
+        )
+
+    def test_an_inline_comment_is_not_part_of_the_value(self) -> None:
+        """A trailing comment on a ``.env`` line must not become part of the credential."""
+        text = "MINIO_ROOT_USER=harness-user # documented in .env.example\n"
+
+        resolved = resolve_credentials({}, text)
+
+        assert resolved.get("MINIO_ROOT_USER") == "harness-user", (
+            "an inline comment must be stripped from the value, got "
+            f"{resolved.get('MINIO_ROOT_USER')!r}"
         )

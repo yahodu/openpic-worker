@@ -15,8 +15,9 @@ and their sequences are documented, not observed:
   or a non-positive ``step`` is a ``ValueError``, because a clock without a zone
   cannot be compared with the contract's timezone-aware UTC instants.
 - ``seeded_random(seed)`` returns a ``random.Random`` seeded from ``seed``, so two
-  calls with the same seed give the same stream and no call reads the global
-  generator.
+  calls with the same seed give the same stream, no call draws from the global
+  generator, and a draw leaves ``random.getstate()`` untouched — reading the state
+  is not a draw, so a spec may assert it.
 
 The harness does not exist yet: this module is the specification the
 implementation is written against.
@@ -24,6 +25,7 @@ implementation is written against.
 
 from __future__ import annotations
 
+import random
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -158,11 +160,24 @@ class TestSeededRandom:
         )
 
     def test_the_global_generator_is_not_reseeded(self) -> None:
-        """A private seeded generator must not re-seed the process-global one.
+        """A private seeded generator must not re-seed or draw from the global one.
 
-        The global generator is read here through the seam's own module, because a
-        direct ``random.random()`` in a spec is itself a U6 violation.
+        The global state is read through ``random.getstate()``, which draws no value
+        and reads no clock, because a direct ``random.random()`` in a spec is itself a
+        U6 violation. The state comparison is the discriminating half: an
+        implementation that calls ``random.seed(seed)`` and returns the module — the
+        regression this pin names — re-seeds identically on both sides of a stream
+        comparison and would pass it.
         """
+        state_before = random.getstate()
+
+        seeded_random(7).random()
+
+        assert random.getstate() == state_before, (
+            "seeded_random() must draw from a private generator: re-seeding the process "
+            "globals changes random.getstate(), and with it every test's own stream"
+        )
+
         global_stream = [seeded_random(4242).random() for _ in range(STREAM_LENGTH)]
 
         seeded_random(7).random()
