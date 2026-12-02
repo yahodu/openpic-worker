@@ -14,11 +14,18 @@ from __future__ import annotations
 
 import pytest
 from contracts_fixtures import (
+    IMAGE_ID,
+    SELFIE_ID,
     error_locations,
     event_image_report_fields,
+    failed_event_image_report_fields,
+    failed_selfie_report_fields,
     refused_fields,
+    rejected_report_fields,
     report_fields,
+    report_response_fields,
 )
+from openpic_worker.contracts.errors import ErrorCode
 from openpic_worker.contracts.report import (
     EventImageReportItem,
     ReportOutcome,
@@ -128,15 +135,38 @@ class TestReportErrorObject:
 
         assert "stack" in refused_fields(refusal.value)
 
-    def test_refuses_a_code_that_never_crosses_the_boundary(self) -> None:
-        """``internal_error`` is the worker's own bookkeeping, not a wire code."""
-        error = {"code": "internal_error", "message": "unclassified", "retryable": True}
+    @pytest.mark.parametrize(
+        "code",
+        ["no_faces_detected", "lease_lost"],
+        ids=["not-an-error", "abandon-silently"],
+    )
+    def test_refuses_a_code_that_never_crosses_the_boundary(self, code: str) -> None:
+        """``no_faces_detected`` is a ``done`` verdict and ``lease_lost`` is silent."""
+        error = {"code": code, "message": "not an error", "retryable": False}
 
         with pytest.raises(ValidationError) as refusal:
             _request(event_image_report_fields(outcome="failed", error=error))
 
         assert "code" in refused_fields(refusal.value)
-        assert "internal_error" in str(refusal.value)
+
+    def test_a_failed_selfie_item_may_carry_the_liveness_verdict(self) -> None:
+        """A liveness failure is reported: the route owns the terminal status (I6)."""
+        request = _request(failed_selfie_report_fields())
+
+        item = request.items[0]
+        assert isinstance(item, SelfieReportItem)
+        assert item.error is not None
+        assert item.error.code is ErrorCode.liveness_failed
+
+    def test_a_failed_item_may_carry_the_unclassified_internal_error(self) -> None:
+        """§8 turns an unexpected exception into a retryable verdict, so it is reportable."""
+        request = _request(failed_event_image_report_fields())
+
+        item = request.items[0]
+        assert isinstance(item, EventImageReportItem)
+        assert item.error is not None
+        assert item.error.code is ErrorCode.internal_error
+        assert item.error.retryable is True
 
     def test_refuses_a_code_outside_the_taxonomy(self) -> None:
         """No module invents a code string: the enum is the only spelling."""
@@ -158,14 +188,14 @@ class TestOutcomeConsistency:
         with pytest.raises(ValidationError) as refusal:
             _request(event_image_report_fields(outcome="done", error=error))
 
-        assert "error" in str(refusal.value)
+        assert "error" in refused_fields(refusal.value)
 
     def test_refuses_a_failed_item_without_an_error(self) -> None:
         """A failure with no stated cause cannot be triaged by the control plane."""
         with pytest.raises(ValidationError) as refusal:
             _request(event_image_report_fields(outcome="failed"))
 
-        assert "error" in str(refusal.value)
+        assert "error" in refused_fields(refusal.value)
 
 
 class TestReportResponse:
@@ -173,23 +203,41 @@ class TestReportResponse:
 
     def test_reads_the_documented_response_body(self) -> None:
         """``applied``, ``leaseLost`` and ``rejected`` are the three the route returns."""
-        response = ReportResponse.model_validate(
-            {
-                "applied": 3,
-                "leaseLost": 1,
-                "rejected": [{"id": "6704aa000000000000000003", "code": "corrupt_image"}],
-            }
-        )
+        response = ReportResponse.model_validate(report_response_fields(applied=3, leaseLost=1))
 
         assert response.applied == 3
         assert response.lease_lost == 1
+        assert response.rejected == ()
+
+    def test_parses_the_rejected_entries_exactly_as_the_route_sends_them(self) -> None:
+        """A 200 that discarded an item names its ``index``, its ``id`` and a ``reason``."""
+        response = ReportResponse.model_validate(
+            report_response_fields(
+                applied=1,
+                rejected=[
+                    rejected_report_fields(index=0, id=IMAGE_ID, reason="unknown_item"),
+                    rejected_report_fields(index=2, id=SELFIE_ID, reason="profile_withdrawn"),
+                ],
+            )
+        )
+
+        assert [(entry.index, entry.id, entry.reason) for entry in response.rejected] == [
+            (0, IMAGE_ID, "unknown_item"),
+            (2, SELFIE_ID, "profile_withdrawn"),
+        ]
+
+    def test_a_rejected_entry_tolerates_a_field_the_server_adds(self) -> None:
+        """The entry is an ingress too: a new server key must not fail the send."""
+        response = ReportResponse.model_validate(
+            report_response_fields(rejected=[rejected_report_fields(retryAfterMs=500)])
+        )
+
         assert len(response.rejected) == 1
+        assert response.rejected[0].reason == "unknown_item"
 
     def test_tolerates_a_field_the_server_adds(self) -> None:
         """The response is an ingress too: a new server field must not fail the send."""
-        response = ReportResponse.model_validate(
-            {"applied": 0, "leaseLost": 0, "rejected": [], "serverSideBatchId": "b-1"}
-        )
+        response = ReportResponse.model_validate(report_response_fields(serverSideBatchId="b-1"))
 
         assert response.applied == 0
         assert "serverSideBatchId" not in response.model_dump()

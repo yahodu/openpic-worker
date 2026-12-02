@@ -384,6 +384,63 @@ def selfie_report_fields(**overrides: object) -> dict[str, object]:
     return fields
 
 
+def failed_event_image_report_fields(**overrides: object) -> dict[str, object]:
+    """Return one failed ``event_image`` item carrying the unclassified code.
+
+    Conventions §8 turns an unexpected exception into a retryable
+    ``internal_error`` verdict, and the report route owns the terminal
+    ``processing.status`` (§1.2), so that verdict has to be reportable.
+
+    Args:
+        **overrides: Field values to replace, or fields to add.
+
+    Returns:
+        The raw item mapping.
+
+    """
+    fields: dict[str, object] = {
+        "kind": "event_image",
+        "id": IMAGE_ID,
+        "outcome": "failed",
+        "error": {
+            "code": "internal_error",
+            "message": "unclassified pipeline fault",
+            "retryable": True,
+        },
+    }
+    fields.update(overrides)
+    return fields
+
+
+def failed_selfie_report_fields(**overrides: object) -> dict[str, object]:
+    """Return the failed ``selfie`` item the shipped route accepts (I6).
+
+    A liveness verdict is terminal on the photograph, not on the run, so the
+    worker reports the code that produced it (conventions §8.1, contract
+    §10.3.3) instead of swallowing it.
+
+    Args:
+        **overrides: Field values to replace, or fields to add.
+
+    Returns:
+        The raw item mapping.
+
+    """
+    fields: dict[str, object] = {
+        "kind": "selfie",
+        "id": SELFIE_ID,
+        "outcome": "failed",
+        "liveness": {"passed": False, "score": 0.11},
+        "error": {
+            "code": "liveness_failed",
+            "message": "screen replay detected",
+            "retryable": False,
+        },
+    }
+    fields.update(overrides)
+    return fields
+
+
 def report_fields(**overrides: object) -> dict[str, object]:
     """Return a report request body holding the two arm examples.
 
@@ -397,6 +454,44 @@ def report_fields(**overrides: object) -> dict[str, object]:
     fields: dict[str, object] = {
         "items": [event_image_report_fields(), selfie_report_fields()],
     }
+    fields.update(overrides)
+    return fields
+
+
+def rejected_report_fields(**overrides: object) -> dict[str, object]:
+    """Return one entry of the report response's ``rejected`` array.
+
+    The shipped route answers ``{index, id, reason}`` for an item it discarded
+    (openpic-webapp `report/route.ts`, ``rejectedItemSchema``), so this is the
+    shape the worker's ingress must parse.
+
+    Args:
+        **overrides: Field values to replace, or fields to add.
+
+    Returns:
+        The raw rejected-entry mapping.
+
+    """
+    fields: dict[str, object] = {
+        "index": 0,
+        "id": IMAGE_ID,
+        "reason": "unknown_item",
+    }
+    fields.update(overrides)
+    return fields
+
+
+def report_response_fields(**overrides: object) -> dict[str, object]:
+    """Return the report route's 200 body (contract §10.3.2).
+
+    Args:
+        **overrides: Field values to replace, or fields to add.
+
+    Returns:
+        The raw response mapping.
+
+    """
+    fields: dict[str, object] = {"applied": 0, "leaseLost": 0, "rejected": []}
     fields.update(overrides)
     return fields
 

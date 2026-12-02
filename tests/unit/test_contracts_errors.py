@@ -33,8 +33,11 @@ TAXONOMY: tuple[tuple[str, bool | None], ...] = (
     ("internal_error", True),
 )
 
-#: The codes a report error object may carry: contract §10.3.3 minus the two
-#: rows that are not errors. The three internal codes never cross the boundary.
+#: The nine codes a report error object may carry: conventions §8.1 minus the
+#: two rows that are not errors. Both internal codes cross the boundary, because
+#: the report route owns the terminal ``processing.status``: a liveness verdict
+#: and an unclassified failure must be reportable, or the item never goes
+#: terminal and its expired lease requeues it forever.
 REPORTABLE: tuple[str, ...] = (
     "download_failed",
     "corrupt_image",
@@ -43,6 +46,8 @@ REPORTABLE: tuple[str, ...] = (
     "inference_timeout",
     "oom",
     "vector_search_failed",
+    "liveness_failed",
+    "internal_error",
 )
 
 
@@ -67,16 +72,16 @@ class TestTaxonomy:
 
     @pytest.mark.parametrize("code", REPORTABLE)
     def test_a_contract_error_code_may_cross_the_boundary(self, code: str) -> None:
-        """§10.3.3's seven error codes are the ones a report may carry."""
+        """Every §8.1 code that is an error is one a report may carry."""
         assert ErrorCode(code).is_reportable is True
 
     @pytest.mark.parametrize(
         "code",
-        ["no_faces_detected", "lease_lost", "liveness_failed", "internal_error"],
-        ids=["not-an-error", "abandon-silently", "internal", "unclassified"],
+        ["no_faces_detected", "lease_lost"],
+        ids=["not-an-error", "abandon-silently"],
     )
-    def test_a_non_wire_code_never_crosses_the_boundary(self, code: str) -> None:
-        """Two of these are not errors, and the other two are internal to the worker."""
+    def test_a_non_error_code_never_crosses_the_boundary(self, code: str) -> None:
+        """The two rows that are not errors are exactly the two a report never carries."""
         assert ErrorCode(code).is_reportable is False
 
 

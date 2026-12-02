@@ -267,7 +267,8 @@ class TestUnknownEnums:
         )
 
         warnings = _records(sink)
-        assert [record["field"] for record in warnings] == ["processing.status", "visibility"]
+        assert len(warnings) == 2
+        assert {record["field"] for record in warnings} == {"processing.status", "visibility"}
 
     def test_a_known_value_logs_nothing(self) -> None:
         """The warn is for a genuine drift, not a per-item tax on every batch."""
