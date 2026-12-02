@@ -128,6 +128,12 @@ class TestNoFacesVerdict:
         """A reclaimed lease is abandoned silently: writing anything duplicates faces."""
         assert outcome_for_code(ErrorCode.lease_lost) is None
 
-    def test_a_real_failure_maps_to_the_failed_outcome(self) -> None:
-        """Every other wire code is a failure with an error object."""
-        assert outcome_for_code(ErrorCode.download_failed) is ReportOutcome.failed
+    @pytest.mark.parametrize("code", REPORTABLE)
+    def test_every_reportable_code_maps_to_the_failed_outcome(self, code: str) -> None:
+        """Each of the nine wire codes is a failure carrying an error object.
+
+        ``no_faces_detected`` is the only ``done`` code and ``lease_lost`` the only
+        silent one, so a partial mapping that returns ``None`` for a reportable
+        code fails here rather than at the report route.
+        """
+        assert outcome_for_code(ErrorCode(code)) is ReportOutcome.failed

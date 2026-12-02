@@ -28,6 +28,7 @@ from contracts_fixtures import (
     rejected_report_fields,
     report_fields,
     report_response_fields,
+    selfie_report_fields,
 )
 from openpic_worker.contracts.errors import ErrorCode
 from openpic_worker.contracts.report import (
@@ -94,6 +95,28 @@ class TestReportBatch:
             ReportRequest.model_validate(report_fields(workerId=""))
 
         assert ("workerId",) in error_locations(refusal.value)
+
+    def test_the_outcome_enum_is_the_three_the_route_ships(self) -> None:
+        """``skipped`` is a documented, shipped outcome, not a synonym for ``failed``."""
+        assert {outcome.value for outcome in ReportOutcome} == {"done", "failed", "skipped"}
+
+    def test_a_skipped_event_image_item_validates_without_an_error(self) -> None:
+        """The route treats ``skipped`` as terminal success, so it carries no error."""
+        request = _request(event_image_report_fields(outcome="skipped"))
+
+        item = request.items[0]
+        assert isinstance(item, EventImageReportItem)
+        assert item.outcome is ReportOutcome.skipped
+        assert item.error is None
+
+    def test_a_skipped_selfie_item_validates_without_an_error(self) -> None:
+        """Both arms may skip; a selfie the worker declines to process is not a failure."""
+        request = _request(selfie_report_fields(outcome="skipped"))
+
+        item = request.items[0]
+        assert isinstance(item, SelfieReportItem)
+        assert item.outcome is ReportOutcome.skipped
+        assert item.error is None
 
     def test_accepts_a_batch_of_exactly_one_hundred(self) -> None:
         """The cap's inclusive side is what a full claim batch sends."""
@@ -215,6 +238,15 @@ class TestOutcomeConsistency:
 
         with pytest.raises(ValidationError) as refusal:
             _request(event_image_report_fields(outcome="done", error=error))
+
+        assert "error" in refused_fields(refusal.value)
+
+    def test_refuses_a_skipped_item_that_carries_an_error(self) -> None:
+        """``skipped`` is terminal success too, so an error object beside it is drift."""
+        error = {"code": "corrupt_image", "message": "truncated JPEG", "retryable": False}
+
+        with pytest.raises(ValidationError) as refusal:
+            _request(event_image_report_fields(outcome="skipped", error=error))
 
         assert "error" in refused_fields(refusal.value)
 

@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, cast
 import pytest
 from contracts_fixtures import (
     TRACE_ID,
+    USER_ID,
     event_image_fields,
     event_image_report_fields,
     face_model_fields,
@@ -173,7 +174,19 @@ class TestReadModelsAreForwardCompatible:
 
 
 class TestUnknownEnums:
-    """U7 — an unknown enum on read falls back and warns; on write it is refused."""
+    """U7 — an unknown enum on read falls back and warns; on write it is refused.
+
+    The fallback is per **field**, not per model. The documented defaults are:
+
+    ``processing.status`` → ``unknown``; ``processing.priority`` → ``normal``;
+    ``processing.lastError.code`` → ``internal_error``; ``visibility`` →
+    ``hidden`` (fail closed); profile ``status`` → ``unknown``; media
+    ``status`` and media ``kind`` → ``unknown``; ``subject.kind`` →
+    ``anonymous`` (never attribute a face to an account it cannot identify);
+    ``faceModels.role`` and ``faceModels.similarity`` → ``unknown`` (never load
+    or query under a role or function the worker cannot read); ``faceModels``
+    ``status`` → ``retired`` (never serve a model whose status is unknown).
+    """
 
     def test_an_unknown_processing_status_falls_back_to_unknown(self) -> None:
         """A status the worker does not know is never guessed at, and never crashes the batch."""
@@ -253,6 +266,107 @@ class TestUnknownEnums:
         assert warning["field"] == "status"
         assert warning["unknownValue"] == "quarantine_pending"
         assert warning["fallback"] == "unknown"
+
+    def test_an_unknown_processing_priority_is_treated_as_normal(self) -> None:
+        """An unreadable priority never promotes work above the selfie queue."""
+        logger, sink = _logger()
+
+        document = EventImageDoc.model_validate(
+            event_image_fields(processing=processing_fields(priority="urgent")),
+            context={"logger": logger},
+        )
+
+        assert document.processing.priority.value == "normal"
+        warning = _single_warning(sink)
+        assert warning["field"] == "processing.priority"
+        assert warning["unknownValue"] == "urgent"
+        assert warning["fallback"] == "normal"
+
+    def test_an_unknown_selfie_subject_kind_is_treated_as_anonymous(self) -> None:
+        """A face is never attributed to an account kind the worker cannot identify."""
+        logger, sink = _logger()
+
+        document = SelfieDoc.model_validate(
+            selfie_fields(subject={"kind": "workspace", "userId": USER_ID}),
+            context={"logger": logger},
+        )
+
+        assert document.subject.kind.value == "anonymous"
+        warning = _single_warning(sink)
+        assert warning["field"] == "subject.kind"
+        assert warning["unknownValue"] == "workspace"
+        assert warning["fallback"] == "anonymous"
+
+    def test_an_unknown_profile_subject_kind_is_treated_as_anonymous(self) -> None:
+        """The profile's subject is the same closed set as the selfie's."""
+        logger, sink = _logger()
+
+        document = AttendeeEventProfileDoc.model_validate(
+            profile_fields(subject={"kind": "workspace", "userId": USER_ID}),
+            context={"logger": logger},
+        )
+
+        assert document.subject.kind.value == "anonymous"
+        warning = _single_warning(sink)
+        assert warning["field"] == "subject.kind"
+        assert warning["unknownValue"] == "workspace"
+        assert warning["fallback"] == "anonymous"
+
+    def test_an_unknown_media_asset_kind_falls_back_to_unknown(self) -> None:
+        """``kind`` selects the retention rule, so an unreadable one matches no rule."""
+        logger, sink = _logger()
+
+        document = MediaAssetDoc.model_validate(
+            media_asset_fields(kind="event_video"), context={"logger": logger}
+        )
+
+        assert document.kind.value == "unknown"
+        warning = _single_warning(sink)
+        assert warning["field"] == "kind"
+        assert warning["unknownValue"] == "event_video"
+        assert warning["fallback"] == "unknown"
+
+    def test_an_unknown_face_model_role_falls_back_to_unknown(self) -> None:
+        """``role`` selects which sub-model loads; an unreadable role loads none."""
+        logger, sink = _logger()
+
+        document = FaceModelDoc.model_validate(
+            face_model_fields(role="landmark3d_v2"), context={"logger": logger}
+        )
+
+        assert document.role.value == "unknown"
+        warning = _single_warning(sink)
+        assert warning["field"] == "role"
+        assert warning["unknownValue"] == "landmark3d_v2"
+        assert warning["fallback"] == "unknown"
+
+    def test_an_unknown_face_model_similarity_falls_back_to_unknown(self) -> None:
+        """Guessing the similarity function would silently mis-rank every match."""
+        logger, sink = _logger()
+
+        document = FaceModelDoc.model_validate(
+            face_model_fields(similarity="hamming"), context={"logger": logger}
+        )
+
+        assert document.similarity.value == "unknown"
+        warning = _single_warning(sink)
+        assert warning["field"] == "similarity"
+        assert warning["unknownValue"] == "hamming"
+        assert warning["fallback"] == "unknown"
+
+    def test_an_unknown_face_model_status_is_treated_as_retired(self) -> None:
+        """Fail closed: a model whose status cannot be read is never served."""
+        logger, sink = _logger()
+
+        document = FaceModelDoc.model_validate(
+            face_model_fields(status="evaluating"), context={"logger": logger}
+        )
+
+        assert document.status.value == "retired"
+        warning = _single_warning(sink)
+        assert warning["field"] == "status"
+        assert warning["unknownValue"] == "evaluating"
+        assert warning["fallback"] == "retired"
 
     def test_two_unknown_values_log_one_warning_each(self) -> None:
         """The line is per occurrence and names its own field, so a typo stays traceable."""
