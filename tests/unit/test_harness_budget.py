@@ -32,7 +32,11 @@ runs the same integration-marked probe under ``-m integration`` and then under
 the shipped default selection. The first run must stay green — the compose job
 legitimately runs for 20 minutes — and the second must be failed by the ceiling.
 A hook that ignores the predicate fails the first arm; a dead plugin fails the
-second, so neither arm can pass vacuously.
+second, so neither arm can pass vacuously. The probe body spends a fixed 0.2 s of
+measured work so the in-scope arm is deterministically over budget: the plugin
+sums ``call`` durations, and an empty body measures ~0.1 ms, which straddles the
+tiny ceiling and makes the arm flaky. ``TestPluginWiring`` proves separately that
+the shipped ceiling fires a slow run in this checkout.
 
 The harness does not exist yet: this module is the specification the
 implementation is written against.
@@ -107,23 +111,38 @@ PROBE_NODE = "tests/unit/test_package_import.py::test_the_package_imports_inside
 #: A budget no interpreter start can meet, used to force the violation.
 IMPOSSIBLE_BUDGET = "0.0001"
 
+#: The measured work the probe body spends, in seconds. The plugin sums every test's
+#: ``call`` duration, and an empty body measures ~0.1 ms, which straddles
+#: :data:`IMPOSSIBLE_BUDGET` and made the in-scope arm nondeterministic. 0.2 s is
+#: 2000x the ceiling — the margin the pre-existing ``PROBE_NODE`` run relies on — so
+#: the same item is over budget on every run, on any clock.
+PROBE_WORK_SECONDS = 0.2
+
 #: One nested run starts a full interpreter; 120 s only bounds a hung one.
 _PROBE_TIMEOUT_SECONDS = 120
 
 #: The integration-marked probe. It holds one item and requests no fixture, so an
-#: ``-m integration`` run over it is an interpreter start, not the compose job.
-INTEGRATION_PROBE = '''"""Integration-marked probe: the default ceiling must not govern this run."""
+#: ``-m integration`` run over it is an interpreter start, not the compose job. The
+#: body spends :data:`PROBE_WORK_SECONDS` of measured work, so the in-scope arm is
+#: over the ceiling by a wide margin instead of by whatever an empty body happens to
+#: measure.
+INTEGRATION_PROBE = f'''"""Integration probe: the ceiling's scope decides this run's outcome."""
 
 from __future__ import annotations
+
+import time
 
 import pytest
 
 pytestmark = pytest.mark.integration
 
+#: Measured work, so an in-scope run is over budget on any clock.
+PROBE_WORK_SECONDS = {PROBE_WORK_SECONDS!r}
+
 
 def test_an_out_of_scope_item_is_never_failed_by_the_default_ceiling() -> None:
-    """One fast item: only the ceiling's scope can fail this run."""
-    assert True
+    """Spend {PROBE_WORK_SECONDS!r} s: only the ceiling's scope can fail this run."""
+    time.sleep(PROBE_WORK_SECONDS)
 '''
 
 #: The probe module's file name. It deliberately avoids the word "budget", so the
@@ -207,6 +226,13 @@ class TestBudgetScopeEndToEnd:
         The predicate alone does not close the finding: a ``pytest_sessionfinish``
         that never asks it is green against every ``TestBudgetScope`` row, while
         reddening the compose job the rule exists to protect.
+
+        The probe body spends :data:`PROBE_WORK_SECONDS` of measured work rather than
+        a bare ``assert True``: the plugin sums ``call`` durations, an empty body
+        measures ~0.1 ms, and that straddles a 0.0001 s ceiling — measured at 5 above
+        and 5 below in 10 runs, so the in-scope arm passed or failed by chance. At
+        0.2 s the same item is over budget on every run, and the out-of-scope arm is
+        still decided by the scope rule alone.
 
         Args:
             probe_directory: The throwaway package the probe is written to.
