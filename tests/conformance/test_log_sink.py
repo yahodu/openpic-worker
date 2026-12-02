@@ -209,11 +209,16 @@ class TestSinkConformance:
         """The port owns the caller; a sink may never fail it (conventions §6.1)."""
         harness = build()
 
-        assert harness.emit(_record()) is None
-        assert harness.sink.flush() is None
+        emitted = harness.emit(_record())
+        flushed = harness.sink.flush()
         await harness.shutdown()
-        assert harness.sink.close() is None
-        assert harness.sink.close() is None
+        first_close = harness.sink.close()
+        second_close = harness.sink.close()
+
+        assert emitted is None
+        assert flushed is None
+        assert first_close is None
+        assert second_close is None
 
     async def test_every_retained_record_reaches_the_observer_in_order(
         self, build: Callable[[], SinkHarness]

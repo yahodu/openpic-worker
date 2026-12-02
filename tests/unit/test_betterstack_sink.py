@@ -729,8 +729,11 @@ class TestClose:
 
         sink.emit(_record())
         await sink.aclose()
-        assert sink.close() is None
-        assert sink.close() is None
+        first_close = sink.close()
+        second_close = sink.close()
+
+        assert first_close is None
+        assert second_close is None
 
     async def test_close_without_an_emitted_record_is_a_no_op(self) -> None:
         """A sink nobody wrote to makes no request and raises nothing."""
