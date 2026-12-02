@@ -216,14 +216,18 @@ class TestFaceMatchDocument:
         assert (row.seen_at, row.hidden_at) == (None, None)
 
     def test_created_at_is_required(self) -> None:
-        """§17.5 stamps every row when it is created, so an absent one is refused."""
+        """§17.5 stamps every row when it is created, so an absent one is refused.
+
+        pydantic reports a *missing* field under its alias (``loc_by_alias``), so the
+        refusal names ``createdAt``; a rejected value still names the python field.
+        """
         mapping = _row().model_dump(by_alias=False)
         del mapping["created_at"]
 
         with pytest.raises(ValidationError) as refusals:
             FaceMatchDoc.model_validate(mapping)
 
-        assert _refused_fields(refusals.value) == ["created_at"]
+        assert _refused_fields(refusals.value) == ["createdAt"]
 
     @pytest.mark.parametrize("field", TIMESTAMP_FIELDS)
     def test_a_naive_timestamp_is_refused(self, field: str) -> None:
@@ -315,8 +319,12 @@ class TestFaceMatchDocument:
         assert FaceMatchDoc.model_validate_json(row.model_dump_json()) == row
 
     def test_the_timestamps_serialise_as_rfc_3339_utc(self) -> None:
-        """One timestamp shape, with milliseconds and a trailing ``Z`` (conventions §4)."""
-        dumped = _row(seen_at=INSTANT).model_dump(by_alias=True)
+        """One timestamp shape, with milliseconds and a trailing ``Z`` (conventions §4).
+
+        ``UtcDateTime`` carries ``when_used="json"``, so the wire spelling exists only
+        in JSON mode; the python mode dump keeps ``datetime`` objects.
+        """
+        dumped = _row(seen_at=INSTANT).model_dump(mode="json", by_alias=True)
 
         created_at = dumped["createdAt"]
         assert dumped["seenAt"] == INSTANT
