@@ -69,6 +69,7 @@ REGISTERED_MARKERS = ["unit", "integration", "gpu", "e2e", "docs"]
 #: The layer marker each test directory must declare (conventions §3).
 DIRECTORY_LAYER_MARKERS = {
     "tests/unit": "unit",
+    "tests/conformance": "unit",
     "tests/integration": "integration",
     "tests/e2e": "e2e",
 }

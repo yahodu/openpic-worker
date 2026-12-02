@@ -7,7 +7,10 @@ name = "openpic-worker"
 description = "The OpenPic background worker (OP-153 skeleton; docs/CONVENTIONS.md)."
 requires-python = ">=3.12,<3.13"
 dynamic = ["version"]
-dependencies = ["pydantic>=2.11"]
+dependencies = [
+    "httpx>=0.29.0",
+    "pydantic>=2.11",
+]
 
 [dependency-groups]
 # The toolchain the gates of conventions §8 and §10 pin. `ty` is Astral's
@@ -16,6 +19,7 @@ dev = [
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
+    "respx>=0.23.1",
     "ruff>=0.17.6",
     "ty>=0.0.114",
 ]
@@ -96,6 +100,11 @@ ignore = [
     "D213",  # conflicting pair: D212 (summary on the first line) is the chosen shape
 ]
 
+# The remote sink constructor is its configuration surface: the contract fixes
+# one keyword per knob (conventions §6.1, §7), so 11 is the widest signature here.
+[tool.ruff.lint.pylint]
+max-args = 11
+
 [tool.ruff.lint.per-file-ignores]
 # Tests assert with bare `assert` (S101), compare literal ids (PLR2004) and run
 # the gate commands themselves through subprocess with a fixed argument vector
@@ -104,6 +113,12 @@ ignore = [
     "S101",  # specs assert with a bare assert
     "PLR2004",  # specs compare literal ids
     "S603",  # specs run a fixed argument vector through subprocess
+]
+# The vendor adapter pulls `asyncio` and `httpx`, so importing the package would
+# import `ssl` and open a socket before start-up; the sink is imported on first
+# use instead, which is what conventions §7 requires of the import.
+"src/openpic_worker/logging/get_logger.py" = [
+    "PLC0415",  # the adapter import is deferred so the package import stays side-effect free
 ]
 
 [tool.ty.src]
