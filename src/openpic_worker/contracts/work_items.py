@@ -311,9 +311,12 @@ class EventImageDoc(ReadModel):
 
     This is a read model: the worker reads the stored document and reports its
     result; an unknown field is ignored, so it is the only difference from a
-    write twin, and a v1 field cannot crash a batch.
+    write twin, and a v1 field cannot crash a batch. The document keeps its
+    ``_id`` as ``id`` (no ``_id`` alias); the seam that hex-encodes a BSON
+    ``ObjectId`` into this JSON-shaped model is not owned by this lane.
     """
 
+    id: ObjectIdHex
     tenant_id: ObjectIdHex
     event_id: ObjectIdHex
     asset_id: ObjectIdHex
@@ -359,9 +362,12 @@ class SelfieDoc(ReadModel):
 
     This is a read model: the worker reads the stored document and reports its
     result; an unknown field is ignored, so it is the only difference from a
-    write twin, and a v1 field cannot crash a batch.
+    write twin, and a v1 field cannot crash a batch. The document keeps its
+    ``_id`` as ``id`` (no ``_id`` alias); the seam that hex-encodes a BSON
+    ``ObjectId`` into this JSON-shaped model is not owned by this lane.
     """
 
+    id: ObjectIdHex
     tenant_id: ObjectIdHex
     event_id: ObjectIdHex
     subject: Subject
@@ -379,9 +385,12 @@ class AttendeeEventProfileDoc(ReadModel):
 
     This is a read model: the worker reads the stored document and reports its
     result; an unknown field is ignored, so it is the only difference from a
-    write twin, and a v1 field cannot crash a batch.
+    write twin, and a v1 field cannot crash a batch. The document keeps its
+    ``_id`` as ``id`` (no ``_id`` alias); the seam that hex-encodes a BSON
+    ``ObjectId`` into this JSON-shaped model is not owned by this lane.
     """
 
+    id: ObjectIdHex
     tenant_id: ObjectIdHex
     event_id: ObjectIdHex
     subject: Subject

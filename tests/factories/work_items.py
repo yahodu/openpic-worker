@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from openpic_worker.contracts.envelope import QueueKind
 from openpic_worker.contracts.work_items import (
     AttendeeEventProfileDoc,
     EventImageDoc,
@@ -254,6 +255,7 @@ provide(
 )
 provide(
     EventImageDocFactory,
+    id=object_id,
     tenant_id=object_id,
     event_id=object_id,
     asset_id=object_id,
@@ -264,6 +266,7 @@ provide(
 )
 provide(
     SelfieDocFactory,
+    id=object_id,
     tenant_id=object_id,
     event_id=object_id,
     profile_id=object_id,
@@ -275,6 +278,7 @@ provide(
 )
 provide(
     AttendeeEventProfileDocFactory,
+    id=object_id,
     tenant_id=object_id,
     event_id=object_id,
     subject=_subject,
@@ -394,7 +398,9 @@ def build_event_image(
 ) -> EventImageDoc:
     """Build a validated ``EventImageDoc``, mirroring schema §16.3.
 
-    An envelope given here supplies the tenant and event the document belongs to.
+    An envelope given here supplies the document's identity and scope; only an
+    ``event_image`` envelope names an ``eventImages`` document, so another kind
+    is refused.
 
     Args:
         seed: The generation seed.
@@ -404,8 +410,18 @@ def build_event_image(
     Returns:
         The validated document.
 
+    Raises:
+        ValueError: When the envelope is not an ``event_image`` envelope.
+
     """
     if envelope is not None:
+        if envelope.kind is not QueueKind.event_image:
+            message = (
+                f"an eventImages document is pointed at by an event_image envelope, "
+                f"not {envelope.kind.value!r}"
+            )
+            raise ValueError(message)
+        overrides.setdefault("id", envelope.id)
         overrides.setdefault("tenant_id", envelope.tenant_id)
         overrides.setdefault("event_id", envelope.event_id)
     return build(EventImageDocFactory, seed=seed, **overrides)
@@ -433,8 +449,9 @@ def build_selfie(
 ) -> SelfieDoc:
     """Build a validated ``SelfieDoc``, mirroring schema §16.4.
 
-    A profile given here supplies the scope the selfie belongs to — tenant, event
-    and subject — so a caller never hand-builds a graph of related documents.
+    A profile given here supplies the scope the selfie belongs to — tenant, event,
+    subject and the profile id the match query joins on — so a caller never
+    hand-builds a graph of related documents.
 
     Args:
         seed: The generation seed.
@@ -449,6 +466,7 @@ def build_selfie(
         overrides.setdefault("tenant_id", profile.tenant_id)
         overrides.setdefault("event_id", profile.event_id)
         overrides.setdefault("subject", profile.subject)
+        overrides.setdefault("profile_id", profile.id)
     return build(SelfieDocFactory, seed=seed, **overrides)
 
 

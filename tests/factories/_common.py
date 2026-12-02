@@ -133,10 +133,22 @@ def build[ModelT: BaseModel](
     Returns:
         The validated model instance.
 
+    Raises:
+        TypeError: When an override names neither a model field nor a
+            relationship the calling builder consumed.
+
     """
+    model = factory.__model__
+    unknown = sorted(name for name in overrides if name not in model.model_fields)
+    if unknown:
+        message = (
+            f"{model.__name__} has no field {unknown[0]!r}: a relationship kwarg belongs to the "
+            "builder that knows it, and a typo must not be dropped"
+        )
+        raise TypeError(message)
     factory.seed_random(seed)
     generated = factory.build()
-    return factory.__model__.model_validate({**generated.model_dump(by_alias=False), **overrides})
+    return model.model_validate({**generated.model_dump(by_alias=False), **overrides})
 
 
 def build_embedding(
