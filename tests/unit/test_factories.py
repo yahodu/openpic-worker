@@ -45,6 +45,7 @@ from openpic_worker.contracts.work_items import (
     ProcessingState,
     ProcessingStatus,
     SelfieDoc,
+    Subject,
 )
 from pydantic import BaseModel, ValidationError
 
@@ -275,6 +276,14 @@ def _refused_fields(refusal: ValidationError) -> list[object]:
 #: An event id no generated document carries, so a cross-event pair is provably crossed.
 OTHER_EVENT_ID = "6706dd00000000000000000f"
 
+#: A seed whose generated stream differs from the default one, so a value copied from
+#: another document reddens the row instead of coinciding with the generated value.
+OTHER_SEED = 7
+
+#: A profile owner no generated subject carries: the subject factory leaves both account
+#: ids empty, so a dropped copy of the profile's subject is provable.
+PROFILE_USER_ID = "6706dd0000000000000000a2"
+
 
 class _IdentityDocument(Protocol):
     """The one field these pins read from a document that exposes its own ``_id``."""
@@ -456,7 +465,10 @@ class TestRelatedFactories:
 
     def test_a_face_match_built_from_a_profile_and_an_image_carries_both_ids(self) -> None:
         """A match row references the profile, the image, and the profile's scope."""
-        profile = _build(AttendeeEventProfileDoc)
+        # The generated subject leaves both account ids empty, so only an explicit one
+        # keeps the subject clause red when the copy is dropped.
+        subject = _build(Subject, kind="user", user_id=PROFILE_USER_ID)
+        profile = _build(AttendeeEventProfileDoc, subject=subject)
         image = _build(EventImageDoc, tenant_id=profile.tenant_id, event_id=profile.event_id)
 
         match = cast("_MatchRow", _helper("build_face_match")(profile=profile, image=image))
@@ -478,7 +490,9 @@ class TestRelatedFactories:
 
     def test_an_event_image_built_from_an_event_image_envelope_carries_its_id(self) -> None:
         """§10.4 spends the envelope's ``id`` slot on the work item id, which is the image _id."""
-        envelope = _build(QueueEnvelope, kind=QueueKind.event_image)
+        # A different seed gives the envelope the id the image's own stream cannot draw,
+        # so a dropped copy reddens the row instead of coinciding with the generated one.
+        envelope = _build(QueueEnvelope, kind=QueueKind.event_image, seed=OTHER_SEED)
 
         assert "id" in EventImageDoc.model_fields, (
             "an eventImages document must expose the `_id` the claim/lease write targets"
