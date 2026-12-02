@@ -22,6 +22,7 @@ import json
 import re
 import tomllib
 from datetime import UTC, datetime, timedelta
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -55,27 +56,31 @@ TS_PATTERN = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\Z")
 #: tight enough that a wrong clock or a non-UTC offset fails.
 CLOCK_TOLERANCE = timedelta(seconds=1)
 
-#: An HTTP client or a vendor logging SDK, spelled as its top-level module.
-FORBIDDEN_IMPORTS = frozenset(
+#: An HTTP client, an SDK or a datastore driver, spelled as its top-level module.
+#: Domain code talks to a port, so it names none of these; an adapter owns the
+#: client the port hides (conventions §1.2, §6.6).
+CLIENT_LIBRARIES = frozenset(
     {
         "aiohttp",
         "boto3",
         "botocore",
         "httpx",
-        "loguru",
         "motor",
         "pymongo",
         "redis",
         "requests",
-        "sentry_sdk",
-        "structlog",
         "upstash_redis",
         "urllib3",
     }
 )
 
-#: Client submodules of the standard library, likewise confined (§6.6).
-FORBIDDEN_IMPORT_PREFIXES = ("http.client", "urllib.request")
+#: Client submodules of the standard library, under the same rule as the above.
+CLIENT_LIBRARY_PREFIXES = ("http.client", "urllib.request")
+
+#: A vendor logging SDK spells its own record, so it bypasses the redaction the
+#: port performs. Conventions §6.6 confines these to the logging adapter itself,
+#: which is the one module allowed to speak a vendor's protocol.
+VENDOR_LOGGING_SDKS = frozenset({"loguru", "sentry_sdk", "structlog"})
 
 #: Calls that configure the stdlib root logger, which the port must never do.
 ROOT_LOGGER_CALLS = frozenset({"basicConfig", "dictConfig", "fileConfig"})
@@ -166,20 +171,38 @@ def _imported_modules(tree: ast.AST) -> set[str]:
     return modules
 
 
-def _is_logging_package_module(repo_root: Path, module: Path) -> bool:
-    """Say whether a source module belongs to the confined logging package.
+def _forbidden_imports(relative_module: str, source: str) -> list[str]:
+    """Return the confinement breaches one module's imports make (conventions §6.6).
+
+    Domain code reaches a vendor only through a port, so it names neither a
+    client library nor a vendor logging SDK. An adapter owns its client, so
+    ``adapters/**`` may import one. The logging adapter alone may also import a
+    vendor logging SDK, because that vendor *is* the sink the port speaks to.
+
+    The rule is a function of the module's path and its text, so both polarities
+    are measurable without a real adapter having to exist yet.
 
     Args:
-        repo_root: Repository root.
-        module: One module under ``src/openpic_worker``.
+        relative_module: The module's path under ``src/openpic_worker``, spelled
+            with forward slashes, e.g. ``adapters/mongo/store.py``.
+        source: The module's text.
 
     Returns:
-        True for ``openpic_worker/logging/**`` and ``openpic_worker/adapters/logging/**``.
+        One ``<path> imports <name>`` entry per breach, sorted by module name.
 
     """
-    package = repo_root / "src" / "openpic_worker"
-    parts = module.relative_to(package).parts
-    return parts[0] == "logging" or parts[:2] == ("adapters", "logging")
+    parts = PurePosixPath(relative_module).parts
+    in_adapters = parts[0] == "adapters"
+    logging_adapter = parts[:2] == ("adapters", "logging")
+    rejected: set[str] = set() if in_adapters else set(CLIENT_LIBRARIES)
+    if not logging_adapter:
+        rejected |= VENDOR_LOGGING_SDKS
+    return [
+        f"{relative_module} imports {name}"
+        for name in sorted(_imported_modules(ast.parse(source)))
+        if name.split(".")[0] in rejected
+        or (not in_adapters and name.startswith(CLIENT_LIBRARY_PREFIXES))
+    ]
 
 
 def _source_modules(repo_root: Path) -> tuple[Path, ...]:
@@ -309,23 +332,95 @@ class TestPortSurface:
     def test_domain_code_imports_no_http_client_or_vendor_logging_sdk(
         self, repo_root: Path
     ) -> None:
-        """Only the logging package may name an HTTP client or a vendor SDK (§6.6)."""
+        """Only ``adapters/**`` may name an HTTP client, and only its logging twin a vendor SDK."""
+        package = repo_root / "src" / "openpic_worker"
         offenders: list[str] = []
 
         for module in _source_modules(repo_root):
-            if _is_logging_package_module(repo_root, module):
-                continue
-            tree = ast.parse(module.read_text(encoding="utf-8"))
             offenders.extend(
-                f"{module.relative_to(repo_root)} imports {name}"
-                for name in sorted(_imported_modules(tree))
-                if name in FORBIDDEN_IMPORTS or name.startswith(FORBIDDEN_IMPORT_PREFIXES)
+                _forbidden_imports(
+                    PurePosixPath(module.relative_to(package)).as_posix(),
+                    module.read_text(encoding="utf-8"),
+                )
             )
 
         assert offenders == [], (
-            "a vendor SDK or an HTTP client is confined to the logging package "
-            f"(conventions §6.6), found {offenders}"
+            "a client library belongs behind an adapter and a vendor logging SDK in the "
+            f"logging adapter (conventions §6.6), found {offenders}"
         )
+
+
+class TestImportConfinement:
+    """U1 — a client stays behind an adapter; a vendor SDK behind the logging sink."""
+
+    @pytest.mark.parametrize(
+        ("relative_module", "source"),
+        [
+            ("adapters/mongo/store.py", "import pymongo\n"),
+            ("adapters/mongo/store.py", "from motor.motor_asyncio import AsyncIOMotorClient\n"),
+            ("adapters/storage/s3.py", "import boto3\n"),
+            ("adapters/queue/upstash.py", "import httpx\nimport upstash_redis\n"),
+            ("adapters/logging/betterstack_sink.py", "import httpx\nimport sentry_sdk\n"),
+        ],
+        ids=["pymongo", "motor", "boto3", "httpx-and-redis", "the-logging-adapter"],
+    )
+    def test_an_adapter_may_import_its_client(self, relative_module: str, source: str) -> None:
+        """The adapter owns the vendor the port hides (conventions §1.2, §6.6)."""
+        assert _forbidden_imports(relative_module, source) == []
+
+    @pytest.mark.parametrize(
+        ("relative_module", "source", "name"),
+        [
+            ("pipeline/items.py", "import httpx\n", "httpx"),
+            ("pipeline/items.py", "import pymongo\n", "pymongo"),
+            (
+                "pipeline/items.py",
+                "from motor.motor_asyncio import AsyncIOMotorClient\n",
+                "motor.motor_asyncio",
+            ),
+            ("pipeline/items.py", "import boto3\n", "boto3"),
+            ("pipeline/items.py", "import http.client\n", "http.client"),
+            ("pipeline/items.py", "from urllib.request import urlopen\n", "urllib.request"),
+            ("pipeline/items.py", "import loguru\n", "loguru"),
+            ("pipeline/items.py", "import structlog\n", "structlog"),
+            ("pipeline/items.py", "from sentry_sdk import capture_exception\n", "sentry_sdk"),
+        ],
+        ids=[
+            "httpx",
+            "pymongo",
+            "motor-submodule",
+            "boto3",
+            "http-client",
+            "urllib-request",
+            "loguru",
+            "structlog",
+            "sentry-sdk",
+        ],
+    )
+    def test_domain_code_may_not_import_the_vendor(
+        self, relative_module: str, source: str, name: str
+    ) -> None:
+        """A use case talks to the port, never to the library behind it (§6.6)."""
+        expected = f"{relative_module} imports {name}"
+
+        assert _forbidden_imports(relative_module, source) == [expected]
+
+    @pytest.mark.parametrize(
+        ("source", "name"),
+        [
+            ("import loguru\n", "loguru"),
+            ("import structlog\n", "structlog"),
+            ("from sentry_sdk import init\n", "sentry_sdk"),
+        ],
+        ids=["loguru", "structlog", "sentry-sdk"],
+    )
+    def test_an_adapter_outside_logging_may_not_import_a_vendor_logging_sdk(
+        self, source: str, name: str
+    ) -> None:
+        """Only the logging adapter may speak a vendor logging SDK (§6.6)."""
+        assert _forbidden_imports("adapters/mongo/store.py", source) == [
+            f"adapters/mongo/store.py imports {name}"
+        ]
 
 
 class TestNoStdlibRootLogger:

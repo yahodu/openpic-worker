@@ -259,6 +259,74 @@ def test_the_entry_point_writes_one_fatal_record_on_an_invalid_environment(
     )
 
 
+def test_the_entry_point_generates_a_worker_id_when_the_environment_omits_one(
+    repo_root: Path, worker_environment: dict[str, str]
+) -> None:
+    """An unset ``WORKER_ID`` is generated per process and never left empty (§6.3).
+
+    ``.env.example`` documents the key as generated when unset, and the field
+    dictionary makes ``workerId`` mandatory, so a boot that omits it must still
+    name the process: one generated id, stable across every line of the run.
+    """
+    with _listening_sockets(ENDPOINT_COUNT) as listeners:
+        environment = _loopback_environment(worker_environment, listeners)
+        del environment["WORKER_ID"]
+
+        code, stdout, stderr = _run_entry_point(repo_root, environment)
+
+    records = _records(stdout)
+    worker_ids = [record.get("workerId") for record in records]
+
+    assert code == 0, (
+        f"WORKER_ID is optional and must not fail the boot, got {code}\n"
+        f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    )
+    assert records, f"the worker must write its stream to stdout, got {stdout!r}"
+    assert all(isinstance(worker_id, str) and worker_id for worker_id in worker_ids), (
+        "a boot without WORKER_ID must generate one and stamp every line "
+        f"(conventions §6.3), got {worker_ids!r}"
+    )
+    assert len(set(worker_ids)) == 1, (
+        f"the generated workerId is stable for the whole process, got {worker_ids!r}"
+    )
+
+
+def test_the_boot_fatal_record_carries_a_generated_worker_id(
+    repo_root: Path, worker_environment: dict[str, str]
+) -> None:
+    """A fatal boot with ``WORKER_ID`` unset still writes one record, under a generated id.
+
+    The port refuses a line that has no ``workerId`` (§6.3), so a boot with the
+    key absent must mint the id first: an invalid knob owes the operator the one
+    fatal line, not silence.
+    """
+    with _listening_sockets(ENDPOINT_COUNT) as listeners:
+        environment = _loopback_environment(worker_environment, listeners)
+        del environment["WORKER_ID"]
+        environment["MAX_CONCURRENCY"] = "0"
+
+        code, stdout, stderr = _run_entry_point(repo_root, environment)
+
+    records = _records(stdout)
+
+    assert code == 2, (
+        f"an invalid environment must exit 2, got {code}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    )
+    assert len(records) == 1, (
+        f"the boot must write exactly one fatal line, got {records!r}\nSTDERR:\n{stderr}"
+    )
+    record = records[0]
+    assert record.get("level") == "fatal", f"the one line must be fatal, got {record!r}"
+    assert "MAX_CONCURRENCY" in stdout, (
+        f"the fatal line must name the offending key, got {stdout!r}"
+    )
+    worker_id = record.get("workerId")
+    assert isinstance(worker_id, str) and worker_id, (
+        "the fatal line must carry the workerId the process generated for itself "
+        f"(conventions §6.3), got {record!r}"
+    )
+
+
 def test_a_500_item_batch_writes_exactly_one_info_line_per_item(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
