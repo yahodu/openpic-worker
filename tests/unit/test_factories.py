@@ -26,7 +26,7 @@ import math
 import pkgutil
 import re
 import struct
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import pytest
 from openpic_worker.contracts._base import ContractModel
@@ -272,6 +272,26 @@ def _refused_fields(refusal: ValidationError) -> list[object]:
     return [entry["loc"][-1] for entry in refusal.errors() if entry["loc"]]
 
 
+#: An event id no generated document carries, so a cross-event pair is provably crossed.
+OTHER_EVENT_ID = "6706dd00000000000000000f"
+
+
+class _IdentityDocument(Protocol):
+    """The one field these pins read from a document that exposes its own ``_id``."""
+
+    id: str
+
+
+class _MatchRow(Protocol):
+    """The face-match fields the relationship pins read from a factory-built row."""
+
+    tenant_id: str
+    event_id: str
+    profile_id: str
+    image_id: str
+    subject: object
+
+
 class TestFactoryCoverage:
     """U1 — every contract model has a ``build_x`` factory, and the registry proves it."""
 
@@ -421,6 +441,66 @@ class TestRelatedFactories:
         )
 
         assert item.id == envelope.id
+
+    def test_a_selfie_built_from_a_profile_carries_that_profile_id(self) -> None:
+        """The selfie's ``profileId`` is the profile document the match query joins on."""
+        profile = _build(AttendeeEventProfileDoc)
+
+        assert "id" in AttendeeEventProfileDoc.model_fields, (
+            "a profile document must expose the `_id` the match_incremental write targets"
+        )
+
+        selfie = _build(SelfieDoc, profile=profile)
+
+        assert selfie.profile_id == cast("_IdentityDocument", profile).id
+
+    def test_a_face_match_built_from_a_profile_and_an_image_carries_both_ids(self) -> None:
+        """A match row references the profile, the image, and the profile's scope."""
+        profile = _build(AttendeeEventProfileDoc)
+        image = _build(EventImageDoc, tenant_id=profile.tenant_id, event_id=profile.event_id)
+
+        match = cast("_MatchRow", _helper("build_face_match")(profile=profile, image=image))
+
+        assert match.profile_id == cast("_IdentityDocument", profile).id
+        assert match.image_id == cast("_IdentityDocument", image).id
+        assert (match.tenant_id, match.event_id) == (profile.tenant_id, profile.event_id)
+        assert match.subject == profile.subject
+
+    def test_a_face_match_spanning_two_events_is_refused(self) -> None:
+        """The row is event-scoped, so a cross-event pair is a row the schema forbids."""
+        profile = _build(AttendeeEventProfileDoc)
+        image = _build(EventImageDoc, tenant_id=profile.tenant_id, event_id=OTHER_EVENT_ID)
+
+        assert image.event_id != profile.event_id
+
+        with pytest.raises(ValueError):
+            _helper("build_face_match")(profile=profile, image=image)
+
+    def test_an_event_image_built_from_an_event_image_envelope_carries_its_id(self) -> None:
+        """§10.4 spends the envelope's ``id`` slot on the work item id, which is the image _id."""
+        envelope = _build(QueueEnvelope, kind=QueueKind.event_image)
+
+        assert "id" in EventImageDoc.model_fields, (
+            "an eventImages document must expose the `_id` the claim/lease write targets"
+        )
+
+        image = _build(EventImageDoc, envelope=envelope)
+
+        assert cast("_IdentityDocument", image).id == envelope.id
+
+    def test_an_event_image_envelope_of_another_kind_is_refused(self) -> None:
+        """A selfie envelope's id is a selfie id; an image pointed at it is impossible."""
+        envelope = _build(QueueEnvelope, kind=QueueKind.selfie)
+
+        with pytest.raises(ValueError):
+            _build(EventImageDoc, envelope=envelope)
+
+    def test_a_relationship_name_the_factory_does_not_know_is_refused(self) -> None:
+        """A typo must raise, not land in the overrides and be silently dropped."""
+        profile = _build(AttendeeEventProfileDoc)
+
+        with pytest.raises(TypeError):
+            _build(EventImageDoc, profile=profile)
 
 
 class TestEnvelopeDerivation:

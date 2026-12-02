@@ -17,8 +17,9 @@ is written against.
 from __future__ import annotations
 
 import inspect
+import re
 from collections.abc import Callable
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import pytest
 from contracts_fixtures import (
@@ -34,6 +35,14 @@ from contracts_fixtures import (
     refused_fields,
     report_fields,
     selfie_fields,
+)
+from factories import (
+    build_attendee_event_profile,
+    build_event_image,
+    build_face_model,
+    build_media_asset,
+    build_platform_settings,
+    build_selfie,
 )
 from openpic_worker.contracts.errors import ErrorCode
 from openpic_worker.contracts.report import ReportRequest
@@ -408,3 +417,148 @@ class TestUnknownEnums:
             )
 
         assert "outcome" in refused_fields(refusal.value)
+
+
+#: A document id in the canonical 24 lowercase hex (``contracts.ids.ObjectIdHex``).
+DOCUMENT_ID = "6706dd000000000000000005"
+
+#: A value that is not an object id, so the annotated type must refuse it.
+NOT_AN_OBJECT_ID = "not-an-object-id"
+
+#: The object-id spelling, so a generated id is held to the contract too.
+OBJID_HEX = re.compile(r"[0-9a-f]{24}")
+
+#: One builder per model, so a pin reads the model and the factory that must feed it.
+ModelBuilder = Callable[..., BaseModel]
+
+#: The three collections the worker writes to **by document identity** (conventions §1.2).
+IDENTITY_ADDRESSED: tuple[tuple[type[BaseModel], ModelBuilder], ...] = (
+    (EventImageDoc, build_event_image),
+    (SelfieDoc, build_selfie),
+    (AttendeeEventProfileDoc, build_attendee_event_profile),
+)
+
+IDENTITY_ADDRESSED_IDS = ["event-image", "selfie", "attendee-profile"]
+
+#: The models addressed by a business key or a fixed singleton; they keep no ``id``.
+KEY_ADDRESSED: tuple[tuple[type[BaseModel], ModelBuilder], ...] = (
+    (MediaAssetDoc, build_media_asset),
+    (FaceModelDoc, build_face_model),
+    (PlatformSettingsDoc, build_platform_settings),
+)
+
+KEY_ADDRESSED_IDS = ["media-asset", "face-model", "platform-settings"]
+
+
+class _IdentityDocument(Protocol):
+    """The one field these pins read from a read model that exposes its own ``_id``."""
+
+    id: str
+
+
+def _error_paths(refusal: ValidationError) -> list[tuple[object, ...]]:
+    """Return the field path each pydantic refusal names.
+
+    Args:
+        refusal: The captured validation error.
+
+    Returns:
+        The full path of every failure, e.g. ``("id",)``.
+
+    """
+    return [tuple(error["loc"]) for error in refusal.errors()]
+
+
+class TestDocumentIdentity:
+    """U25 — the identity-addressed read models expose the ``_id`` the worker writes to.
+
+    Conventions §1.2 names the documents the worker writes into **by document
+    identity**: the claim/lease update targets an ``eventImages`` ``_id``, the same
+    holds for ``selfies``, and the ``match_incremental`` arm targets an
+    ``attendeeEventProfiles`` ``_id`` (schema §15.3, §16.3, §16.4). Without the id on
+    the read model none of those writes can be expressed.
+
+    The field is spelled ``id``, with no ``_id`` alias: ``id`` is already this
+    package's spelling for a document identifier — the envelope's ``id`` slot
+    (`docs/API Contract.md` §10.4) and the report item's ``id``. The seam that
+    hex-encodes a BSON ``ObjectId`` into these JSON-shaped read models is not owned
+    by this lane, and nothing about it is pinned here.
+
+    ``MediaAssetDoc``, ``FaceModelDoc`` and ``PlatformSettingsDoc`` are addressed by
+    a business key or are a singleton, so their no-``id`` rows are characterization
+    pins: they pass on the code they bound, and a refactor that adds the field
+    reddens them.
+    """
+
+    @pytest.mark.parametrize(("model", "builder"), IDENTITY_ADDRESSED, ids=IDENTITY_ADDRESSED_IDS)
+    def test_the_document_carries_a_required_id_in_24_hex(
+        self, model: type[BaseModel], builder: ModelBuilder
+    ) -> None:
+        """The id is the document's identity, so it is present and already validated."""
+        assert "id" in model.model_fields, (
+            f"{model.__name__} must expose the document `_id` the worker writes to; the field is "
+            "spelled `id`, with no `_id` alias (conventions §1.2, schema §15.3/§16.3/§16.4)"
+        )
+
+        document = cast("_IdentityDocument", builder(id=DOCUMENT_ID))
+
+        assert document.id == DOCUMENT_ID
+        assert OBJID_HEX.fullmatch(document.id), document.id
+
+    @pytest.mark.parametrize(("model", "builder"), IDENTITY_ADDRESSED, ids=IDENTITY_ADDRESSED_IDS)
+    def test_a_document_written_without_an_id_is_refused(
+        self, model: type[BaseModel], builder: ModelBuilder
+    ) -> None:
+        """A row the worker cannot address by identity is a row it cannot process."""
+        assert "id" in model.model_fields, (
+            f"{model.__name__} must expose `id`: an absent one is a missing-field refusal, "
+            "not an optional None"
+        )
+
+        mapping = builder(id=DOCUMENT_ID).model_dump(by_alias=False)
+        del mapping["id"]
+
+        with pytest.raises(ValidationError) as refusals:
+            model.model_validate(mapping)
+
+        assert (("id",), "missing") in [
+            (error["loc"], error["type"]) for error in refusals.value.errors()
+        ], refusals.value
+
+    @pytest.mark.parametrize(("model", "builder"), IDENTITY_ADDRESSED, ids=IDENTITY_ADDRESSED_IDS)
+    def test_a_non_hex_id_is_refused(self, model: type[BaseModel], builder: ModelBuilder) -> None:
+        """The spelling is the contract's, so a drifted id never reaches a filter."""
+        with pytest.raises(ValidationError) as refusals:
+            builder(id=NOT_AN_OBJECT_ID)
+
+        assert ("id",) in _error_paths(refusals.value), (
+            f"{model.__name__} must refuse an id that is not 24 lowercase hex"
+        )
+
+    @pytest.mark.parametrize(("model", "builder"), IDENTITY_ADDRESSED, ids=IDENTITY_ADDRESSED_IDS)
+    def test_the_id_is_dumped_under_the_schema_spelling(
+        self, model: type[BaseModel], builder: ModelBuilder
+    ) -> None:
+        """The read model dumps ``id``; an ``_id`` alias would invent a second spelling."""
+        dumped = builder(id=DOCUMENT_ID).model_dump(by_alias=True)
+
+        assert "id" in dumped, (
+            f"{model.__name__}.model_dump() must carry the document id as `id`, with no `_id` alias"
+        )
+        assert dumped["id"] == DOCUMENT_ID
+        assert "_id" not in dumped, "the seam that hex-encodes a BSON ObjectId is not owned here"
+
+    @pytest.mark.parametrize(("model", "builder"), KEY_ADDRESSED, ids=KEY_ADDRESSED_IDS)
+    def test_a_key_addressed_model_carries_no_id(
+        self, model: type[BaseModel], builder: ModelBuilder
+    ) -> None:
+        """An asset is looked up by ``assetId`` and a model by ``modelKey``; neither needs an id."""
+        assert "id" not in model.model_fields, (
+            f"{model.__name__} is addressed by a business key or is a singleton, so it must not "
+            "gain an `id`"
+        )
+
+        mapping = builder().model_dump(by_alias=False)
+        mapping["id"] = DOCUMENT_ID
+
+        assert "id" not in model.model_validate(mapping).model_dump()

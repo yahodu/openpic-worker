@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 from openpic_worker.contracts.derivative import DerivativeCompleteRequest
 from openpic_worker.contracts.envelope import QueueEnvelope
+from openpic_worker.contracts.face_match import FaceMatchDoc
 from openpic_worker.contracts.heartbeat import (
     GpuState,
     HeartbeatRequest,
@@ -51,6 +52,7 @@ from openpic_worker.contracts.work_items import (
 from ._common import build_embedding, build_embedding_bytes
 from .derivative import build_derivative_complete_request
 from .envelope import build_queue_envelope
+from .face_match import build_face_match
 from .heartbeat import (
     build_gpu_state,
     build_heartbeat_request,
@@ -123,6 +125,7 @@ FACTORIES: dict[type[BaseModel], Callable[..., BaseModel]] = {
     FaceSettings: build_face_settings,
     PipelineSettings: build_pipeline_settings,
     PlatformSettingsDoc: build_platform_settings,
+    FaceMatchDoc: build_face_match,
 }
 
 __all__ = [
@@ -133,6 +136,7 @@ __all__ = [
     "build_embedding_bytes",
     "build_event_image",
     "build_event_image_report_item",
+    "build_face_match",
     "build_face_model",
     "build_face_settings",
     "build_gpu_state",
