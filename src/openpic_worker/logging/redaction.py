@@ -101,15 +101,20 @@ def redact_fields(fields: Mapping[str, object], *, level: str) -> dict[str, obje
         masked, the object key's hash added for correlation.
 
     """
-    seen: set[int] = set()
     redacted: dict[str, object] = {}
     key_hashes: list[str] = []
     for name, value in fields.items():
-        if name == "err":
-            redacted[name] = _error_object(value, level, seen)
-            continue
-        redacted[name] = _scrub(name, value, seen)
-        key_hash = _credential_url_hash(name, value)
+        try:
+            key_hash = None
+            if name == "err":
+                redacted[name] = _error_object(value, level, set())
+            else:
+                redacted[name] = _scrub(name, value, set())
+                key_hash = _credential_url_hash(name, value)
+        except Exception:
+            # Totality is the contract: a value the rules cannot judge is masked.
+            redacted[name] = _error_fallback(value) if name == "err" else REDACTED
+            key_hash = None
         if key_hash is not None:
             key_hashes.append(key_hash)
     if key_hashes and "objectKeyHash" not in redacted:
@@ -128,7 +133,11 @@ def redact_value(name: str, value: object) -> object:
         The masked value, a scrubbed structure, or the value's type name.
 
     """
-    return _scrub(name, value, set())
+    try:
+        return _scrub(name, value, set())
+    except Exception:
+        # Totality is the contract: a value the rules cannot judge is masked.
+        return REDACTED
 
 
 def _scrub(name: str, value: object, seen: set[int]) -> object:
@@ -303,7 +312,10 @@ def _is_credential_url(text: str) -> bool:
     """
     if "://" not in text or any(character.isspace() for character in text):
         return False
-    return _has_credential_query(urlsplit(text).query)
+    parts = urlsplit(text)
+    if parts.password is not None:
+        return True
+    return _has_credential_query(parts.query)
 
 
 def _is_credential_mongo(text: str) -> bool:
@@ -402,6 +414,19 @@ def _error_object(value: object, level: str, seen: set[int]) -> dict[str, object
     if isinstance(value, Mapping):
         return cast("dict[str, object]", _scrub_mapping(value, seen))
     return {"type": type(value).__name__}
+
+
+def _error_fallback(value: object) -> dict[str, object]:
+    """Return the ``err`` object for a value the rules could not judge.
+
+    Args:
+        value: The value the caller passed as ``err``.
+
+    Returns:
+        A type name and the redaction marker, never a rendered value.
+
+    """
+    return {"type": type(value).__name__, "message": REDACTED}
 
 
 def _safe_text(error: BaseException) -> str:
