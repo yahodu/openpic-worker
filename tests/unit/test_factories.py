@@ -478,6 +478,14 @@ class TestRelatedFactories:
         assert (match.tenant_id, match.event_id) == (profile.tenant_id, profile.event_id)
         assert match.subject == profile.subject
 
+    def test_a_face_match_built_from_an_image_alone_carries_the_image_scope(self) -> None:
+        """A lone image still scopes the row: a match cannot outlive the image it names."""
+        image = _build(EventImageDoc)
+
+        match = cast("_MatchRow", _helper("build_face_match")(image=image))
+
+        assert (match.tenant_id, match.event_id) == (image.tenant_id, image.event_id)
+
     def test_a_face_match_spanning_two_events_is_refused(self) -> None:
         """The row is event-scoped, so a cross-event pair is a row the schema forbids."""
         profile = _build(AttendeeEventProfileDoc)
