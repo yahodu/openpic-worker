@@ -1,0 +1,280 @@
+"""The queue port's conformance suite: one four-method contract, every adapter.
+
+Contract: `docs/API Contract.md` §10.4 — "Queue-swap surface (schema §28):
+implement ``enqueue(envelope, queueKey)``, ``claim(queueKey, n) → envelope[]``,
+``ack(messageId)``, ``nack(messageId, delaySeconds)``. Nothing else in the system
+references the broker." — and `docs/CONVENTIONS.md` §7, which puts a backing
+service behind a port selected by the environment, so swapping Upstash for SQS
+touches one adapter.
+
+The suite is the deliverable that makes the swap safe. It drives an adapter only
+through those four methods and the two facts the caller needs (``provider`` and
+the broker handle), so a new broker is proven by adding one harness to a
+consumer module and writing no new spec. The specs live in this module because
+they must run **unchanged** against every adapter: the hermetic module collects
+them over the memory adapter and the Upstash adapter behind the REST fake, and
+the integration module collects the same class over the real REST shim.
+
+What the harness must supply, and nothing else:
+
+- an empty queue, so a spec never inherits another's payload;
+- ``provider`` — the value a caller stamps into ``processing.queueRef.provider``;
+- ``aclose`` — a draining close, so no spec leaves a client open.
+
+The observable contract every adapter satisfies:
+
+- ``enqueue`` returns the queue depth after the push, so the same call answers
+  ``1`` then ``2`` and a depth probe costs no extra round trip;
+- ``claim`` returns the payloads oldest first, at most the requested count, and
+  an empty tuple — never an error — when there is nothing to claim;
+- ``claim`` never returns the same payload twice, never reads a key it was not
+  asked for, and never returns a payload whose envelope is not the one enqueued;
+- ``ack`` retires the claim, so the payload never comes back;
+- ``nack`` makes the payload claimable again *behind* everything already
+  enqueued, which is the retry that does not starve a waiting consumer;
+- ``ack`` and ``nack`` of a handle the adapter does not hold are no-ops, because
+  a redelivered batch may be retired twice.
+
+A poison payload is deliberately outside this suite: only a wire adapter can
+receive one, so it is specified against the Upstash adapter's own module.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from factories.envelope import build_queue_envelope
+from openpic_worker.ports.queue import ClaimedMessage
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    from openpic_worker.contracts.envelope import QueueEnvelope
+    from openpic_worker.ports.queue import QueuePort
+
+__all__ = [
+    "HIGH_KEY",
+    "NORMAL_KEY",
+    "QueueHarness",
+    "QueuePortConformance",
+    "envelope",
+]
+
+#: The queue a high-priority message drains from (contract §10.4).
+HIGH_KEY = "q:selfie"
+
+#: The queue a normal-priority message drains from (contract §10.4).
+NORMAL_KEY = "q:image"
+
+#: The two provider names `Settings.queue_provider` allows.
+PROVIDERS = frozenset({"upstash", "memory"})
+
+
+def envelope(index: int = 0) -> QueueEnvelope:
+    """Return a deterministic, distinguishable envelope.
+
+    The seed makes the value replayable and the overrides make two envelopes
+    distinguishable, so an ordering assertion can name the exact payload.
+
+    Args:
+        index: The envelope's position in the batch; it selects the id.
+
+    Returns:
+        A validated ``QueueEnvelope`` carrying a unique ``id`` and ``traceId``.
+
+    """
+    return build_queue_envelope(
+        seed=index,
+        id=f"{index + 1:024x}",
+        trace_id=f"trace-{index:08x}",
+    )
+
+
+@dataclass(frozen=True)
+class QueueHarness:
+    """One adapter, its provider name and its draining close, in the suite's terms."""
+
+    queue: QueuePort
+    provider: str
+    aclose: Callable[[], Awaitable[None]]
+
+    async def __aenter__(self) -> QueueHarness:
+        """Return the built harness, so a spec opens it with ``async with``.
+
+        Returns:
+            This harness.
+
+        """
+        return self
+
+    async def __aexit__(self, *_exception: object) -> None:
+        """Drain the adapter's client, so no spec leaves one open.
+
+        Args:
+            *_exception: The exception triplet pytest passes; unused.
+
+        """
+        await self.aclose()
+
+
+class QueuePortConformance:
+    """The four-method contract every queue adapter satisfies, driven by a harness."""
+
+    async def test_enqueue_reports_the_depth_after_the_push(
+        self, build: Callable[[], QueueHarness]
+    ) -> None:
+        """The integer the broker reports is the queue depth the caller can log."""
+        async with build() as harness:
+            first = await harness.queue.enqueue(envelope(0), HIGH_KEY)
+            second = await harness.queue.enqueue(envelope(1), HIGH_KEY)
+
+        assert (first, second) == (1, 2)
+
+    async def test_claim_returns_the_payloads_in_enqueue_order(
+        self, build: Callable[[], QueueHarness]
+    ) -> None:
+        """A batch pushed in order is claimed oldest first: the queue is FIFO."""
+        items = [envelope(index) for index in range(3)]
+
+        async with build() as harness:
+            for item in items:
+                await harness.queue.enqueue(item, HIGH_KEY)
+            claimed = await harness.queue.claim(HIGH_KEY, 3)
+
+        assert [message.envelope for message in claimed] == items
+
+    async def test_claim_honours_the_requested_count_and_leaves_the_rest(
+        self, build: Callable[[], QueueHarness]
+    ) -> None:
+        """One claim takes at most its count; the remainder stays claimable."""
+        items = [envelope(index) for index in range(3)]
+
+        async with build() as harness:
+            for item in items:
+                await harness.queue.enqueue(item, HIGH_KEY)
+            first = await harness.queue.claim(HIGH_KEY, 2)
+            rest = await harness.queue.claim(HIGH_KEY, 5)
+            exhausted = await harness.queue.claim(HIGH_KEY, 1)
+
+        assert [message.envelope for message in first] == items[:2]
+        assert [message.envelope for message in rest] == items[2:]
+        assert exhausted == ()
+
+    async def test_an_empty_queue_claims_nothing(self, build: Callable[[], QueueHarness]) -> None:
+        """An empty queue is an empty claim, never an error (contract §10.4)."""
+        async with build() as harness:
+            claimed = await harness.queue.claim(NORMAL_KEY, 3)
+
+        assert claimed == ()
+
+    async def test_ack_retires_the_claimed_payload(self, build: Callable[[], QueueHarness]) -> None:
+        """An acked payload is finished work and never comes back."""
+        item = envelope(0)
+
+        async with build() as harness:
+            await harness.queue.enqueue(item, HIGH_KEY)
+            claimed = await harness.queue.claim(HIGH_KEY, 1)
+            await harness.queue.ack(claimed[0].message_id)
+            again = await harness.queue.claim(HIGH_KEY, 1)
+
+        assert again == ()
+
+    async def test_nack_makes_the_payload_claimable_again_behind_what_was_enqueued(
+        self, build: Callable[[], QueueHarness]
+    ) -> None:
+        """A nacked payload goes behind the backlog, so a waiting item still drains first."""
+        first, second, third = envelope(0), envelope(1), envelope(2)
+
+        async with build() as harness:
+            await harness.queue.enqueue(first, HIGH_KEY)
+            await harness.queue.enqueue(second, HIGH_KEY)
+            claimed = await harness.queue.claim(HIGH_KEY, 1)
+            await harness.queue.enqueue(third, HIGH_KEY)
+            await harness.queue.nack(claimed[0].message_id)
+            rest = await harness.queue.claim(HIGH_KEY, 3)
+
+        assert [message.envelope for message in rest] == [second, third, first]
+
+    async def test_ack_of_an_unknown_handle_is_a_no_op(
+        self, build: Callable[[], QueueHarness]
+    ) -> None:
+        """A retired batch may be acked twice, so an unknown handle is not an error."""
+        item = envelope(0)
+
+        async with build() as harness:
+            await harness.queue.enqueue(item, HIGH_KEY)
+            await harness.queue.ack("no-such-broker-handle")
+            claimed = await harness.queue.claim(HIGH_KEY, 1)
+
+        assert [message.envelope for message in claimed] == [item]
+
+    async def test_nack_of_an_unknown_handle_is_a_no_op(
+        self, build: Callable[[], QueueHarness]
+    ) -> None:
+        """Nacking a handle the adapter does not hold must not re-push anything."""
+        item = envelope(0)
+
+        async with build() as harness:
+            await harness.queue.enqueue(item, HIGH_KEY)
+            await harness.queue.nack("no-such-broker-handle")
+            claimed = await harness.queue.claim(HIGH_KEY, 1)
+            after = await harness.queue.claim(HIGH_KEY, 1)
+
+        assert [message.envelope for message in claimed] == [item]
+        assert after == ()
+
+    async def test_two_claims_never_return_the_same_payload(
+        self, build: Callable[[], QueueHarness]
+    ) -> None:
+        """A claimed payload is out of the queue until it is nacked."""
+        first, second = envelope(0), envelope(1)
+
+        async with build() as harness:
+            await harness.queue.enqueue(first, HIGH_KEY)
+            await harness.queue.enqueue(second, HIGH_KEY)
+            head = await harness.queue.claim(HIGH_KEY, 1)
+            tail = await harness.queue.claim(HIGH_KEY, 1)
+
+        assert [head[0].envelope, tail[0].envelope] == [first, second]
+
+    async def test_a_claim_on_one_key_never_sees_another(
+        self, build: Callable[[], QueueHarness]
+    ) -> None:
+        """The two logical queues are independent; priority is never inferred."""
+        item = envelope(0)
+
+        async with build() as harness:
+            await harness.queue.enqueue(item, HIGH_KEY)
+            wrong_key = await harness.queue.claim(NORMAL_KEY, 1)
+            right_key = await harness.queue.claim(HIGH_KEY, 1)
+
+        assert wrong_key == ()
+        assert [message.envelope for message in right_key] == [item]
+
+    async def test_the_adapter_reports_the_provider_its_harness_names(
+        self, build: Callable[[], QueueHarness]
+    ) -> None:
+        """The provider is what a caller stamps into `processing.queueRef.provider`."""
+        async with build() as harness:
+            assert harness.queue.provider == harness.provider
+            assert harness.provider in PROVIDERS
+
+    async def test_a_claimed_message_carries_its_key_and_a_unique_handle(
+        self, build: Callable[[], QueueHarness]
+    ) -> None:
+        """The claim returns the transport handle the ack and the queueRef both use."""
+        items = [envelope(index) for index in range(2)]
+
+        async with build() as harness:
+            for item in items:
+                await harness.queue.enqueue(item, HIGH_KEY)
+            claimed = await harness.queue.claim(HIGH_KEY, 2)
+
+        assert all(isinstance(message, ClaimedMessage) for message in claimed)
+        assert [message.envelope for message in claimed] == items
+        assert [message.queue_key for message in claimed] == [HIGH_KEY, HIGH_KEY]
+        assert all(
+            isinstance(message.message_id, str) and message.message_id for message in claimed
+        )
+        assert len({message.message_id for message in claimed}) == len(claimed)
