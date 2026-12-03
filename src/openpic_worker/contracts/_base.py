@@ -42,6 +42,11 @@ class WriteModel(ContractModel):
 
 
 class ReadModel(ContractModel):
-    """A read model: forward-compatible, so a field the control plane adds is ignored."""
+    """A read model: forward-compatible, so a field the control plane adds is ignored.
 
-    model_config = ConfigDict(extra="ignore")
+    A refusal names the Python field (``loc_by_alias=False``), not the stored
+    camelCase alias: the repository decodes a stored document into this model, so
+    the operator needs the field name the model and the code share.
+    """
+
+    model_config = ConfigDict(extra="ignore", loc_by_alias=False)

@@ -183,11 +183,18 @@ def _queue_sender(token: str) -> Callable[[list[str]], object]:
     return send
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def mongo_database(
     mongo_client: MongoClient[dict[str, object]],
 ) -> Iterator[Database[dict[str, object]]]:
     """Yield the pipeline database, emptied before and after the test.
+
+    Autouse: the reset is bound to the item, not to the fixture a test happens to
+    request. A spec that opens a client of its own over `openpic` — the repository
+    integration module builds an async one — would otherwise start on the previous
+    test's documents and collide on the fixed `_id`s it seeds, which is exactly the
+    `DuplicateKeyError` on `_id_` that OP-166 measured. The queue and the object
+    store are reset the same way, by an autouse fixture.
 
     Args:
         mongo_client: The session client.
