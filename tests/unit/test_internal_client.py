@@ -35,7 +35,13 @@ implementation is written against. The contract it pins, in one place:
   ``UpstreamContractError`` and exactly one ``error contract.upstream_drift``
   naming the route and the model — never the body.
 - One failure type carries the classification: ``InternalApiError(code,
-  retryable, status, route, fields)``. ``401`` (``internal_auth_failed`` /
+  retryable, status, route, fields)``. Its message and its ``repr`` are built from
+  those values only — never from the answer body or the server's prose — because a
+  caller that renders an unmapped failure logs the exception text, so a body copied
+  into the message would reach an operator's log even when no client log line
+  carries it (conventions §6.5). The same holds for a drift: the raised
+  ``UpstreamContractError`` never carries the mismatched body nor pydantic's
+  rendering of it. ``401`` (``internal_auth_failed`` /
   ``invalid_signature`` / ``stale_signature``) and ``422``
   (``validation_failed``) are non-retryable and log at ``error``; ``429``,
   ``500``, ``502`` and ``503`` are retryable and log at ``warn``, so the runtime
@@ -121,6 +127,16 @@ RESPONSE_MARKER = "response-body-marker-7c7c7c7c"
 
 #: The server's own error prose; it must never reach a log line or a failure message.
 SERVER_MESSAGE = "server-says-do-not-retry-9d9d9d9d"
+
+#: The prose a refused answer carries. Both markers sit in the one message, so a
+#: failure that copies the body is caught by the marker that copy happens to carry.
+SERVER_PROSE = f"{SERVER_MESSAGE} {RESPONSE_MARKER}"
+
+#: A short value a drifted answer carries. Pydantic renders a rejected input with a
+#: long ``input_value`` truncated in the middle (``{'drift': 'd...c7c7c7c7'}``), so a
+#: 29-character marker never survives as a substring even when the failure copies the
+#: whole rendering; this token is short enough that such a copy does carry it.
+RESPONSE_VALUE = "rsp-7c7c7c7c"
 
 #: The document's example request id, so an error body is shaped like the wire.
 REQUEST_ID = "req_01JBQ7X3M2"
@@ -386,9 +402,26 @@ class TestResponseValidation:
         assert parsed.pause_requested is True
 
     async def test_an_answer_that_breaks_the_shape_is_a_loud_drift(self) -> None:
-        """A missing config field must raise, and the line must name route and model."""
+        """A missing config field must raise, and the line must name route and model.
+
+        The raised failure is checked as well as the line: a caller that renders an
+        unmapped failure logs the exception text, so a body copied into the message
+        or the ``repr`` reaches a log by that route. Two tokens are carried because
+        the two leaks differ — a raw copy of the answer keeps
+        ``RESPONSE_MARKER``, while a copy of pydantic's rendering keeps the short
+        ``RESPONSE_VALUE`` (its long ``input_value`` is elided in the middle).
+        """
         control = FakeControlPlane()
-        control.answer(httpx.Response(200, json={"acknowledged": True, "drift": RESPONSE_MARKER}))
+        control.answer(
+            httpx.Response(
+                200,
+                json={
+                    "acknowledged": True,
+                    "drift": RESPONSE_MARKER,
+                    "detail": RESPONSE_VALUE,
+                },
+            )
+        )
         logger, sink = api_logger()
         api = internal_api(httpx.MockTransport(control), logger=logger)
 
@@ -398,6 +431,18 @@ class TestResponseValidation:
 
         failure = raised.value
         assert (failure.route, failure.status, failure.retryable) == ("heartbeat", 200, False)
+        assert RESPONSE_MARKER not in str(failure), (
+            f"the drift message carries the answer body: {failure}"
+        )
+        assert RESPONSE_MARKER not in repr(failure), (
+            f"the drift repr carries the answer body: {failure!r}"
+        )
+        assert RESPONSE_VALUE not in str(failure), (
+            f"the drift message carries pydantic's rendering of the answer: {failure}"
+        )
+        assert RESPONSE_VALUE not in repr(failure), (
+            f"the drift repr carries pydantic's rendering of the answer: {failure!r}"
+        )
         drift = [record for record in sink.records if record.event == "contract.upstream_drift"]
         assert len(drift) == 1, f"expected one drift line, got {len(drift)}"
         assert drift[0].level == "error"
@@ -527,21 +572,42 @@ class TestFailureClassification:
         line = next(record for record in sink.records if record.level == "error")
         assert tuple(cast("list[str]", _extra(line)["fields"])) == ("items.0.id", "items.1.kind")
         assert SERVER_MESSAGE not in _rendered(sink)
+        assert SERVER_MESSAGE not in str(failure), (
+            f"the 422 message carries the server's per-field prose: {failure}"
+        )
+        assert SERVER_MESSAGE not in repr(failure), (
+            f"the 422 repr carries the server's per-field prose: {failure!r}"
+        )
 
     async def test_a_401_logs_the_code_and_not_the_server_message(self) -> None:
         """The operator branches on the code; the server's prose is untrusted text (§6.6)."""
         control = FakeControlPlane()
-        control.answer(httpx.Response(401, json=_error_body("invalid_signature")))
+        control.answer(
+            httpx.Response(401, json=_error_body("invalid_signature", message=SERVER_PROSE))
+        )
         logger, sink = api_logger()
         api = internal_api(httpx.MockTransport(control), logger=logger)
 
-        with pytest.raises(InternalApiError):
+        with pytest.raises(InternalApiError) as raised:
             await api.post_signed("heartbeat", build_heartbeat_request())
         await api.aclose()
 
         line = next(record for record in sink.records if record.level == "error")
         assert "message" not in _extra(line)
         assert SERVER_MESSAGE not in _rendered(sink)
+        failure = raised.value
+        assert RESPONSE_MARKER not in str(failure), (
+            f"the failure message carries the answer body: {failure}"
+        )
+        assert RESPONSE_MARKER not in repr(failure), (
+            f"the failure repr carries the answer body: {failure!r}"
+        )
+        assert SERVER_MESSAGE not in str(failure), (
+            f"the failure message carries the server's prose: {failure}"
+        )
+        assert SERVER_MESSAGE not in repr(failure), (
+            f"the failure repr carries the server's prose: {failure!r}"
+        )
 
 
 class TestNoBodyOrCredentialInLogs:
@@ -630,7 +696,12 @@ class TestClientLifecycle:
     """U11 and U15 — one pooled client, one deadline per request, no redirect."""
 
     async def test_every_request_carries_the_configured_timeout(self) -> None:
-        """A call without a deadline is the bug this pins (conventions §8)."""
+        """A call without a deadline is the bug this pins (conventions §8).
+
+        All four axes of httpx's lattice are the configured deadline: a client that
+        sets ``read`` alone leaves ``connect``, ``write`` and ``pool`` unbounded, so
+        a call can hang before the first byte or after the last.
+        """
         control = FakeControlPlane()
         control.answer(httpx.Response(200, json=build_heartbeat_response().model_dump(mode="json")))
         api = internal_api(httpx.MockTransport(control), timeout_ms=TIMEOUT_MS)
@@ -639,7 +710,11 @@ class TestClientLifecycle:
         await api.aclose()
 
         deadline = cast("dict[str, float]", control.requests[0].extensions["timeout"])
-        assert deadline["read"] == pytest.approx(TIMEOUT_MS / 1000)
+        seconds = TIMEOUT_MS / 1000
+        assert deadline["connect"] == pytest.approx(seconds), f"connect is {deadline['connect']!r}"
+        assert deadline["read"] == pytest.approx(seconds), f"read is {deadline['read']!r}"
+        assert deadline["write"] == pytest.approx(seconds), f"write is {deadline['write']!r}"
+        assert deadline["pool"] == pytest.approx(seconds), f"pool is {deadline['pool']!r}"
 
     async def test_the_one_client_is_reused_across_calls(self) -> None:
         """A client per call would open a new pool for every heartbeat."""

@@ -31,6 +31,13 @@ implementation is written against. The contract it pins, in one place:
 - ``SIGNATURE_WINDOW_SECONDS`` is the ±300 s replay window the timestamp is
   measured against (contract §0.3). The client takes the timestamp from its
   injected ``Clock``; the window is the constant a later spec compares against.
+- The U7 guard reports every equality comparison that reads a held secret, in four
+  spellings: a read through ``get_secret_value()``, a parameter or attribute
+  annotated ``SecretStr``, an assignment of ``SecretStr(...)`` and — the shape that
+  unmasks the secret — a name or attribute assigned from
+  ``get_secret_value()``. The last one matters because copying the plain value into
+  a local defeats a rule that only inspects ``.get_secret_value() == ...``. The
+  same reads inside ``hmac.compare_digest`` stay accepted.
 - ``tests/unit/test_internal_client.py`` owns the rest of the card (U2, U6,
   U8-U15); this module owns the signer and the constant-time guard.
 """
@@ -129,6 +136,36 @@ REPORTED_COMPARISONS: tuple[tuple[str, str], ...] = (
         "    def matches(self, presented: str) -> bool:\n"
         "        return self._credential.get_secret_value() == presented\n",
     ),
+    (
+        "unmasked-attribute-copy",
+        "from pydantic import SecretStr\n"
+        "\n"
+        "\n"
+        "class Checker:\n"
+        "    def __init__(self, secret: SecretStr) -> None:\n"
+        "        self._raw = secret.get_secret_value()\n"
+        "\n"
+        "    def matches(self, presented: str) -> bool:\n"
+        "        return self._raw == presented\n",
+    ),
+    (
+        "unmasked-local-copy",
+        "from pydantic import SecretStr\n"
+        "\n"
+        "\n"
+        "def check(secret: SecretStr, presented: str) -> bool:\n"
+        "    raw = secret.get_secret_value()\n"
+        "    return raw == presented\n",
+    ),
+    (
+        "unmasked-annotated-copy",
+        "from pydantic import SecretStr\n"
+        "\n"
+        "\n"
+        "def check(secret: SecretStr, presented: str) -> bool:\n"
+        "    raw: str = secret.get_secret_value()\n"
+        "    return raw != presented\n",
+    ),
 )
 
 #: The shapes a secret is legitimately used in. A guard that reported these would
@@ -151,6 +188,17 @@ ACCEPTED_USES: tuple[tuple[str, str], ...] = (
         "\n"
         "def render(secret: SecretStr) -> int:\n"
         "    return len(repr(secret))\n",
+    ),
+    (
+        "unmasked-copy-in-constant-time-compare",
+        "import hmac\n"
+        "\n"
+        "from pydantic import SecretStr\n"
+        "\n"
+        "\n"
+        "def check(secret: SecretStr, presented: str) -> bool:\n"
+        "    raw = secret.get_secret_value()\n"
+        "    return hmac.compare_digest(raw, presented)\n",
     ),
     (
         "a-plain-integer-comparison",
@@ -365,12 +413,34 @@ def _is_secret_construction(value: ast.expr, aliases: dict[str, str]) -> bool:
     return resolved.rsplit(".", 1)[-1] == CREDENTIAL_TYPE
 
 
+def _is_secret_read(value: ast.expr | None) -> bool:
+    """Return whether an expression reads a secret's unmasked value.
+
+    ``SecretStr.get_secret_value()`` returns the plain string, so a name bound to
+    that call holds the same secret its ``SecretStr`` does — the copy a rule that
+    only inspects ``.get_secret_value() == ...`` misses.
+
+    Args:
+        value: The assigned expression, if the statement assigns one.
+
+    Returns:
+        ``True`` for a ``get_secret_value()`` call on any receiver.
+
+    """
+    return (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Attribute)
+        and value.func.attr == VALUE_ACCESSOR
+    )
+
+
 def _secret_holders(module: ast.Module, aliases: dict[str, str]) -> frozenset[str]:
     """Return every name or attribute in a module that holds a secret.
 
-    A secret reaches a module as an annotated parameter, an annotated attribute or
-    an assigned ``SecretStr(...)``; all three are collected, because a comparison on
-    any of them is the same defect.
+    A secret reaches a module as an annotated parameter, an annotated attribute,
+    an assigned ``SecretStr(...)`` or a copy of the plain value read through
+    ``get_secret_value()``; all four are collected, because a comparison on any of
+    them is the same defect.
 
     Args:
         module: The parsed module.
@@ -382,9 +452,13 @@ def _secret_holders(module: ast.Module, aliases: dict[str, str]) -> frozenset[st
     """
     holders: set[str] = set()
     for node in ast.walk(module):
-        if isinstance(node, ast.AnnAssign) and _is_secret_type(node.annotation, aliases):
+        if isinstance(node, ast.AnnAssign) and (
+            _is_secret_type(node.annotation, aliases) or _is_secret_read(node.value)
+        ):
             holders.update(_target_names(node.target))
-        elif isinstance(node, ast.Assign) and _is_secret_construction(node.value, aliases):
+        elif isinstance(node, ast.Assign) and (
+            _is_secret_construction(node.value, aliases) or _is_secret_read(node.value)
+        ):
             for target in node.targets:
                 holders.update(_target_names(target))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
