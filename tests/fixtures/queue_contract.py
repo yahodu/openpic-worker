@@ -33,7 +33,11 @@ The observable contract every adapter satisfies:
 - ``nack`` makes the payload claimable again *behind* everything already
   enqueued, which is the retry that does not starve a waiting consumer;
 - ``ack`` and ``nack`` of a handle the adapter does not hold are no-ops, because
-  a redelivered batch may be retired twice.
+  a redelivered batch may be retired twice;
+- two adapters in one process mint distinct handles for their own claims, and a
+  handle one adapter minted is a no-op on another — it retires no claim that
+  adapter holds and re-pushes nothing — so a handle names exactly one adapter's
+  claim.
 
 A poison payload is deliberately outside this suite: only a wire adapter can
 receive one, so it is specified against the Upstash adapter's own module.
@@ -278,3 +282,64 @@ class QueuePortConformance:
             isinstance(message.message_id, str) and message.message_id for message in claimed
         )
         assert len({message.message_id for message in claimed}) == len(claimed)
+
+    async def test_two_adapters_never_mint_one_handle_for_their_own_claims(
+        self, build: Callable[[], QueueHarness]
+    ) -> None:
+        """A handle names one adapter's claim, so two adapters cannot mint the same one.
+
+        The claim registry belongs to one adapter. An adapter that numbered its
+        handles from a sequence shared by the process, or from a sequence a restart
+        replays, would hand the same handle to two claims, and the ``queueRef``
+        carrying it could no longer say which adapter holds the message.
+        """
+        first_item, second_item = envelope(0), envelope(1)
+
+        async with build() as one, build() as two:
+            await one.queue.enqueue(first_item, HIGH_KEY)
+            await two.queue.enqueue(second_item, HIGH_KEY)
+            one_claim = await one.queue.claim(HIGH_KEY, 1)
+            two_claim = await two.queue.claim(HIGH_KEY, 1)
+
+        one_handle = one_claim[0].message_id
+        two_handle = two_claim[0].message_id
+
+        assert one_handle
+        assert two_handle
+        assert one_handle != two_handle
+
+    async def test_a_handle_another_adapter_minted_is_a_no_op(
+        self, build: Callable[[], QueueHarness]
+    ) -> None:
+        """A foreign handle retires nothing and re-pushes nothing, so its owner still retries.
+
+        The claim belongs to the adapter that minted the handle. Each adapter is
+        asked to ``nack`` the handle of the other's live claim: both see an
+        unknown handle — the same no-op as a redelivered batch — so nothing
+        reappears on either, and each owner's claim stays intact for its own
+        ``nack``.
+        """
+        first_item, second_item = envelope(0), envelope(1)
+
+        async with build() as one, build() as two:
+            await one.queue.enqueue(first_item, HIGH_KEY)
+            await two.queue.enqueue(second_item, HIGH_KEY)
+            one_claim = await one.queue.claim(HIGH_KEY, 1)
+            two_claim = await two.queue.claim(HIGH_KEY, 1)
+            one_handle = one_claim[0].message_id
+            two_handle = two_claim[0].message_id
+
+            await one.queue.nack(two_handle)
+            await two.queue.nack(one_handle)
+            after_the_foreign_nacks_on_one = await one.queue.claim(HIGH_KEY, 1)
+            after_the_foreign_nacks_on_two = await two.queue.claim(HIGH_KEY, 1)
+
+            await one.queue.nack(one_handle)
+            await two.queue.nack(two_handle)
+            requeued_on_one = await one.queue.claim(HIGH_KEY, 1)
+            requeued_on_two = await two.queue.claim(HIGH_KEY, 1)
+
+        assert after_the_foreign_nacks_on_one == ()
+        assert after_the_foreign_nacks_on_two == ()
+        assert [message.envelope for message in requeued_on_one] == [first_item]
+        assert [message.envelope for message in requeued_on_two] == [second_item]
