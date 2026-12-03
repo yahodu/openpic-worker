@@ -761,10 +761,11 @@ class TestUnparseableAnswer:
         await api.aclose()
 
         failure = raised.value
-        assert (failure.code, failure.retryable, failure.status) == (
+        assert (failure.code, failure.retryable, failure.status, failure.route) == (
             expected_code,
             retryable,
             status,
+            "heartbeat",
         )
 
     @pytest.mark.parametrize(
