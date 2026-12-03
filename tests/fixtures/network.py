@@ -8,10 +8,11 @@ raise on any non-loopback address. An unhandled request is a bug, not a warning.
 Two guards, both autouse:
 
 - `socket_guard` (session) patches `socket.socket.connect`, `connect_ex`,
-  `sendto` and `socket.getaddrinfo`, so a raw socket — stream or datagram — or a
-  name lookup to anything but loopback raises :class:`NetworkAccessError` before a
-  packet leaves the process. Loopback and unix-domain sockets stay reachable: the
-  compose stack and the local fakes need them.
+  `sendto`, `sendmsg` and `socket.getaddrinfo`, so a raw socket — stream or
+  datagram — or a name lookup to anything but loopback raises
+  :class:`NetworkAccessError` before a packet leaves the process. Loopback and
+  unix-domain sockets stay reachable: the compose stack and the local fakes need
+  them.
 - `egress_router` (function) installs a respx router for the hermetic layers, so
   an unmocked HTTP request fails the test that made it. It is inert for
   `integration` and `e2e`, which reach the compose services over real loopback
@@ -111,7 +112,7 @@ def _refusal(target: str) -> NetworkAccessError:
 
 @pytest.fixture(scope="session", autouse=True)
 def socket_guard() -> Iterator[None]:
-    """Refuse every non-loopback socket connect and name lookup for the session.
+    """Refuse every non-loopback socket connect, datagram and name lookup.
 
     Yields:
         Nothing; the guard is active from the first test until the session ends.
@@ -122,6 +123,7 @@ def socket_guard() -> Iterator[None]:
     original_connect: Callable[..., object] = socket.socket.connect
     original_connect_ex: Callable[..., object] = socket.socket.connect_ex
     original_sendto: Callable[..., object] = socket.socket.sendto
+    original_sendmsg: Callable[..., object] = socket.socket.sendmsg
     original_getaddrinfo: Callable[..., object] = socket.getaddrinfo
 
     def guard_address(address: object) -> None:
@@ -153,6 +155,14 @@ def socket_guard() -> Iterator[None]:
 
         return cast("Callable[..., int]", original_sendto)(sock, data, *args)
 
+    def guarded_sendmsg(sock: socket.socket, buffers: object, *args: object) -> int:
+        # sendmsg(buffers[, ancdata[, flags[, address]]]): only the fourth positional
+        # argument names a peer, and only an unconnected socket passes one.
+        if len(args) >= 3:
+            guard_address(args[2])
+
+        return cast("Callable[..., int]", original_sendmsg)(sock, buffers, *args)
+
     def guarded_getaddrinfo(
         host: str | bytes | None,
         port: str | int | None,
@@ -172,6 +182,7 @@ def socket_guard() -> Iterator[None]:
     monkeypatch.setattr(socket.socket, "connect", guarded_connect)
     monkeypatch.setattr(socket.socket, "connect_ex", guarded_connect_ex)
     monkeypatch.setattr(socket.socket, "sendto", guarded_sendto)
+    monkeypatch.setattr(socket.socket, "sendmsg", guarded_sendmsg)
     monkeypatch.setattr(socket, "getaddrinfo", guarded_getaddrinfo)
 
     try:

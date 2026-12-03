@@ -18,12 +18,21 @@ through the shipped ledger's own call: the ``allowed_prefixes`` value is read fr
 exemption ships, whether it is narrowed or deleted. The delta against the scan taken
 before the module is planted is what keeps the existing ledger entries meaningful: one
 planted read must add exactly one entry and move none.
+
+The tree the pins scan is a throw-away copy under ``tmp_path``, not the checkout.
+Planting into the real ``tests/`` tree makes a second pytest process on the same
+worktree — the board runs several lanes off one checkout — see the planted read and
+fail its own ledger assertion. The copy is taken before any row runs and is never
+shared, so the claim is unchanged: a planted read under ``tests/fixtures/`` is still
+reported, and no other process can observe the plant.
 """
 
 from __future__ import annotations
 
 import ast
+import shutil
 from collections import Counter
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -31,7 +40,6 @@ from fixtures.ast_guard import clock_and_random_violations, synchronisation_slee
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
-    from pathlib import Path
 
 pytestmark = pytest.mark.unit
 
@@ -56,6 +64,39 @@ SLEEP_CALL = "asyncio.sleep"
 #: The tree the ledger scans for the two shipped ledgers.
 SCANNED_TREE = "tests"
 
+#: What the copy of the tree must not carry: bytecode caches and pytest's own state
+#: are not scanned, so copying them costs time and proves nothing.
+COPY_IGNORED = ("__pycache__", ".pytest_cache")
+
+
+@pytest.fixture(scope="module")
+def repo_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Return a throw-away copy of the checkout whose ``tests/`` tree the pins scan.
+
+    The pins plant a module while a row runs. Planting it into the real ``tests/``
+    tree means a second pytest process on the same worktree — the board runs several
+    lanes off one checkout — sees the planted read and fails its own ledger
+    assertion. Scanning a copy keeps the claim and takes the shared tree out of the
+    loop: the copy is a byte-for-byte snapshot of ``tests/``, so the exemptions read
+    from its ledger and the baseline it scans are the shipped ones.
+
+    Args:
+        tmp_path_factory: The session's factory for throw-away directories.
+
+    Returns:
+        The copy's root, holding the same ``tests/`` tree as the checkout.
+
+    """
+    source = Path(__file__).resolve().parents[2]
+    copy_root = tmp_path_factory.mktemp("checkout")
+    shutil.copytree(
+        source / SCANNED_TREE,
+        copy_root / SCANNED_TREE,
+        ignore=shutil.ignore_patterns(*COPY_IGNORED),
+    )
+
+    return copy_root
+
 
 @pytest.fixture
 def planted_module(repo_root: Path) -> Iterator[Path]:
@@ -65,8 +106,9 @@ def planted_module(repo_root: Path) -> Iterator[Path]:
         repo_root: The checkout under test.
 
     Yields:
-        The path the pin writes its probe source to. The file is removed in a
-        ``finally`` so a failed row cannot leak a planted read into the shipped ledger.
+        The path the pin writes its probe source to, inside the copy's
+        ``tests/fixtures/``. The file is removed in a ``finally`` so the two rows
+        cannot see each other's plant.
 
     """
     path = repo_root / "tests" / "fixtures" / PLANTED_NAME

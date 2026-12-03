@@ -19,6 +19,15 @@ the fixtures removed them. Definition order inside a module is what pytest
 guarantees, so the second test passes vacuously when it runs alone; the seeding test
 defined first is what makes the pair observable.
 
+Those rows cannot tell a reset that runs before *and* after a test from one that
+runs only before it: either spelling empties the stack before the row that reads it.
+The module-scoped teardown ``the_run_leaves_no_key_or_object_behind`` closes that
+gap. It reads the queue and both buckets once, after the module's last row, and that
+last row seeds all three, so a fixture with the ``finally`` half of its reset
+emptied leaves the residue the teardown reports. The shipped fixture resets on both
+sides, so this pin is green on arrival; it reddens only when the after-test reset is
+removed, which is the property it exists to hold.
+
 The reset must be bound to the *item*, not to the fixture a test happens to request:
 the seeding pins write through ``queue_rest_url`` / ``queue_rest_token`` and
 ``s3_client`` exactly as the shipped round-trip pins do, and neither requests a mongo
@@ -37,6 +46,8 @@ import httpx
 import pytest
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from botocore.client import BaseClient
 
 pytestmark = pytest.mark.integration
@@ -57,6 +68,14 @@ OBJECT_BODY = b"openpic-harness-isolation"
 
 #: Both buckets must be empty when a test starts (conventions §7 names the pair).
 EXPECTED_EMPTY_BUCKETS = {"originals": 0, "thumbnails": 0}
+
+#: The key and object the module's last row seeds. Distinct from the pair above so a
+#: failure names which residue survived the run.
+RUN_PROBE_QUEUE_KEY = "harness:isolation-probe:run"
+RUN_PROBE_OBJECT_KEY = "harness/isolation-probe-run.bin"
+
+#: One object in each bucket is what the last row leaves for the teardown to judge.
+SEEDED_BUCKET_COUNTS = dict.fromkeys(EXPECTED_EMPTY_BUCKETS, 1)
 
 
 def _rest_command(url: str, token: str, command: list[str]) -> object:
@@ -83,6 +102,55 @@ def _rest_command(url: str, token: str, command: list[str]) -> object:
     )
 
     return response.json()
+
+
+@pytest.fixture(scope="module", autouse=True)
+def the_run_leaves_no_key_or_object_behind(
+    queue_rest_url: str,
+    queue_rest_token: str,
+    s3_client: BaseClient,
+    storage_buckets: tuple[str, str],
+) -> Iterator[None]:
+    """Assert once, after the module's last row, that the stack kept nothing.
+
+    Every row in this module starts from an empty stack, so a fixture that resets
+    only before a test passes all of them and the last row's residue is never read.
+    This teardown is the missing half: it measures the queue and both buckets after
+    the module finishes, and the module's last row seeds all three.
+
+    Args:
+        queue_rest_url: The shim's REST endpoint.
+        queue_rest_token: The bearer token the shim requires.
+        s3_client: The session-scoped S3 client of the fixture.
+        storage_buckets: The provisioned bucket names, originals first.
+
+    Yields:
+        Nothing; the assertion runs in teardown, after the module's last test.
+
+    """
+    yield
+
+    residue = {
+        "queue_keys": _rest_command(queue_rest_url, queue_rest_token, ["DBSIZE"]),
+        "queue_probe": _rest_command(
+            queue_rest_url, queue_rest_token, ["GET", RUN_PROBE_QUEUE_KEY]
+        ),
+        "buckets": {
+            bucket: int(s3_client.list_objects_v2(Bucket=bucket).get("KeyCount", 0))
+            for bucket in storage_buckets
+        },
+    }
+
+    assert residue == {
+        "queue_keys": {"result": 0},
+        "queue_probe": {"result": None},
+        "buckets": EXPECTED_EMPTY_BUCKETS,
+    }, (
+        "the integration fixtures must flush the queue and empty both buckets before and "
+        "after every test (conventions §3), so a finished module leaves no key and no object "
+        "behind; a reset bound to the start of a test only lets the last row's writes survive "
+        f"into the next run, measured {residue}"
+    )
 
 
 class TestQueueIsolationBetweenTests:
@@ -165,4 +233,48 @@ class TestStorageIsolationBetweenTests:
         assert counts == EXPECTED_EMPTY_BUCKETS, (
             "the fixtures must empty both buckets between integration tests (conventions §3), "
             f"these still hold objects: {counts}"
+        )
+
+
+class TestTheRunLeavesTheStackClean:
+    """I4 and I5 — the module teardown above reads the state this row leaves.
+
+    This row is defined last in the module, so it is the last test to run: whatever
+    it writes is what the teardown measures. It asserts its own writes, because a
+    seed that silently wrote nothing would let the teardown pass on an empty stack
+    and the pin would prove nothing.
+    """
+
+    def test_the_last_row_seeds_the_queue_and_both_buckets(
+        self,
+        queue_rest_url: str,
+        queue_rest_token: str,
+        s3_client: BaseClient,
+        storage_buckets: tuple[str, str],
+    ) -> None:
+        """Leave a key and an object in each bucket for the module teardown.
+
+        Args:
+            queue_rest_url: The shim's REST endpoint.
+            queue_rest_token: The bearer token the shim requires.
+            s3_client: The session-scoped S3 client of the fixture.
+            storage_buckets: The provisioned bucket names, originals first.
+
+        """
+        stored = _rest_command(queue_rest_url, queue_rest_token, ["SET", RUN_PROBE_QUEUE_KEY, "1"])
+
+        for bucket in storage_buckets:
+            s3_client.put_object(Bucket=bucket, Key=RUN_PROBE_OBJECT_KEY, Body=OBJECT_BODY)
+
+        counts = {
+            bucket: int(s3_client.list_objects_v2(Bucket=bucket).get("KeyCount", 0))
+            for bucket in storage_buckets
+        }
+
+        assert stored == {"result": "OK"}, (
+            f"the seeding row must leave {RUN_PROBE_QUEUE_KEY!r} in the queue, got {stored!r}"
+        )
+        assert counts == SEEDED_BUCKET_COUNTS, (
+            f"the seeding row must leave {RUN_PROBE_OBJECT_KEY!r} in each bucket, or the module "
+            f"teardown measures an empty stack and passes vacuously; measured {counts}"
         )

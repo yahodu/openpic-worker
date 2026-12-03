@@ -15,9 +15,16 @@ that breaks the real stack is as wrong as one that lets a packet out. Neither pr
 needs a timeout — UDP never waits for a peer, so a RED run neither hangs nor depends
 on the runner's routing table, and under GREEN the refusal is immediate.
 
+Three spellings exist, and the guard has to own each one: ``sendto`` takes the peer
+as its last argument, ``connect_ex`` returns errno instead of raising, and
+``sendmsg`` takes the peer as a fourth argument after a scatter/gather buffer list.
+The third was still the raw stdlib function when these rows were added — on this
+interpreter ``socket.socket.sendmsg`` is the only ``sendmsg`` that exists, so the
+class method is the whole surface and a module-level pin would name no symbol.
+
 The refusal type, the loopback predicate and the TCP arms are pinned in
 ``tests/unit/test_harness_network.py`` and ``tests/unit/test_harness_egress_attempts.py``;
-this module owns the two datagram call sites those pins never touch.
+this module owns the three datagram call sites those pins never touch.
 """
 
 from __future__ import annotations
@@ -69,6 +76,21 @@ class TestDatagramEgressIsRefused:
             f"{str(refused.value)!r}"
         )
 
+    def test_sendmsg_a_public_address_is_refused(self) -> None:
+        """``sendmsg`` carries its peer in a fourth argument, so it must be guarded too."""
+        with (
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram,
+            pytest.raises(NetworkAccessError) as refused,
+        ):
+            datagram.sendmsg([b"probe"], [], 0, (PUBLIC_ADDRESS, PUBLIC_PORT))
+
+        assert PUBLIC_ADDRESS in str(refused.value), (
+            "sendmsg names its peer in the fourth argument of an unconnected datagram, so a "
+            "guard that patches only connect/connect_ex/sendto lets the datagram reach the "
+            "kernel with no address check; the refusal must name the address, got "
+            f"{str(refused.value)!r}"
+        )
+
 
 class TestLoopbackDatagramsAreAllowed:
     """U10 — loopback datagrams stay usable under the guard."""
@@ -105,4 +127,26 @@ class TestLoopbackDatagramsAreAllowed:
         assert code == 0, (
             "a loopback datagram must connect, or the guard breaks the compose stack it "
             f"exists to protect (conventions §3); connect_ex returned {code}"
+        )
+
+    def test_a_loopback_sendmsg_with_an_explicit_address_is_allowed(self) -> None:
+        """A guarded ``sendmsg`` must still deliver a loopback datagram.
+
+        The bounded timeout belongs to the listener socket, not to a sleep: a
+        datagram the guard swallowed would otherwise wait for a peer that never
+        answers.
+        """
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+            server.bind(("127.0.0.1", 0))
+            server.settimeout(CONNECT_TIMEOUT_SECONDS)
+            host, port = server.getsockname()
+
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+                client.sendmsg([b"ping"], [], 0, (host, port))
+                received, _ = server.recvfrom(4)
+
+        assert received == b"ping", (
+            "the guard allows loopback and unix-domain sockets only (conventions §3), so a "
+            "loopback sendmsg must still arrive; the listener got "
+            f"{received!r}"
         )
