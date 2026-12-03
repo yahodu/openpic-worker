@@ -115,7 +115,10 @@ precede every lookup, so a seeded object could not change the answer, and the
 memory double has no out-of-band write arm (its only store is the port, whose
 write arm refuses the same crafted key). The S3 layer keeps one row that seeds
 the crafted key through the in-process store's own state, so "refused even when
-the store holds it" stays measured where the state is reachable.
+the store holds it" stays measured where the state is reachable. This narrows
+ADR-0012's D4 harness description for the memory view only: it is seeded through
+the port, with sanctioned keys, and the out-of-band claim is measured on the
+S3 in-process store instead.
 
 ## Consequences
 
