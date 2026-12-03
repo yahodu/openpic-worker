@@ -22,6 +22,12 @@ decides *how* the queue and the store are emptied is therefore a pure rule in
   import but never call closes nothing, and the behaviour pins are the ones a
   developer without docker never runs.
 
+The same split covers Mongo. ``truncate_all`` may be the right helper and the fixture
+may still be **opt-in**, and an opt-in reset leaves every module that builds its own
+handle over the pipeline database on the previous test's documents — the OP-166
+collision on the fixed ``_id``s of ``test_repository_mongo.py``.
+``TestMongoTruncationIsItemBound`` pins that an autouse fixture applies it.
+
 ``tests/fixtures/services.py`` does not expose either helper yet: this module is the
 specification the GREEN half is written against, so ``_helper`` reports the missing
 symbol as a failed assertion naming the contract rather than as an import error that
@@ -51,6 +57,10 @@ INTEGRATION_CONFTEST = "tests/integration/conftest.py"
 #: The two resets the integration fixtures must call, one per service the harness
 #: leaves state in (conventions §3).
 RESET_HELPERS = ["flush_queue", "truncate_buckets"]
+
+#: The fixture that empties the pipeline database, and the helper that does it.
+MONGO_TRUNCATION_FIXTURE = "mongo_database"
+MONGO_RESET_HELPER = "truncate_all"
 
 #: The REST shim's documented spelling of "empty this database". Both are one
 #: command and both empty the whole keyspace the shim serves.
@@ -261,6 +271,137 @@ def _calls(node: ast.expr, name: str) -> bool:
         return node.attr == name
 
     return False
+
+
+def _fixture_functions(module: ast.Module) -> dict[str, ast.FunctionDef]:
+    """Return the module's fixture-decorated functions, by name.
+
+    Args:
+        module: The parsed ``conftest.py``.
+
+    Returns:
+        Every function that carries a ``fixture`` decorator, bare, ``pytest.`` or
+        ``pytest_asyncio.``, mapped to its definition node.
+
+    """
+    functions: dict[str, ast.FunctionDef] = {}
+
+    for node in ast.walk(module):
+        if not isinstance(node, ast.FunctionDef):
+            continue
+
+        for decorator in node.decorator_list:
+            target = decorator.func if isinstance(decorator, ast.Call) else decorator
+
+            if _calls(target, "fixture"):
+                functions[node.name] = node
+
+    return functions
+
+
+def _declares_autouse(function: ast.FunctionDef) -> bool:
+    """Whether a fixture decorator declares ``autouse=True``.
+
+    Args:
+        function: The fixture function.
+
+    Returns:
+        True for ``@pytest.fixture(autouse=True)``, False otherwise.
+
+    """
+    for decorator in function.decorator_list:
+        if not isinstance(decorator, ast.Call):
+            continue
+
+        for keyword in decorator.keywords:
+            if keyword.arg == "autouse" and isinstance(keyword.value, ast.Constant):
+                return keyword.value.value is True
+
+    return False
+
+
+def _parameters(function: ast.FunctionDef) -> set[str]:
+    """Return the names of a function's declared parameters.
+
+    Args:
+        function: The function node.
+
+    Returns:
+        Every argument name, positional and keyword-only.
+
+    """
+    return {argument.arg for argument in [*function.args.args, *function.args.kwonlyargs]}
+
+
+def _body_calls(function: ast.FunctionDef, name: str) -> bool:
+    """Whether a function's body calls ``name``.
+
+    Args:
+        function: The function node.
+        name: The symbol to look for.
+
+    Returns:
+        True when one call in the body names ``name``, bare or through a module.
+
+    """
+    return any(
+        isinstance(node, ast.Call) and _calls(node.func, name) for node in ast.walk(function)
+    )
+
+
+class TestMongoTruncationIsItemBound:
+    """I6 (contract half) — the Mongo reset belongs to the item, not to a requested fixture.
+
+    ``tests/integration/test_harness_isolation.py`` proves this against the compose
+    stack, but those rows skip when the stack is down and a skip is green. The rule
+    that decides *when* Mongo is emptied is therefore pinned here, where it always
+    runs.
+
+    While the truncation was opt-in, only a module that asked for the fixture began
+    a test clean: ``tests/integration/test_repository_mongo.py`` opens its own async
+    client over ``openpic`` and seeds fixed ``_id``s, so the second such row failed on
+    ``_id_`` with ``DuplicateKeyError`` (OP-166). The pin is the graph, not the
+    spelling: any autouse fixture that is the truncating fixture, calls the truncate
+    helper, or depends on the truncating fixture satisfies it.
+    """
+
+    def test_an_autouse_fixture_truncates_mongo(self, repo_root: Path) -> None:
+        """Every integration test must start from an emptied pipeline database.
+
+        Args:
+            repo_root: The checkout under test.
+
+        """
+        fixtures = _fixture_functions(ast.parse(_integration_conftest(repo_root)))
+
+        assert MONGO_TRUNCATION_FIXTURE in fixtures, (
+            f"{INTEGRATION_CONFTEST} must define {MONGO_TRUNCATION_FIXTURE}, the fixture "
+            "that empties the pipeline database between tests (conventions §3); without it "
+            "a test starts on whatever the previous one left"
+        )
+
+        bound = [
+            name
+            for name, function in fixtures.items()
+            if _declares_autouse(function)
+            and (
+                name == MONGO_TRUNCATION_FIXTURE
+                or MONGO_TRUNCATION_FIXTURE in _parameters(function)
+                or _body_calls(function, MONGO_RESET_HELPER)
+            )
+        ]
+
+        declared = sorted(
+            name for name, function in fixtures.items() if _declares_autouse(function)
+        )
+
+        assert bound, (
+            f"an autouse fixture must empty Mongo through {MONGO_TRUNCATION_FIXTURE} "
+            "(conventions §3): a test-only fixture leaves every module that builds its own "
+            "handle over the pipeline database on the previous test's documents, and the "
+            "repository specs then collide on their fixed `_id`s (OP-166); the autouse "
+            f"fixtures declared are {declared}"
+        )
 
 
 class TestQueueFlushHelper:
