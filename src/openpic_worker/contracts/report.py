@@ -12,7 +12,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Annotated, Literal
 
-from pydantic import Field, ValidationInfo, field_validator
+from pydantic import Field, ValidationInfo, field_serializer, field_validator
 
 from openpic_worker.contracts._base import ReadModel, WriteModel
 from openpic_worker.contracts.errors import ErrorCode
@@ -149,6 +149,23 @@ class ReportRequest(WriteModel):
 
     worker_id: str = Field(min_length=1)
     items: tuple[ReportItem, ...] = Field(max_length=MAX_REPORT_ITEMS)
+
+    @field_serializer("items")
+    def _drop_absent_item_fields(self, items: tuple[ReportItem, ...]) -> list[dict[str, object]]:
+        """Serialise each item without the keys its arm does not carry.
+
+        The shipped route validates items with ``zod`` ``optional()`` fields,
+        which accept an absent key and reject ``null``, so an absent fact is
+        omitted rather than sent as ``null``.
+
+        Args:
+            items: The validated report items.
+
+        Returns:
+            One wire-shaped mapping per item, absent fields omitted.
+
+        """
+        return [item.model_dump(mode="json", by_alias=True, exclude_none=True) for item in items]
 
 
 class RejectedItem(ReadModel):
