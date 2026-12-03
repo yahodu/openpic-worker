@@ -977,6 +977,25 @@ class TestReservationReading:
 
         assert _reserved_numbers(document) == set()
 
+    def test_a_single_cell_row_is_not_a_row(self) -> None:
+        """The two-cell floor: one cell is not a row, however it is piped."""
+        assert _cells("| only-one |") == []
+        assert _cells("`ADR-0004` |") == []
+
+    def test_a_prose_line_with_a_pipe_is_read_as_a_row(self) -> None:
+        """A paragraph carrying a pipe is a row: the floor is loose in the safe direction."""
+        assert _cells("Some prose | more prose") == ["Some prose", "more prose"]
+
+        document = _reservation_document("`ADR-0004` | see the note below")
+
+        assert CONSUMED_RECORD_NUMBER in _reserved_numbers(document), (
+            "a prose line that carries a pipe is read as a row, so a `## Reserved "
+            f"numbers` paragraph of `ADR-0004` | see the note below must still surface "
+            f"{CONSUMED_RECORD_NUMBER}: this is the fail-closed direction, where a "
+            "false row can only make the reservation guard complain about a number "
+            "nobody reserved, never let a real reservation hide behind prose"
+        )
+
 
 def _record_text() -> str:
     """Return the consumed record's text, failing when it is absent.
@@ -1034,9 +1053,17 @@ def _cells(line: str) -> list[str]:
     """Return one markdown table row's cells, stripped.
 
     GFM makes a body row's leading pipe optional, so a hand-written reservation
-    renders in the table whether or not it opens with one. A row is therefore any
-    line carrying a separator and at least two cells; a heading, a paragraph or a
-    bare number is not a row.
+    renders in the table whether or not it opens with one. The implemented rule is
+    therefore a floor, not a shape: a line carrying a separator and at least two
+    cells is a row, and the leading pipe is optional. A line with no separator is
+    one cell, and one cell between two pipes is one cell, so neither is a row.
+
+    The floor is deliberately loose, and the direction it is loose in fails closed:
+    a prose line that carries a pipe is read as a row, so a paragraph such as
+    ``` `ADR-0004` | see the note below ``` counts as a reservation or a ledger
+    row. That can only make the guard complain about a number nobody reserved,
+    never hide a reservation or a ledger row behind prose — so the shape is pinned
+    by ``test_a_prose_line_with_a_pipe_is_read_as_a_row`` rather than narrowed.
 
     Args:
         line: One line of a pipe table.
