@@ -18,9 +18,20 @@ addressed by exactly one module, so "who may publish" is a property of the tree
 rather than a convention a reviewer has to remember. The route name reaches
 ``post_signed`` positionally or as the ``route`` keyword, as a string literal or
 a module-level string constant — annotated or not — so a reader and this guard can
-see which route a module owns without running it. The record's reservation is
-pinned too: a number cannot stay reserved for a later card and be consumed by
-this one.
+see which route a module owns without running it.
+
+Attribution alone is not the boundary. A route computed from the table
+(``ROUTE = routes.ROUTES["report"].name``) resolves to no name a reader or an AST
+can see, yet the call still publishes, and that shape is used in this repository.
+So the publish surface is pinned twice: one route has one owning module, and the
+modules that contain *any* ``post_signed`` call are an allowlist — the two clients
+and the heartbeat path. A future client joins the route table's owners, the
+allowlist and its own row together.
+
+The record's reservation is pinned too: a number cannot stay reserved for a later
+card and be consumed by this one, and a hand-written reservation row is read by
+its first cell whatever its width, so a stale row cannot hide behind a fourth
+column.
 
 The record and the two clients do not exist yet: this file is the specification
 the implementation is written against (conventions §2, RED).
@@ -49,6 +60,20 @@ SOURCE_ROOT = REPO_ROOT / "src" / "openpic_worker"
 #: The two modules that own the publish surface, as repository-relative paths.
 REPORT_CLIENT = "src/openpic_worker/adapters/api/report.py"
 DERIVATIVE_CLIENT = "src/openpic_worker/adapters/api/derivative.py"
+
+#: The third module allowed to call ``post_signed``: the heartbeat path, which
+#: predates the two typed clients.
+HEARTBEAT_CLIENT = "src/openpic_worker/pipeline/heartbeat.py"
+
+#: The only modules a ``post_signed`` call may appear in. A call whose route no
+#: reader can resolve still publishes, so the publish surface is a caller
+#: allowlist: a new client is added here on purpose or the guard fails.
+PUBLISHER_ALLOWLIST: frozenset[str] = frozenset(
+    {REPORT_CLIENT, DERIVATIVE_CLIENT, HEARTBEAT_CLIENT}
+)
+
+#: The transport method every publication goes through.
+POST_SIGNED = "post_signed"
 
 #: The route name each module must own, and the module that must own it.
 ROUTE_OWNERS: tuple[tuple[str, str], ...] = (
@@ -153,6 +178,68 @@ ANNOTATED_CONSTANT_REPORT_PUBLISHER = (
     "    return await client.post_signed(_ROUTE, request=request)\n"
 )
 
+#: A *second* publisher whose route is computed from the route table — the shape
+#: the accepted source at `bf48694` used. No reader can resolve ``ROUTE`` to a
+#: route name statically, so only a caller allowlist can see this module.
+COMPUTED_ROUTE_REPORT_PUBLISHER = (
+    "from openpic_worker.adapters.api import routes\n"
+    "\n"
+    'ROUTE = routes.ROUTES["report"].name\n'
+    "\n"
+    "\n"
+    "async def publish(client: object, request: object) -> object:\n"
+    "    return await client.post_signed(route=ROUTE, request=request)\n"
+)
+
+#: Every argument shape a ``post_signed`` call may take. The route value is
+#: resolvable in none of them, and every one of them is a publication, so the
+#: caller scan may read the call but never its argument.
+UNRESOLVABLE_ROUTE_PUBLISHERS: tuple[tuple[str, str], ...] = (
+    ("computed-subscript", COMPUTED_ROUTE_REPORT_PUBLISHER),
+    (
+        "star-args",
+        'ARGUMENTS = ("report",)\n'
+        "\n"
+        "\n"
+        "async def publish(client: object, request: object) -> object:\n"
+        "    return await client.post_signed(*ARGUMENTS, request=request)\n",
+    ),
+    (
+        "star-kwargs",
+        'ARGUMENTS = {"route": "report"}\n'
+        "\n"
+        "\n"
+        "async def publish(client: object, request: object) -> object:\n"
+        "    return await client.post_signed(**ARGUMENTS, request=request)\n",
+    ),
+    (
+        "no-route-argument",
+        "async def publish(client: object, request: object) -> object:\n"
+        "    return await client.post_signed(request=request)\n",
+    ),
+    (
+        "imported-function",
+        "from openpic_worker.adapters.api.client import post_signed\n"
+        "\n"
+        "\n"
+        "async def publish(client: object, request: object) -> object:\n"
+        "    return await post_signed(client, request)\n",
+    ),
+)
+
+#: A module that names the transport without calling it. Prose is not a
+#: publication, so the caller scan must not read a docstring or a string constant.
+NON_PUBLISHING_SOURCES: tuple[tuple[str, str], ...] = (
+    (
+        "docstring",
+        '"""This module never calls post_signed; report.py owns the surface."""\n',
+    ),
+    (
+        "string-constant",
+        'NOTE = "post_signed(route=ROUTE, request=request)"\n',
+    ),
+)
+
 #: The ADR number this card consumes, taken from the card and never from the ledger.
 CONSUMED_RECORD_NUMBER = "ADR-0004"
 
@@ -165,8 +252,27 @@ RECORD_FILENAME = re.compile(r"ADR-0004-[a-z0-9]+(?:-[a-z0-9]+)*\.md")
 #: One ledger row, split on the table's pipes: number, title, status, date.
 LEDGER_ROW_CELLS = 4
 
-#: One reserved-numbers row, split on the table's pipes: number, reserved for, owner.
-RESERVED_ROW_CELLS = 3
+#: One stale reservation, in the shapes a hand-written table row takes. Only the
+#: first cell carries the number, so the reader keys on it and never on the width:
+#: the reviewer measured a four-cell ``ADR-0004`` row going unseen.
+RESERVATION_ROW_SHAPES: tuple[tuple[str, str], ...] = (
+    (
+        "canonical-three-cells",
+        "| `ADR-0004` | Q1 — no worker domain events | card resolving §11.1 Q1 |",
+    ),
+    (
+        "four-cells",
+        "| `ADR-0004` | Q1 — no worker domain events | card resolving §11.1 Q1 | stale |",
+    ),
+    (
+        "two-cells",
+        "| `ADR-0004` | Q1 — no worker domain events |",
+    ),
+    (
+        "unquoted-number",
+        "| ADR-0004 | Q1 — no worker domain events | card resolving §11.1 Q1 |",
+    ),
+)
 
 _ADR_DIRECTORY = REPO_ROOT / "docs" / "adr"
 _ADR_LEDGER = _ADR_DIRECTORY / "README.md"
@@ -327,6 +433,62 @@ def _route_owners() -> dict[str, set[str]]:
 
     """
     return _owners_of(
+        tuple((_label(path), path.read_text(encoding="utf-8")) for path in _modules())
+    )
+
+
+def _post_signed_calls(tree: ast.Module) -> tuple[ast.Call, ...]:
+    """Return every ``post_signed`` call a module contains, whatever its shape.
+
+    The caller allowlist may not borrow route attribution: a call whose route is
+    computed (``ROUTES["report"].name``), splatted or absent publishes just the
+    same, and attribution resolves none of those. So this scan reads the callee
+    and never the argument, and it accepts the bare imported name as well as the
+    attribute, because both reach the same transport.
+
+    Args:
+        tree: The parsed module.
+
+    Returns:
+        The call nodes whose callee is ``post_signed``.
+
+    """
+    found: list[ast.Call] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        callee = node.func
+        if (isinstance(callee, ast.Attribute) and callee.attr == POST_SIGNED) or (
+            isinstance(callee, ast.Name) and callee.id == POST_SIGNED
+        ):
+            found.append(node)
+    return tuple(found)
+
+
+def _callers_of(sources: tuple[tuple[str, str], ...]) -> set[str]:
+    """Return the modules any of which contains at least one ``post_signed`` call.
+
+    Args:
+        sources: ``(label, source)`` per module, the tree the guard reads.
+
+    Returns:
+        The labels that publish, so the allowlist is checkable without the
+        filesystem.
+
+    """
+    return {
+        label for label, source in sources if _post_signed_calls(ast.parse(source, filename=label))
+    }
+
+
+def _tree_callers() -> set[str]:
+    """Return the modules of the package that call ``post_signed``.
+
+    Returns:
+        The repository-relative paths of the modules that publish.
+
+    """
+    return _callers_of(
         tuple((_label(path), path.read_text(encoding="utf-8")) for path in _modules())
     )
 
@@ -558,6 +720,60 @@ class TestReportOnlyBoundary:
         assert owners == {"report": {"report.py"}}
 
 
+class TestPublisherCallers:
+    """U9 — the publish surface is a caller allowlist, not route attribution.
+
+    ``post_signed`` is the call that can double-send a match notification, and a
+    route a reader cannot resolve statically (``ROUTES["report"].name``) is still
+    a publication: the reviewer measured the attribution guard leaving such a
+    module at 19 passed. So the set of modules containing *any* ``post_signed``
+    call must be a subset of the allowlist. A new client therefore joins
+    ``ROUTE_OWNERS``, this allowlist and its own row together; adding it to one
+    and not the others fails here.
+    """
+
+    def test_the_tree_publishes_only_from_the_allowlisted_modules(self) -> None:
+        """Every module that calls ``post_signed`` is one of the three named ones."""
+        callers = _tree_callers()
+
+        assert callers <= PUBLISHER_ALLOWLIST, (
+            "post_signed is the publish surface; only "
+            f"{sorted(PUBLISHER_ALLOWLIST)} may call it, and these modules do too: "
+            f"{sorted(callers - PUBLISHER_ALLOWLIST)}"
+        )
+        assert callers >= PUBLISHER_ALLOWLIST, (
+            "the caller scan must see the three modules that really publish; it "
+            f"missed {sorted(PUBLISHER_ALLOWLIST - callers)}"
+        )
+
+    @pytest.mark.parametrize(
+        ("shape", "source"),
+        UNRESOLVABLE_ROUTE_PUBLISHERS,
+        ids=[shape for shape, _ in UNRESOLVABLE_ROUTE_PUBLISHERS],
+    )
+    def test_a_publisher_with_an_unresolvable_route_is_still_a_caller(
+        self, shape: str, source: str
+    ) -> None:
+        """A computed or splatted route is a publication, so its module is a caller."""
+        callers = _callers_of((("src/openpic_worker/rogue_publisher.py", source),))
+
+        assert callers == {"src/openpic_worker/rogue_publisher.py"}, (
+            f"the {shape} call publishes, but the caller scan attributed no module "
+            f"to it: {sorted(callers)}"
+        )
+
+    @pytest.mark.parametrize(
+        "source",
+        [source for _shape, source in NON_PUBLISHING_SOURCES],
+        ids=[shape for shape, _source in NON_PUBLISHING_SOURCES],
+    )
+    def test_a_module_that_only_names_the_transport_is_not_a_caller(self, source: str) -> None:
+        """Prose is not a publication, so the caller scan is not a blanket refusal."""
+        callers = _callers_of((("src/openpic_worker/prose.py", source),))
+
+        assert callers == set()
+
+
 class TestReportOnlyRecord:
     """U12 — the record exists under the consumed number, and its ledger row lands.
 
@@ -642,6 +858,36 @@ class TestReportOnlyRecord:
             "tests/unit/test_adr_numbering.py must pass over the tree that carries "
             f"{CONSUMED_RECORD_NUMBER}: {completed.stdout[-2000:]}"
         )
+
+
+class TestReservationReading:
+    """U12 — a reserved number is read from its first cell, whatever the row's width.
+
+    The reviewer measured the old reader: a stale ``ADR-0004`` reservation written
+    with four cells left the real-tree reservation pin green, because only a
+    three-cell row was read. A hand-written table row is under no obligation to be
+    three cells wide, so the reader keys on the number, not on the width — and the
+    header and separator stay excluded by the number test alone.
+    """
+
+    @pytest.mark.parametrize(
+        ("shape", "row"),
+        RESERVATION_ROW_SHAPES,
+        ids=[shape for shape, _ in RESERVATION_ROW_SHAPES],
+    )
+    def test_a_stale_reservation_is_read_whatever_its_width(self, shape: str, row: str) -> None:
+        """A reservation row is a reservation, whatever its cell count."""
+        document = _reservation_document(row)
+
+        assert CONSUMED_RECORD_NUMBER in _reserved_numbers(document), (
+            f"the {shape} reservation row was not read as a reservation: {row!r}"
+        )
+
+    def test_the_table_header_and_separator_are_not_reservations(self) -> None:
+        """A width-agnostic reader still excludes the header and the separator."""
+        document = _reservation_document()
+
+        assert _reserved_numbers(document) == set()
 
 
 def _record_text() -> str:
@@ -736,12 +982,30 @@ def _ledger_rows(document: str) -> list[tuple[str, str, str]]:
     return rows
 
 
+def _reservation_document(*rows: str) -> str:
+    """Return a ``## Reserved numbers`` section holding the given table rows.
+
+    Args:
+        *rows: The table rows to place under the header and separator.
+
+    Returns:
+        The markdown the reservation reader sees.
+
+    """
+    header = ("| ADR | Reserved for | Owner |", "| --- | ------------ | ----- |")
+    return "\n".join(("## Reserved numbers", "", *header, *rows, ""))
+
+
 def _reserved_numbers(document: str) -> set[str]:
     """Return the numbers ``docs/adr/README.md`` still reserves for a later card.
 
     `docs/adr/README.md` keeps reservations in a second table under
     ``## Reserved numbers``: a number there is *not* a record yet. Once the record
     exists, the ledger row is its only home.
+
+    A hand-written row is read by its first cell, never by its width: a stale
+    reservation written with a fourth column is still a reservation, and the
+    reviewer measured the fixed-width reader leaving exactly that row unseen.
 
     Args:
         document: ``docs/adr/README.md`` as written.
@@ -753,7 +1017,7 @@ def _reserved_numbers(document: str) -> set[str]:
     numbers: set[str] = set()
     for line in _section(document, "Reserved numbers").splitlines():
         cells = _cells(line)
-        if len(cells) != RESERVED_ROW_CELLS:
+        if not cells:
             continue
         number = cells[0].strip("`")
         if number.startswith("ADR-"):
