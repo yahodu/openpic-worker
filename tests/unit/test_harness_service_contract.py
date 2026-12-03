@@ -674,7 +674,7 @@ class TestCredentialSource:
 
         resolved = resolve_credentials({}, template)
 
-        missing = sorted(name for name in TEMPLATE_CREDENTIALS if not resolved.get(name))
+        missing = sorted(name for name in TEMPLATE_CREDENTIALS if not bool(resolved.get(name)))
         assert missing == [], (
             "the integration job seeds .env with 'cp .env.example .env' and exports no "
             f"credential, so the template must supply all three; {missing} resolved empty"

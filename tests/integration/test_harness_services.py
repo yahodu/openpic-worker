@@ -77,7 +77,7 @@ class TestReplicaSet:
 
         """
         identities = mint_identities()
-        document = {"_id": identities.event_id, "tenantId": identities.tenant_id}
+        document: dict[str, object] = {"_id": identities.event_id, "tenantId": identities.tenant_id}
         collection = mongo_database[PROBE_COLLECTION]
 
         with mongo_client.start_session() as session, session.start_transaction():
