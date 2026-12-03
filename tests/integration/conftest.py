@@ -21,21 +21,25 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import boto3
+import httpx
 import pytest
 from botocore.exceptions import ClientError
 from fixtures.services import (
+    flush_queue,
     replica_set_uri,
     require_compose,
     require_credentials,
     resolve_credentials,
     truncate_all,
+    truncate_buckets,
 )
 from pymongo import MongoClient
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from botocore.client import BaseClient
+    from fixtures.services import ObjectStore
     from pymongo.database import Database
 
 #: The four long-running services the integration layer talks to.
@@ -46,6 +50,9 @@ COMPOSE_VARIABLES = ("MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD", "UPSTASH_REDIS_RE
 
 #: The Upstash-compatible REST shim of docker-compose.yml.
 QUEUE_REST_URL = "http://127.0.0.1:8079"
+
+#: A shim call must not hang the reset; it answers over loopback in microseconds.
+_QUEUE_REST_TIMEOUT_SECONDS = 10.0
 
 #: The S3-compatible store of docker-compose.yml and the two buckets the worker
 #: writes to, originals first.
@@ -142,6 +149,40 @@ def mongo_client() -> Iterator[MongoClient[dict[str, object]]]:
         client.close()
 
 
+def _queue_sender(token: str) -> Callable[[list[str]], object]:
+    """Build the shim sender the queue reset is handed.
+
+    Args:
+        token: The bearer token the shim requires.
+
+    Returns:
+        A callable that POSTs one Redis command and returns its decoded body.
+
+    """
+
+    def send(command: list[str]) -> object:
+        """POST one command to the shim, raising on a refused call.
+
+        Args:
+            command: The Redis command, as the shim's JSON body.
+
+        Returns:
+            The decoded body, ignored by the reset.
+
+        """
+        response = httpx.post(
+            QUEUE_REST_URL,
+            headers={"authorization": f"Bearer {token}"},
+            json=command,
+            timeout=_QUEUE_REST_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+
+        return response.json()
+
+    return send
+
+
 @pytest.fixture
 def mongo_database(
     mongo_client: MongoClient[dict[str, object]],
@@ -164,6 +205,41 @@ def mongo_database(
         yield database
     finally:
         truncate_all(database)
+
+
+@pytest.fixture(autouse=True)
+def isolated_queue_and_store(queue_rest_token: str, s3_client: BaseClient) -> Iterator[None]:
+    """Empty the queue and both buckets before and after every integration test.
+
+    Scope: one test, autouse, so a key or an object one test writes never reaches
+    the next. Teardown: the same two resets run after the test, so a run leaves
+    the compose stack clean.
+
+    The queue is reset through the Upstash-compatible REST shim, the surface the
+    worker's queue adapter uses and the one the fixtures already hold a token
+    for; the direct `127.0.0.1:6379` client would be a second Redis surface to
+    keep in step. The store is reset through the session client, because the two
+    buckets are provisioned there.
+
+    Args:
+        queue_rest_token: The bearer token the shim requires.
+        s3_client: The session-scoped S3 client of the fixture.
+
+    Yields:
+        Nothing; the fixture only guards the item's isolation.
+
+    """
+    send = _queue_sender(queue_rest_token)
+    store = cast("ObjectStore", s3_client)
+
+    flush_queue(send)
+    truncate_buckets(store, STORAGE_BUCKETS)
+
+    try:
+        yield
+    finally:
+        flush_queue(send)
+        truncate_buckets(store, STORAGE_BUCKETS)
 
 
 @pytest.fixture(scope="session")

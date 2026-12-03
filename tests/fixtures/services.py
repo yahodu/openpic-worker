@@ -16,12 +16,12 @@ from __future__ import annotations
 import json
 import secrets
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, cast
 
 import pytest
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
 #: The command a developer runs to start the stack the fixtures need.
 COMPOSE_UP_COMMAND = "docker compose up -d"
@@ -67,6 +67,34 @@ class _Database(Protocol):
 
         Returns:
             The collection.
+
+        """
+        ...
+
+
+class ObjectStore(Protocol):
+    """The two S3 client methods a bucket reset needs."""
+
+    def list_objects_v2(self, **kwargs: object) -> dict[str, object]:
+        """Return one page of a bucket listing, as boto3 does.
+
+        Args:
+            **kwargs: The request, naming the bucket and any continuation token.
+
+        Returns:
+            One listing page, at most 1000 keys.
+
+        """
+        ...
+
+    def delete_objects(self, **kwargs: object) -> object:
+        """Delete the keys named in a request body, as boto3 does.
+
+        Args:
+            **kwargs: The request, naming the bucket and the keys to delete.
+
+        Returns:
+            The driver's delete response, ignored by the caller.
 
         """
         ...
@@ -118,6 +146,66 @@ def truncate_all(database: _Database) -> list[str]:
         database[name].delete_many({})
 
     return names
+
+
+def flush_queue(send: Callable[[list[str]], object]) -> None:
+    """Empty the queue's whole database through the REST shim.
+
+    Args:
+        send: Sends one Redis command to the shim and returns its decoded body.
+
+    A keyed delete cannot know which keys another test wrote, so the queue is
+    reset with `FLUSHDB`, the shim's one-command reset of the database the worker
+    writes to (`FLUSHALL` empties more than the harness owns).
+
+    """
+    send(["FLUSHDB"])
+
+
+def truncate_buckets(store: ObjectStore, buckets: Sequence[str]) -> list[str]:
+    """Delete every object of every bucket in `buckets`.
+
+    Args:
+        store: The S3-compatible client of the compose store.
+        buckets: The bucket names to empty.
+
+    Returns:
+        The bucket names emptied, in the order given. `list_objects_v2` answers at
+        most 1000 keys per page, so each page is deleted before the next is read
+        and `NextContinuationToken` is followed to the end: memory holds one page,
+        never the bucket.
+
+    """
+    emptied: list[str] = []
+
+    for bucket in buckets:
+        token: str | None = None
+
+        while True:
+            request: dict[str, object] = {"Bucket": bucket}
+
+            if token is not None:
+                request["ContinuationToken"] = token
+
+            page = store.list_objects_v2(**request)
+            contents = cast("Sequence[Mapping[str, object]]", page.get("Contents") or ())
+            keys = [str(entry["Key"]) for entry in contents]
+
+            if keys:
+                store.delete_objects(
+                    Bucket=bucket,
+                    Delete={"Objects": [{"Key": key} for key in keys], "Quiet": True},
+                )
+
+            continuation = page.get("NextContinuationToken")
+            token = str(continuation) if continuation is not None else None
+
+            if not bool(page.get("IsTruncated")) or token is None:
+                break
+
+        emptied.append(bucket)
+
+    return emptied
 
 
 def require_compose(services: Sequence[str], ps_output: str | None) -> None:

@@ -7,11 +7,11 @@ raise on any non-loopback address. An unhandled request is a bug, not a warning.
 
 Two guards, both autouse:
 
-- `socket_guard` (session) patches `socket.socket.connect` and
-  `socket.getaddrinfo`, so a raw socket or a name lookup to anything but loopback
-  raises :class:`NetworkAccessError` before a packet leaves the process. Loopback
-  and unix-domain sockets stay reachable: the compose stack and the local fakes
-  need them.
+- `socket_guard` (session) patches `socket.socket.connect`, `connect_ex`,
+  `sendto` and `socket.getaddrinfo`, so a raw socket — stream or datagram — or a
+  name lookup to anything but loopback raises :class:`NetworkAccessError` before a
+  packet leaves the process. Loopback and unix-domain sockets stay reachable: the
+  compose stack and the local fakes need them.
 - `egress_router` (function) installs a respx router for the hermetic layers, so
   an unmocked HTTP request fails the test that made it. It is inert for
   `integration` and `e2e`, which reach the compose services over real loopback
@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import respx
@@ -120,13 +120,38 @@ def socket_guard() -> Iterator[None]:
     # The stdlib signatures use private aliases; the shims keep the exact runtime
     # behaviour by passing every argument through unchanged.
     original_connect: Callable[..., object] = socket.socket.connect
+    original_connect_ex: Callable[..., object] = socket.socket.connect_ex
+    original_sendto: Callable[..., object] = socket.socket.sendto
     original_getaddrinfo: Callable[..., object] = socket.getaddrinfo
 
-    def guarded_connect(sock: socket.socket, address: tuple[str, int] | str | bytes) -> None:
+    def guard_address(address: object) -> None:
+        """Refuse a non-loopback peer named by a datagram call.
+
+        Args:
+            address: The call's address argument: a `(host, port)` tuple, or the
+                unix-domain path a unix socket passes.
+
+        Raises:
+            NetworkAccessError: When the address is a tuple naming a host outside
+                loopback.
+
+        """
         if isinstance(address, tuple) and not is_loopback(str(address[0])):
             raise _refusal(str(address[0]))
 
+    def guarded_connect(sock: socket.socket, address: tuple[str, int] | str | bytes) -> None:
+        guard_address(address)
         original_connect(sock, address)
+
+    def guarded_connect_ex(sock: socket.socket, address: tuple[str, int] | str | bytes) -> object:
+        guard_address(address)
+
+        return original_connect_ex(sock, address)
+
+    def guarded_sendto(sock: socket.socket, data: bytes, *args: object) -> int:
+        guard_address(args[-1] if args else None)
+
+        return cast("Callable[..., int]", original_sendto)(sock, data, *args)
 
     def guarded_getaddrinfo(
         host: str | bytes | None,
@@ -145,6 +170,8 @@ def socket_guard() -> Iterator[None]:
 
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr(socket.socket, "connect", guarded_connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", guarded_connect_ex)
+    monkeypatch.setattr(socket.socket, "sendto", guarded_sendto)
     monkeypatch.setattr(socket, "getaddrinfo", guarded_getaddrinfo)
 
     try:
