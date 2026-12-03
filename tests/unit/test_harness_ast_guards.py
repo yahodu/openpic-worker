@@ -45,8 +45,10 @@ pytestmark = pytest.mark.unit
 #: The file the single-module probes are written to.
 SAMPLE_NAME = "sample.py"
 
-#: The prefix the harness's own bounded wait helper lives behind: the one place a
-#: timed sleep is the implementation of "wait, but not forever".
+#: A root-relative prefix the guard rows below pass to prove the exemption
+#: mechanism. The shipped ledger passes none: the harness package is scanned like
+#: every other tree, so a clock read or a sleep planted under `fixtures/` is
+#: reported (U11).
 HARNESS_PREFIX = "fixtures/"
 
 #: Every direct wall-clock or unseeded-random read that exists in ``src/`` today,
@@ -279,9 +281,7 @@ class TestForbiddenClockAndRandomReads:
         """
         actual = Counter(
             (violation.relpath, violation.call)
-            for violation in clock_and_random_violations(
-                repo_root / "tests", allowed_prefixes=(HARNESS_PREFIX,)
-            )
+            for violation in clock_and_random_violations(repo_root / "tests")
         )
 
         assert actual == Counter(SHIPPED_TEST_READS), (
@@ -357,9 +357,7 @@ class TestSynchronisationSleeps:
         """
         actual = Counter(
             (violation.relpath, violation.call)
-            for violation in synchronisation_sleeps(
-                repo_root / "tests", allowed_prefixes=(HARNESS_PREFIX,)
-            )
+            for violation in synchronisation_sleeps(repo_root / "tests")
         )
 
         assert actual == Counter(SHIPPED_TEST_SLEEPS), (

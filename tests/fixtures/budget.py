@@ -78,6 +78,18 @@ def budget_violation(durations: Mapping[str, float], limit_seconds: float) -> st
     )
 
 
+def pytest_sessionstart(session: pytest.Session) -> None:
+    """Clear the measured durations at the start of a session.
+
+    Args:
+        session: The session that is starting. The hook signature is fixed; the
+            table is process-wide, so the value itself is not read.
+
+    """
+    del session
+    _durations.clear()
+
+
 def pytest_runtest_logreport(report: pytest.TestReport) -> None:
     """Record the measured duration of one test's `call` phase.
 
