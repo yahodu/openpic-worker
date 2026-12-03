@@ -36,6 +36,13 @@ today: the control plane adds an optional column, the fixture keeps emitting the
 old row, and the copy agrees with the fixture while both disagree with the
 schema. Deriving the expectation makes that column a red case here instead of a
 silent drop.
+
+A document also embeds sub-documents, and each of those is a read model with a
+column list of its own, so those pins are derived the same way: one level down is
+still the schema. The one exception the schema documents is a ``subject`` member
+the row does not hold — §15.3's claim operation ``$unset``s it, so it is absent
+rather than ``null`` — and the named ``ABSENT_SUBJECT_MEMBERS`` constant is the
+only thing ever subtracted from a derived set.
 """
 
 from __future__ import annotations
@@ -62,10 +69,18 @@ from openpic_worker.contracts.work_items import (
     AttendeeEventProfileDoc,
     EventImageDoc,
     FaceModelDoc,
+    FaceSettings,
     MediaAssetDoc,
+    ModelKeys,
+    PipelineSettings,
     PlatformSettingsDoc,
     ProcessingState,
+    QueueRef,
     SelfieDoc,
+    SelfieQuality,
+    StoredObject,
+    Subject,
+    Thresholds,
 )
 from pydantic.alias_generators import to_camel
 
@@ -168,11 +183,60 @@ EMBEDDED_PROCESSING_DOCUMENTS: tuple[tuple[str, Callable[..., dict[str, object]]
 #: Distinguishes a column the projection dropped from one it wrote as ``null``.
 _ABSENT = "<absent>"
 
-#: The two builders whose document carries a ``subject`` sub-document. The
-#: subject of this fixture is a user, so its only keys are the kind and the id.
-SUBJECT_BUILDERS: tuple[tuple[str, Callable[..., dict[str, object]]], ...] = (
-    ("selfie-document", selfie_fields),
-    ("profile-document", profile_fields),
+#: The ``subject`` members the row this fixture builds does not hold. The schema
+#: spells them ``?`` and the claim operation ``$unset``s the absent one (§15.3),
+#: so they are absent from the dump, not written as ``null``. This is the only
+#: subtraction from a derived nested set; the case below pins its contents so the
+#: exception cannot silently grow to cover a real new column.
+ABSENT_SUBJECT_MEMBERS: frozenset[str] = frozenset({"attendeeSessionId"})
+
+#: The sub-documents a document embeds, as ``(document, builder, key, expected)``.
+#: Each expectation is derived from the read model that sub-document is built
+#: from, exactly as the top-level table above is, so a column added to a nested
+#: model and dropped by the fixture reddens this module instead of passing as a
+#: stored row it no longer is.
+NESTED_DOCUMENT_KEY_SETS: tuple[
+    tuple[str, Callable[..., dict[str, object]], str, frozenset[str]], ...
+] = (
+    (
+        "media-asset-document:storage",
+        media_asset_fields,
+        "storage",
+        _read_model_keys(StoredObject),
+    ),
+    ("selfie-document:quality", selfie_fields, "quality", _read_model_keys(SelfieQuality)),
+    (
+        "face-model-document:thresholds",
+        face_model_fields,
+        "thresholds",
+        _read_model_keys(Thresholds),
+    ),
+    (
+        "platform-settings-document:face",
+        platform_settings_fields,
+        "face",
+        _read_model_keys(FaceSettings),
+    ),
+    (
+        "platform-settings-document:pipeline",
+        platform_settings_fields,
+        "pipeline",
+        _read_model_keys(PipelineSettings),
+    ),
+    ("processing-document:queueRef", processing_fields, "queueRef", _read_model_keys(QueueRef)),
+    ("processing-document:modelKeys", processing_fields, "modelKeys", _read_model_keys(ModelKeys)),
+    (
+        "selfie-document:subject",
+        selfie_fields,
+        "subject",
+        _read_model_keys(Subject) - ABSENT_SUBJECT_MEMBERS,
+    ),
+    (
+        "profile-document:subject",
+        profile_fields,
+        "subject",
+        _read_model_keys(Subject) - ABSENT_SUBJECT_MEMBERS,
+    ),
 )
 
 
@@ -287,17 +351,32 @@ class TestADocumentKeepsAbsentColumns:
             f"got {sorted(processing)}"
         )
 
-    @pytest.mark.parametrize(
-        "builder",
-        [builder for _, builder in SUBJECT_BUILDERS],
-        ids=[name for name, _ in SUBJECT_BUILDERS],
-    )
-    def test_a_subject_omits_the_absent_attendee_session_key(
-        self, builder: Callable[..., dict[str, object]]
-    ) -> None:
-        """The documented exception: a ``subject`` member is spelled ``?``, so it is absent."""
-        subject = cast("dict[str, object]", builder()["subject"])
 
-        assert set(subject) == {"kind", "userId"}, (
-            f"expected the documented subject keys, got {sorted(subject)}"
+class TestANestedDocumentKeepsItsColumns:
+    """A nested read model is a column list too, so its sub-document is derived."""
+
+    @pytest.mark.parametrize(
+        ("builder", "key", "expected"),
+        [(builder, key, expected) for _, builder, key, expected in NESTED_DOCUMENT_KEY_SETS],
+        ids=[name for name, _, _, _ in NESTED_DOCUMENT_KEY_SETS],
+    )
+    def test_the_nested_document_key_set_is_the_schema_column_list(
+        self,
+        builder: Callable[..., dict[str, object]],
+        key: str,
+        expected: frozenset[str],
+    ) -> None:
+        """A nested column the fixture dropped would not be the stored row either."""
+        nested = cast("dict[str, object]", builder()[key])
+
+        assert set(nested) == expected, (
+            f"a stored {key} row carries the schema columns {sorted(expected)}, "
+            f"got {sorted(nested)}"
+        )
+
+    def test_the_absent_subject_member_is_the_one_the_schema_leaves_unset(self) -> None:
+        """Only the documented member may be subtracted; a real column cannot join it."""
+        assert frozenset({"attendeeSessionId"}) == ABSENT_SUBJECT_MEMBERS, (
+            "the only absent subject member is the attendee session the row does not hold, "
+            f"got {sorted(ABSENT_SUBJECT_MEMBERS)}"
         )
