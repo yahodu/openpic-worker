@@ -191,11 +191,11 @@ REFUSED_BASES = (
 class _ClassifiedPort(Protocol):
     """The failure shape this spec demands: a wire code plus its taxonomy projection.
 
-    The shipped port carries only the wire string under ``code``, so the spec
-    states the decided shape here and reads every raised failure through it. The
-    cast that binds it changes no runtime object: a port that still lacks
-    ``wire_code`` raises ``AttributeError`` on the read, which is the RED this
-    file records, and the attribute is checked by name at run time, not by ty.
+    The shipped port carries ``wire_code``, ``code``, ``retryable``, ``status``
+    and ``route``; typing a raised failure through this protocol lets a row read
+    the wire code without naming the concrete class. The cast that binds it
+    changes no runtime object: the attribute is checked by name at run time, not
+    by ty.
     """
 
     wire_code: str
