@@ -185,13 +185,13 @@ source = { editable = "." }
 dependencies = [
     { name = "httpx" },
     { name = "pydantic" },
+    { name = "pymongo" },
 ]
 
 [package.dev-dependencies]
 dev = [
     { name = "boto3" },
     { name = "polyfactory" },
-    { name = "pymongo" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-cov" },
@@ -204,13 +204,13 @@ dev = [
 requires-dist = [
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "pydantic", specifier = ">=2.11" },
+    { name = "pymongo", specifier = ">=4.9" },
 ]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "boto3", specifier = ">=1.35" },
     { name = "polyfactory", specifier = ">=3.5.0" },
-    { name = "pymongo", specifier = ">=4.9" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-asyncio", specifier = ">=1.5.0" },
     { name = "pytest-cov", specifier = ">=7.1.0" },

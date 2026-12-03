@@ -10,6 +10,10 @@ dynamic = ["version"]
 dependencies = [
     "httpx>=0.29.0",
     "pydantic>=2.11",
+    # The document store's driver: the client adapter and the repository package
+    # import it at runtime, so it belongs to the wheel's dependencies, not to the
+    # toolchain group.
+    "pymongo>=4.9",
 ]
 
 [dependency-groups]
@@ -18,7 +22,6 @@ dependencies = [
 dev = [
     "boto3>=1.35",
     "polyfactory>=3.5.0",
-    "pymongo>=4.9",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
