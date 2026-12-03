@@ -30,9 +30,11 @@ pins, in one place:
 - A clean batch logs exactly one ``info pipeline.report.flushed`` carrying
   ``applied`` and ``itemIds`` — never one line per item.
 - ``leaseLost > 0`` logs one ``warn pipeline.lease_lost`` per affected id whose
-  only field is ``itemId`` — the §6.3 name for the work-item id, so an operator's
-  ``itemId=`` query sees it; a rejected entry logs one ``error
-  pipeline.report.rejected`` carrying ``itemId`` and ``reason``.
+  only item field is the declared ``itemId`` — the §6.3 name for the work-item
+  id, so an operator's ``itemId=`` query sees it, and no other field rides the
+  line; a rejected entry logs one ``error pipeline.report.rejected`` carrying
+  ``itemId`` and ``reason``. Both are item-scoped, so the logger the client is
+  built with is bound with ``tenantId`` and ``eventId`` (§6.3).
 - Every call carries the configured timeout and the logger's ``traceId``, and the
   signed transport's ``debug internal_api.call`` line carries ``route``,
   ``status``, ``durationMs`` and ``itemIds`` and nothing else.
@@ -424,13 +426,16 @@ class TestReportAnswer:
         warnings = records_for(harness.sink, LEASE_LOST_EVENT)
         assert len(warnings) == 2, (
             "a lost lease is one warn line per affected id, "
-            f"got {[record.model_extra for record in warnings]}"
+            f"got {[record.item_id for record in warnings]}"
         )
         assert all(record.level == "warn" for record in warnings)
-        assert [record.model_extra for record in warnings] == [
-            {"itemId": ITEM_ONE},
-            {"itemId": ITEM_TWO},
-        ]
+        assert [record.item_id for record in warnings] == [ITEM_ONE, ITEM_TWO]
+        assert warnings[0].model_dump()["itemId"] == ITEM_ONE, (
+            "the item id must reach the operator under the §6.3 wire name"
+        )
+        assert [record.model_extra for record in warnings] == [{}, {}], (
+            "a lease-lost line names the id and nothing else"
+        )
 
     async def test_a_clean_answer_discards_nothing(self) -> None:
         """No lost lease and no rejection leaves nothing to abandon."""
@@ -502,7 +507,11 @@ class TestRejectedItems:
         rejected = records_for(harness.sink, REJECTED_EVENT)
         assert len(rejected) == 1, "a rejected entry is one error line, not one per attempt"
         assert rejected[0].level == "error"
-        assert rejected[0].model_extra == {"itemId": ITEM_ONE, "reason": reason}
+        assert rejected[0].item_id == ITEM_ONE
+        assert rejected[0].model_dump()["itemId"] == ITEM_ONE, (
+            "the item id must reach the operator under the §6.3 wire name"
+        )
+        assert rejected[0].model_extra == {"reason": reason}
         assert len(harness.transport.requests) == 1, (
             "a rejected item is terminal; the client must not send it again"
         )

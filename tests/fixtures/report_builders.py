@@ -12,6 +12,11 @@ time: a module-level client would be the global the injection rule forbids.
 
 ``answer`` is projected from the ``ReportResponse`` read model, so a spec scripts
 a wire body the server could actually send rather than a hand-typed shape.
+
+The harness binds the logger with the envelope ids as well as the process ids:
+conventions §6.3 refuses an item-scoped line that does not name its tenant and
+event, and the report body carries no envelope of its own, so the logger the boot
+hands the client is the only place those two ids can come from.
 """
 
 from __future__ import annotations
@@ -28,7 +33,7 @@ from openpic_worker.logging.port import Logger
 from openpic_worker.runtime.clock import fixed_clock
 
 from fixtures.api_builders import internal_api
-from fixtures.api_values import BASE_URL, FIXED_INSTANT, TRACE_ID, WORKER_ID
+from fixtures.api_values import BASE_URL, EVENT_ID, FIXED_INSTANT, TENANT_ID, TRACE_ID, WORKER_ID
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -73,7 +78,16 @@ def report_harness(*, clock: Clock | None = None) -> ReportHarness:
 
     """
     sink = MemorySink()
-    logger = Logger(sink, level="trace", context={"traceId": TRACE_ID, "workerId": WORKER_ID})
+    logger = Logger(
+        sink,
+        level="trace",
+        context={
+            "traceId": TRACE_ID,
+            "workerId": WORKER_ID,
+            "tenantId": TENANT_ID,
+            "eventId": EVENT_ID,
+        },
+    )
     active_clock: Clock = clock if clock is not None else fixed_clock(FIXED_INSTANT)
     transport = FakeControlPlane()
     api = internal_api(httpx.MockTransport(transport), logger=logger, clock=active_clock)
