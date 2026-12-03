@@ -327,6 +327,7 @@ class TestAFailedBeatIsStatic:
         assert await harness.service.beat() is False
         assert await harness.service.beat() is False
 
+        assert harness.channel.current is not None
         assert harness.channel.current.lease_minutes == INITIAL_LEASE_MINUTES
         failed = records_for(harness.sink, "worker.heartbeat.failed")
         assert len(failed) == 1
@@ -399,6 +400,7 @@ class TestAFailedBeatIsStatic:
         await asyncio.wait_for(harness.service.run(stop=stop), timeout=5)
 
         assert len(beats) == 2
+        assert harness.channel.current is not None
         assert harness.channel.current.lease_minutes == 15
         assert len(records_for(harness.sink, "worker.heartbeat.failed")) == 1
 
@@ -426,6 +428,7 @@ class TestADriftingAnswer:
         applied = await harness.service.beat()
 
         assert applied is False
+        assert harness.channel.current is not None
         assert harness.channel.current.lease_minutes == INITIAL_LEASE_MINUTES
         drift = records_for(harness.sink, "contract.upstream_drift")
         assert len(drift) == 1, f"{label} produced {len(drift)} drift lines"
@@ -448,6 +451,7 @@ class TestThePromotionPath:
         assert await harness.service.beat() is True
 
         assert reloader.space_keys == [SPACE_B]
+        assert harness.channel.current is not None
         assert harness.channel.current.active_space_key == SPACE_B
 
     async def test_an_answer_that_keeps_the_space_reloads_nothing(self, route: respx.Route) -> None:
@@ -491,9 +495,11 @@ class TestThePauseSwitchThroughTheService:
         )
 
         assert await harness.service.beat() is True
+        assert harness.channel.current is not None
         assert harness.channel.current.pause_requested is True
         assert await harness.service.beat() is True
 
+        assert harness.channel.current is not None
         assert harness.channel.current.pause_requested is False
         assert len(route.calls) == 2
         assert len(records_for(harness.sink, "worker.paused")) == 1
