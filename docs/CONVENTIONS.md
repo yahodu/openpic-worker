@@ -98,8 +98,11 @@ cannot arbitrate (ADR-0830 §7, ADR-0834 §3, ADR-0837).
   `mongo:7` with `--replSet` through `docker compose` and calls `rs.initiate()`.
 - **No test touches the network.** `respx.mock(assert_all_mocked=True)` is
   installed by an autouse fixture for every test that can egress, and a session
-  fixture patches `socket.socket.connect` to raise on any non-loopback address.
-  An unhandled request is a bug, not a warning.
+  fixture patches `connect`, `connect_ex`, `sendto`, `sendmsg` and
+  `getaddrinfo` to raise `NetworkAccessError` on any non-loopback address: a
+  raw socket — stream or datagram — or a name lookup cannot egress, while
+  loopback and unix-domain sockets stay reachable for the compose stack. An
+  unhandled request is a bug, not a warning.
 - **No GPU in CI.** GitHub-hosted runners have no CUDA device. Every test
   exercises the inference port through a fake backend. Anything that genuinely
   needs a GPU carries `@pytest.mark.gpu` and runs only on a self-hosted runner
@@ -110,8 +113,10 @@ cannot arbitrate (ADR-0830 §7, ADR-0834 §3, ADR-0837).
   ordering assumptions that the contract does not state. Time comes from an
   injected `Clock`; randomness from an injected `Random`/seeded jitter.
 - **Every test is isolated.** Fixtures create their own tenant/event ids; no test
-  depends on another's writes; the Redis and Mongo fixtures truncate between
-  tests in the integration suite.
+  depends on another's writes; the Mongo, Redis and object-store fixtures reset
+  between tests in the integration suite. Both buckets (`originals`,
+  `thumbnails`) are emptied before and after every integration test, and the
+  queue is emptied with `FLUSHDB` through the Upstash-compatible REST shim.
 - **Coverage** floor lives in `[tool.coverage.report].fail_under` (90), and
   `openpic_worker/adapters/**` may be excluded only for lines that cannot execute
   in CI — with the exclusion named in the module docstring.
