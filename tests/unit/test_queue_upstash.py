@@ -38,9 +38,10 @@ implementation is written against. The contract it pins, in one place:
   message**: it is dropped from the queue, every valid payload of the same batch
   is pushed back in the order the pop returned them (so the list order is
   restored and nothing behind the poison is lost), exactly one ``warn
-  queue.poison_message`` names the queue key and never the body, and the call
-  returns no message this round — the rescued payloads come back on the next
-  claim.
+  queue.poison_message`` names the queue key and never the body — and only then
+  does the call raise ``UpstreamContractError``, so the key still drains while the
+  drift stays visible to the caller. The rescued payloads come back on the next
+  claim, in their original order.
 - ``claim`` returns ``ClaimedMessage`` values carrying the envelope, the queue
   key and an opaque broker handle (``message_id``), oldest first.
 - ``ack`` retires the local claim and sends nothing; ``nack`` pushes the exact
@@ -53,9 +54,11 @@ implementation is written against. The contract it pins, in one place:
   ``queueKey``, never the token.
 - A transport failure is classified, not swallowed: ``QueueTransportError``
   carries ``retryable``. A connection error, an aborted request, a timeout, a 429
-  and a 5xx are retryable; a 401 and a 403 are not. The adapter never retries
-  itself — the caller's retry budget owns the attempt count — so exactly one
-  request reaches the transport.
+  and a 5xx are retryable; a 401 and a 403 are not. A non-retryable failure
+  reaches the broker exactly once — the classification is acted on, not merely
+  attached — while how many attempts a retryable failure spends inside the
+  adapter's own bounded budget is the implementation's business and is not pinned
+  here.
 - ``aclose`` drains the client and is idempotent, so the boot may close an
   adapter it never used.
 
@@ -82,12 +85,12 @@ from fixtures.queue_builders import (
 from fixtures.queue_contract import HIGH_KEY, NORMAL_KEY, envelope
 from openpic_worker.adapters.queue.upstash import UpstashQueue
 from openpic_worker.contracts.envelope import Priority, QueueEnvelope, queue_key_for
-from openpic_worker.queue.errors import QueueError, QueueTransportError, UpstreamContractError
+from openpic_worker.ports.queue import QueueError, QueueTransportError, UpstreamContractError
 from pydantic import ValidationError
 
 if TYPE_CHECKING:
     from openpic_worker.logging.memory_sink import MemorySink
-    from openpic_worker.queue.port import ClaimedMessage, QueuePort
+    from openpic_worker.ports.queue import ClaimedMessage, QueuePort
     from respx import MockRouter
 
 pytestmark = pytest.mark.unit
@@ -353,10 +356,10 @@ class TestPoisonDiscipline:
 
         await queue.enqueue(first, NORMAL_KEY)
         await queue.enqueue(second, NORMAL_KEY)
-        claimed = await queue.claim(NORMAL_KEY, 3)
+        with pytest.raises(UpstreamContractError):
+            await queue.claim(NORMAL_KEY, 3)
         await queue.aclose()
 
-        assert claimed == ()
         assert broker.depth(NORMAL_KEY) == 2
         assert broker.contents(NORMAL_KEY) == [second.model_dump_json(), first.model_dump_json()]
         assert poison not in broker.contents(NORMAL_KEY)
@@ -370,11 +373,11 @@ class TestPoisonDiscipline:
         await queue.enqueue(first, NORMAL_KEY)
         broker.inject_head(NORMAL_KEY, POISON_EXTRA)
         await queue.enqueue(second, NORMAL_KEY)
-        claimed = await queue.claim(NORMAL_KEY, 3)
+        with pytest.raises(UpstreamContractError):
+            await queue.claim(NORMAL_KEY, 3)
         rescued = await queue.claim(NORMAL_KEY, 3)
         await queue.aclose()
 
-        assert claimed == ()
         assert [message.envelope for message in rescued] == [first, second]
         assert broker.depth(NORMAL_KEY) == 0
 
@@ -386,7 +389,8 @@ class TestPoisonDiscipline:
 
         await queue.enqueue(envelope(0), NORMAL_KEY)
         broker.inject_head(NORMAL_KEY, POISON_EXTRA)
-        await queue.claim(NORMAL_KEY, 3)
+        with pytest.raises(UpstreamContractError):
+            await queue.claim(NORMAL_KEY, 3)
         await queue.aclose()
 
         poisons = [record for record in sink.records if record.event == "queue.poison_message"]
@@ -469,7 +473,7 @@ def _assert_reported(sink: MemorySink, operation: str, queue_key: str) -> None:
 
 
 class TestTransportClassification:
-    """U8 — a broken transport is classified retryable or not, and never retried here."""
+    """U8 — a broken transport is classified retryable or not, and acted on."""
 
     @pytest.mark.parametrize(
         ("error", "retryable"),
@@ -484,7 +488,7 @@ class TestTransportClassification:
         self, egress_router: MockRouter, error: Exception, retryable: bool
     ) -> None:
         """A connection the broker never answered is worth another attempt."""
-        route = egress_router.post(QUEUE_URL).mock(side_effect=Raiser(error))
+        egress_router.post(QUEUE_URL).mock(side_effect=Raiser(error))
         queue = upstash_queue()
 
         with pytest.raises(QueueTransportError) as failure:
@@ -492,17 +496,30 @@ class TestTransportClassification:
         await queue.aclose()
 
         assert failure.value.retryable is retryable
-        assert route.call_count == 1
 
     @pytest.mark.parametrize(
-        ("status", "retryable"),
-        [(429, True), (500, True), (503, True), (401, False), (403, False)],
-        ids=["throttled", "server-error", "unavailable", "unauthorized", "forbidden"],
+        "status", [429, 500, 503], ids=["throttled", "server-error", "unavailable"]
     )
-    async def test_an_http_status_is_classified(
-        self, egress_router: MockRouter, status: int, retryable: bool
+    async def test_a_throttled_or_broken_broker_is_retryable(
+        self, egress_router: MockRouter, status: int
     ) -> None:
-        """A throttled or broken broker is retryable; a refused credential is not."""
+        """A 429 or a 5xx is the one durable answer that may be worth repeating."""
+        egress_router.post(QUEUE_URL).mock(
+            return_value=httpx.Response(status, json={"error": "busy"})
+        )
+        queue = upstash_queue()
+
+        with pytest.raises(QueueTransportError) as failure:
+            await queue.enqueue(envelope(0), HIGH_KEY)
+        await queue.aclose()
+
+        assert failure.value.retryable is True
+
+    @pytest.mark.parametrize("status", [401, 403], ids=["unauthorized", "forbidden"])
+    async def test_a_refused_credential_is_not_retryable_and_is_not_retried(
+        self, egress_router: MockRouter, status: int
+    ) -> None:
+        """A refused token is configuration, so the adapter must not spend another attempt."""
         route = egress_router.post(QUEUE_URL).mock(
             return_value=httpx.Response(status, json={"error": "refused"})
         )
@@ -512,7 +529,7 @@ class TestTransportClassification:
             await queue.enqueue(envelope(0), HIGH_KEY)
         await queue.aclose()
 
-        assert failure.value.retryable is retryable
+        assert failure.value.retryable is False
         assert route.call_count == 1
 
 

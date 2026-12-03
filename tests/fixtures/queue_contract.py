@@ -45,13 +45,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from factories.envelope import build_queue_envelope
-from openpic_worker.queue.port import ClaimedMessage
+from openpic_worker.ports.queue import ClaimedMessage
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from openpic_worker.contracts.envelope import QueueEnvelope
-    from openpic_worker.queue.port import QueuePort
+    from openpic_worker.ports.queue import QueuePort
 
 __all__ = [
     "HIGH_KEY",

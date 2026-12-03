@@ -68,9 +68,9 @@ PERMITTED_BROKER_HANDLE_SITES = frozenset(
         # The `QueueRef` declaration §10.4 makes the single home of the handle.
         "src/openpic_worker/contracts/work_items.py",
         # The port: a claim carries the transport handle the ack needs.
-        "src/openpic_worker/queue/port.py",
+        "src/openpic_worker/ports/queue.py",
         # The two adapters that mint and consume it.
-        "src/openpic_worker/queue/memory.py",
+        "src/openpic_worker/adapters/queue/memory.py",
         "src/openpic_worker/adapters/queue/upstash.py",
     }
 )

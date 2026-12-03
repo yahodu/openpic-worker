@@ -17,10 +17,10 @@ from datetime import UTC, datetime
 
 import httpx
 from fakes.queue_rest import FakeBroker
+from openpic_worker.adapters.queue.memory import MemoryQueue
 from openpic_worker.adapters.queue.upstash import UpstashQueue
 from openpic_worker.logging.memory_sink import MemorySink
 from openpic_worker.logging.port import Logger
-from openpic_worker.queue.memory import MemoryQueue
 from openpic_worker.runtime.clock import Clock, fixed_clock
 from pydantic import SecretStr
 

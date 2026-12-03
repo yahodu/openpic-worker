@@ -34,7 +34,7 @@ from fixtures.queue_contract import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from openpic_worker.queue.port import ClaimedMessage
+    from openpic_worker.ports.queue import ClaimedMessage
 
 pytestmark = pytest.mark.integration
 
