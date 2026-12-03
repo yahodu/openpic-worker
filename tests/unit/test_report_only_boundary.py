@@ -91,6 +91,18 @@ ACCEPTED_PUBLICATION_SOURCE = (
     'from openpic_worker.adapters.api.routes import ROUTES\n\nROUTE = ROUTES["report"].name\n'
 )
 
+#: The accepted shapes, each one the guard must not report. A docstring may state
+#: the rule it forbids; only code is a reference.
+ACCEPTED_PUBLICATION_SOURCES: tuple[tuple[str, str], ...] = (
+    ("typed-client", ACCEPTED_PUBLICATION_SOURCE),
+    (
+        "docstring-states-the-rule",
+        '"""The report client never calls the internal domain-events route (ADR-0004)."""\n'
+        "\n"
+        'ROUTE = "report"\n',
+    ),
+)
+
 #: The ADR number this card consumes, taken from the card and never from the ledger.
 CONSUMED_RECORD_NUMBER = "ADR-0004"
 
@@ -375,9 +387,16 @@ class TestReportOnlyBoundary:
 
         assert violations, f"the boundary guard accepted a planted {shape}: {source!r}"
 
-    def test_the_guard_accepts_a_typed_client_over_the_route_table(self) -> None:
-        """The one accepted shape stays accepted, so the guard is not a blanket refusal."""
-        violations = _violations("client.py", ACCEPTED_PUBLICATION_SOURCE)
+    @pytest.mark.parametrize(
+        ("shape", "source"),
+        ACCEPTED_PUBLICATION_SOURCES,
+        ids=[shape for shape, _ in ACCEPTED_PUBLICATION_SOURCES],
+    )
+    def test_the_guard_accepts_a_typed_client_over_the_route_table(
+        self, shape: str, source: str
+    ) -> None:
+        """The accepted shapes stay accepted, so the guard is not a blanket refusal."""
+        violations = _violations(f"{shape}.py", source)
 
         assert violations == []
 
