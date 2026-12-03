@@ -711,6 +711,91 @@ class TestInjection:
             )
 
 
+class TestInstanceIsolation:
+    """U12 — the claim registry belongs to one adapter, so handles never leak across it.
+
+    A module-level registry would look identical from a single adapter while two
+    adapters in one process shared their claims: each mints its handles from the
+    same counter, so the second claim overwrites the first entry and a ``nack``
+    re-pushes a payload through the wrong broker. These specs observe the two
+    adapters only through the port, so any registry that is not per instance
+    reddens them.
+    """
+
+    async def test_a_handle_minted_by_one_adapter_is_a_no_op_on_another(self) -> None:
+        """The foreign adapter holds nothing under that handle, so it sends nothing."""
+        first_broker, second_broker = FakeBroker(), FakeBroker()
+        first = upstash_queue(httpx.MockTransport(first_broker))
+        second = upstash_queue(httpx.MockTransport(second_broker))
+        item = envelope(0)
+
+        handle = (await _claim_one(first, item)).message_id
+        await second.nack(handle)
+        sent_by_second = list(second_broker.commands)
+        depth_on_second = second_broker.depth(HIGH_KEY)
+        await first.nack(handle)
+        await first.aclose()
+        await second.aclose()
+
+        assert sent_by_second == []
+        assert depth_on_second == 0
+        assert first_broker.commands[-1] == ["LPUSH", HIGH_KEY, item.model_dump_json()]
+
+    async def test_ack_retires_the_claim_so_a_later_nack_sends_nothing(self) -> None:
+        """A retired handle is unknown, so the retry cannot re-push an acked payload."""
+        broker = FakeBroker()
+        queue = upstash_queue(httpx.MockTransport(broker))
+        message = await _claim_one(queue, envelope(0))
+        sent_before = list(broker.commands)
+
+        await queue.ack(message.message_id)
+        await queue.nack(message.message_id)
+        sent_after_retire = list(broker.commands)
+        depth_after_retire = broker.depth(HIGH_KEY)
+        await queue.aclose()
+
+        assert sent_after_retire == sent_before
+        assert depth_after_retire == 0
+
+    async def test_two_adapters_mint_distinct_handles_for_their_own_claims(self) -> None:
+        """Two registries minted from the same counter would hand out one handle twice."""
+        first_broker, second_broker = FakeBroker(), FakeBroker()
+        first = upstash_queue(httpx.MockTransport(first_broker))
+        second = upstash_queue(httpx.MockTransport(second_broker))
+
+        first_message = await _claim_one(first, envelope(0))
+        second_message = await _claim_one(second, envelope(1))
+        await first.aclose()
+        await second.aclose()
+
+        assert first_message.message_id
+        assert second_message.message_id
+        assert first_message.message_id != second_message.message_id
+
+    async def test_a_foreign_handle_never_retires_a_local_claim(self) -> None:
+        """The handle names one adapter's claim; only that adapter may act on it."""
+        first_broker, second_broker = FakeBroker(), FakeBroker()
+        first = upstash_queue(httpx.MockTransport(first_broker))
+        second = upstash_queue(httpx.MockTransport(second_broker))
+        first_item, second_item = envelope(0), envelope(1)
+
+        first_handle = (await _claim_one(first, first_item)).message_id
+        second_handle = (await _claim_one(second, second_item)).message_id
+        sent_before = (first_broker.verbs(), second_broker.verbs())
+
+        await first.nack(second_handle)
+        await second.nack(first_handle)
+        sent_by_foreign_nacks = (first_broker.verbs(), second_broker.verbs())
+        await first.nack(first_handle)
+        await second.nack(second_handle)
+        await first.aclose()
+        await second.aclose()
+
+        assert sent_by_foreign_nacks == sent_before
+        assert first_broker.commands[-1] == ["LPUSH", HIGH_KEY, first_item.model_dump_json()]
+        assert second_broker.commands[-1] == ["LPUSH", HIGH_KEY, second_item.model_dump_json()]
+
+
 def test_the_two_failures_share_one_base_error() -> None:
     """A caller may catch the queue's own base error for either failure mode."""
     assert issubclass(UpstreamContractError, QueueError)
