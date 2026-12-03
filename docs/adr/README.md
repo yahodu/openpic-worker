@@ -19,8 +19,9 @@ here, landing in the same pull request as the record.
 | `ADR-0009` | The PR size gate is removed from `pr-checks.yml` | Accepted | 2026-12-01 |
 | `ADR-0010` | The report boundary follows the shipped route: two extra reportable codes and a top-level workerId | Accepted | 2026-12-02 |
 | `ADR-0011` | Selfie report items carry `durationMs`, and the report route writes it on both arms | Accepted | 2026-12-02 |
+| `ADR-0012` | Storage specs run at the httpx transport layer, over one in-process store and one conformance class | Accepted | 2026-12-03 |
 
-**Next free: 0012** — informational only. Never derive a number from this cell;
+**Next free: 0013** — informational only. Never derive a number from this cell;
 see *Allocation* below.
 
 ## Reserved numbers
