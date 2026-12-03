@@ -128,6 +128,12 @@ runtime-evaluated-base-classes = [
     "PLR2004",  # specs compare literal ids
     "S603",  # specs run a fixed argument vector through subprocess
 ]
+# `seeded_random` is the determinism seam itself: a reproducible stream is the
+# requirement, so the pseudo-random generator is the implementation and not a
+# crypto defect. Nothing a spec generates from it is a credential.
+"tests/fixtures/determinism.py" = [
+    "S311",  # the seeded generator is the seam's purpose, not a weak secret source
+]
 # The vendor adapter pulls `asyncio` and `httpx`, so importing the package would
 # import `ssl` and open a socket before start-up; the sink is imported on first
 # use instead, which is what conventions §7 requires of the import.
