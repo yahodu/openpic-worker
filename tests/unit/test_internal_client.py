@@ -547,6 +547,13 @@ class TestResponseValidation:
         await api.aclose()
 
         failure = raised.value
+        assert failure.wire_code, (
+            f"the drift's wire code is {failure.wire_code!r}, but §5 requires a public "
+            "exception to state the stable code the server branches on"
+        )
+        assert failure.wire_code in str(failure), (
+            f"the drift's message does not state its wire code {failure.wire_code!r}: {failure}"
+        )
         assert isinstance(failure, Classified), (
             "a drift is not Classified, so to_taxonomy logs it unmapped and retry() "
             "treats a terminal failure as retryable"
@@ -599,6 +606,19 @@ class TestResponseValidation:
             f"the escaped taxonomy code is {raised.value.code!r}, not ErrorCode.internal_error"
         )
         assert raised.value.retryable is False
+        cause = raised.value.__cause__
+        assert isinstance(cause, UpstreamContractError), (
+            f"the escaped failure's cause is {type(cause).__name__}, not the drift it "
+            "classified, so the wire code cannot reach the operator"
+        )
+        assert cause.wire_code, (
+            f"the drift's wire code is {cause.wire_code!r}, but §5 requires a public "
+            "exception to state the stable code the server branches on"
+        )
+        assert cause.wire_code in str(raised.value), (
+            f"the escaped operator message does not state the wire code "
+            f"{cause.wire_code!r}: {raised.value}"
+        )
 
 
 class TestFailureClassification:
@@ -633,6 +653,9 @@ class TestFailureClassification:
             status,
             "heartbeat",
         ), f"got {failure.wire_code!r}/{failure.status}/{failure.route!r}"
+        assert expected_code in str(failure), (
+            f"the message does not state the wire code {expected_code!r}: {failure}"
+        )
         assert failure.retryable is retryable, f"retryable is {failure.retryable!r}"
         assert isinstance(failure, Classified), (
             "the failure is not Classified, so to_taxonomy logs it unmapped and retry() "
