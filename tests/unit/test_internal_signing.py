@@ -35,9 +35,11 @@ implementation is written against. The contract it pins, in one place:
   spellings: a read through ``get_secret_value()``, a parameter or attribute
   annotated ``SecretStr``, an assignment of ``SecretStr(...)`` and — the shape that
   unmasks the secret — a name or attribute assigned from
-  ``get_secret_value()``. The last one matters because copying the plain value into
-  a local defeats a rule that only inspects ``.get_secret_value() == ...``. The
-  same reads inside ``hmac.compare_digest`` stay accepted.
+  ``get_secret_value()``, either directly, relayed through a plain local, or
+  wrapped in a further method call such as ``.strip()``. The last family matters
+  because copying the plain value into a local defeats a rule that only inspects
+  ``.get_secret_value() == ...``, and the relay and the ``strip()`` have both
+  shipped in this tree. The same reads inside ``hmac.compare_digest`` stay accepted.
 - ``tests/unit/test_internal_client.py`` owns the rest of the card (U2, U6,
   U8-U15); this module owns the signer and the constant-time guard.
 """
@@ -166,6 +168,31 @@ REPORTED_COMPARISONS: tuple[tuple[str, str], ...] = (
         "    raw: str = secret.get_secret_value()\n"
         "    return raw != presented\n",
     ),
+    (
+        "unmasked-relayed-copy",
+        "from pydantic import SecretStr\n"
+        "\n"
+        "\n"
+        "class Checker:\n"
+        "    def __init__(self, secret: SecretStr) -> None:\n"
+        "        raw = secret.get_secret_value()\n"
+        "        self._raw = raw\n"
+        "\n"
+        "    def matches(self, presented: str) -> bool:\n"
+        "        return self._raw == presented\n",
+    ),
+    (
+        "unmasked-normalised-copy",
+        "from pydantic import SecretStr\n"
+        "\n"
+        "\n"
+        "class Checker:\n"
+        "    def __init__(self, secret: SecretStr) -> None:\n"
+        "        self._raw = secret.get_secret_value().strip()\n"
+        "\n"
+        "    def matches(self, presented: str) -> bool:\n"
+        "        return self._raw == presented\n",
+    ),
 )
 
 #: The shapes a secret is legitimately used in. A guard that reported these would
@@ -198,6 +225,29 @@ ACCEPTED_USES: tuple[tuple[str, str], ...] = (
         "\n"
         "def check(secret: SecretStr, presented: str) -> bool:\n"
         "    raw = secret.get_secret_value()\n"
+        "    return hmac.compare_digest(raw, presented)\n",
+    ),
+    (
+        "relayed-copy-in-constant-time-compare",
+        "import hmac\n"
+        "\n"
+        "from pydantic import SecretStr\n"
+        "\n"
+        "\n"
+        "def check(secret: SecretStr, presented: str) -> bool:\n"
+        "    raw = secret.get_secret_value()\n"
+        "    relayed = raw\n"
+        "    return hmac.compare_digest(relayed, presented)\n",
+    ),
+    (
+        "normalised-copy-in-constant-time-compare",
+        "import hmac\n"
+        "\n"
+        "from pydantic import SecretStr\n"
+        "\n"
+        "\n"
+        "def check(secret: SecretStr, presented: str) -> bool:\n"
+        "    raw = secret.get_secret_value().strip()\n"
         "    return hmac.compare_digest(raw, presented)\n",
     ),
     (
@@ -413,25 +463,33 @@ def _is_secret_construction(value: ast.expr, aliases: dict[str, str]) -> bool:
     return resolved.rsplit(".", 1)[-1] == CREDENTIAL_TYPE
 
 
-def _is_secret_read(value: ast.expr | None) -> bool:
-    """Return whether an expression reads a secret's unmasked value.
+def _is_secret_read(value: ast.expr | None, holders: frozenset[str]) -> bool:
+    """Return whether an expression yields a secret's unmasked value.
 
     ``SecretStr.get_secret_value()`` returns the plain string, so a name bound to
     that call holds the same secret its ``SecretStr`` does — the copy a rule that
-    only inspects ``.get_secret_value() == ...`` misses.
+    only inspects ``.get_secret_value() == ...`` misses. Two further spellings are
+    the same copy: a name assigned from a name that already holds the plain value
+    (``relayed = raw``), and the call wrapped in a further method call
+    (``secret.get_secret_value().strip()``, the shape ``betterstack.py`` ships).
 
     Args:
         value: The assigned expression, if the statement assigns one.
+        holders: The names and attributes already known to hold a secret.
 
     Returns:
-        ``True`` for a ``get_secret_value()`` call on any receiver.
+        ``True`` for a ``get_secret_value()`` call, a call chain wrapped around
+        one, or a name already bound to the plain value.
 
     """
-    return (
-        isinstance(value, ast.Call)
-        and isinstance(value.func, ast.Attribute)
-        and value.func.attr == VALUE_ACCESSOR
-    )
+    if isinstance(value, ast.Name):
+        return value.id in holders
+    node = value
+    while isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        if node.func.attr == VALUE_ACCESSOR:
+            return True
+        node = node.func.value
+    return False
 
 
 def _secret_holders(module: ast.Module, aliases: dict[str, str]) -> frozenset[str]:
@@ -439,8 +497,11 @@ def _secret_holders(module: ast.Module, aliases: dict[str, str]) -> frozenset[st
 
     A secret reaches a module as an annotated parameter, an annotated attribute,
     an assigned ``SecretStr(...)`` or a copy of the plain value read through
-    ``get_secret_value()``; all four are collected, because a comparison on any of
-    them is the same defect.
+    ``get_secret_value()`` — directly, relayed through a plain name, or wrapped in
+    a further method call. All of them are collected, because a comparison on any
+    of them is the same defect. The copy rules read the holders collected so far,
+    so the loop repeats until a pass adds nothing: that resolves a relay of any
+    length without depending on the order ``ast.walk`` happens to visit.
 
     Args:
         module: The parsed module.
@@ -451,20 +512,24 @@ def _secret_holders(module: ast.Module, aliases: dict[str, str]) -> frozenset[st
 
     """
     holders: set[str] = set()
-    for node in ast.walk(module):
-        if isinstance(node, ast.AnnAssign) and (
-            _is_secret_type(node.annotation, aliases) or _is_secret_read(node.value)
-        ):
-            holders.update(_target_names(node.target))
-        elif isinstance(node, ast.Assign) and (
-            _is_secret_construction(node.value, aliases) or _is_secret_read(node.value)
-        ):
-            for target in node.targets:
-                holders.update(_target_names(target))
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for argument in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]:
-                if _is_secret_type(argument.annotation, aliases):
-                    holders.add(argument.arg)
+    found = -1
+    while len(holders) != found:
+        found = len(holders)
+        known = frozenset(holders)
+        for node in ast.walk(module):
+            if isinstance(node, ast.AnnAssign) and (
+                _is_secret_type(node.annotation, aliases) or _is_secret_read(node.value, known)
+            ):
+                holders.update(_target_names(node.target))
+            elif isinstance(node, ast.Assign) and (
+                _is_secret_construction(node.value, aliases) or _is_secret_read(node.value, known)
+            ):
+                for target in node.targets:
+                    holders.update(_target_names(target))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for argument in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]:
+                    if _is_secret_type(argument.annotation, aliases):
+                        holders.add(argument.arg)
     return frozenset(holders)
 
 
