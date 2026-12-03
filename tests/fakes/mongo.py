@@ -30,6 +30,7 @@ __all__ = [
     "FakeCollection",
     "FakeDatabase",
     "FakeSession",
+    "FakeUpdateResult",
     "FixedInstantClock",
     "RecordedCall",
     "RepositoryEnvironment",
@@ -111,6 +112,21 @@ class FakeSession:
         self.aborted = False
 
 
+@dataclass(frozen=True)
+class FakeUpdateResult:
+    """The driver's ``UpdateResult`` fields a repository may branch on.
+
+    The driver returns an object, never a bare ``int``: a repository that reads
+    ``matched_count`` off a plain number would pass against a fake and fail
+    against MongoDB, so the fake answers with the driver's own shape.
+    """
+
+    matched_count: int
+    modified_count: int
+    upserted_id: object | None = None
+    acknowledged: bool = True
+
+
 class FakeCollection:
     """One collection that records the calls made on it and answers seeded documents."""
 
@@ -187,8 +203,8 @@ class FakeCollection:
         update: Mapping[str, Any],
         upsert: bool = False,
         session: object | None = None,
-    ) -> int:
-        """Record the filter and update, and answer the matched count.
+    ) -> FakeUpdateResult:
+        """Record the filter and update, and answer the driver's update result.
 
         Args:
             filter: The filter the repository built.
@@ -197,13 +213,15 @@ class FakeCollection:
             session: The transaction session, when one was passed.
 
         Returns:
-            ``1`` when a document was seeded, ``0`` otherwise, so a write that
-            matches nothing is observable.
+            The driver-shaped result: ``matched_count`` is ``1`` when a document
+            was seeded and ``0`` otherwise, so a write that matches nothing is
+            observable.
 
         """
         self.calls.append(RecordedCall(self.name, "update_one", filter, update, upsert, session))
         self._raise_if_failing()
-        return 1 if self.documents else 0
+        matched = 1 if self.documents else 0
+        return FakeUpdateResult(matched_count=matched, modified_count=matched)
 
     async def count_documents(
         self, filter: Mapping[str, Any], session: object | None = None

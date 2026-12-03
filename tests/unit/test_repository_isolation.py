@@ -764,7 +764,12 @@ class TestTheWriteSurfaceIsClosed:
 
 
 class TestAZeroMatchWriteBranches:
-    """U11 — a write that matched nothing answers ``False``; it never raises."""
+    """U11 — a write that matched no stored document answers ``False``; it never raises.
+
+    The value is ``matched_count > 0``, the driver's own branch: an upsert that
+    inserts a new row answers ``False`` because no stored row was updated, and the
+    caller never has to catch a zero-match outcome.
+    """
 
     @pytest.mark.parametrize(
         "call", ZERO_MATCH_CALLS, ids=[call.label for call in ZERO_MATCH_CALLS]
