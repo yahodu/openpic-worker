@@ -235,7 +235,11 @@ that lacks `tenantId`/`eventId` when they are known is a defect.
 `pipeline.item.claimed`, `pipeline.image.done`, `pipeline.selfie.done`,
 `pipeline.item.skipped`, `pipeline.lease_lost`, `queue.poison_message`,
 `inference.model_loaded`, `inference.cpu_fallback`, `media.derivative.uploaded`,
-`worker.paused`, `worker.shutdown_drained`, `contract.unknown_enum`.
+`worker.paused`, `worker.resumed`, `worker.shutdown_drained`,
+`worker.config.applied`, `worker.config.reload_failed`,
+`worker.heartbeat.failed`, `worker.heartbeat.depth_unknown`,
+`worker.heartbeat.gpu_unknown`, `contract.unknown_enum`,
+`contract.upstream_drift`.
 
 ### 6.5 Redaction list
 
