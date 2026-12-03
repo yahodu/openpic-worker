@@ -134,6 +134,11 @@ runtime-evaluated-base-classes = [
 "tests/fixtures/determinism.py" = [
     "S311",  # the seeded generator is the seam's purpose, not a weak secret source
 ]
+# The production spelling of the same seam (`runtime/random.py`): a seeded
+# generator is the requirement, and no caller treats its stream as a credential.
+"src/openpic_worker/runtime/random.py" = [
+    "S311",  # the seeded generator is the seam's purpose, not a weak secret source
+]
 # The vendor adapter pulls `asyncio` and `httpx`, so importing the package would
 # import `ssl` and open a socket before start-up; the sink is imported on first
 # use instead, which is what conventions §7 requires of the import.
