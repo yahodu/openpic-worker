@@ -191,11 +191,11 @@ REFUSED_BASES = (
 class _ClassifiedPort(Protocol):
     """The failure shape this spec demands: a wire code plus its taxonomy projection.
 
-    The shipped port carries only the wire string under ``code``, so the spec
-    states the decided shape here and reads every raised failure through it. The
-    cast that binds it changes no runtime object: a port that still lacks
-    ``wire_code`` raises ``AttributeError`` on the read, which is the RED this
-    file records, and the attribute is checked by name at run time, not by ty.
+    The shipped port carries ``wire_code``, ``code``, ``retryable``, ``status``
+    and ``route``; typing a raised failure through this protocol lets a row read
+    the wire code without naming the concrete class. The cast that binds it
+    changes no runtime object: the attribute is checked by name at run time, not
+    by ty.
     """
 
     wire_code: str
@@ -547,6 +547,13 @@ class TestResponseValidation:
         await api.aclose()
 
         failure = raised.value
+        assert failure.wire_code, (
+            f"the drift's wire code is {failure.wire_code!r}, but §5 requires a public "
+            "exception to state the stable code the server branches on"
+        )
+        assert failure.wire_code in str(failure), (
+            f"the drift's message does not state its wire code {failure.wire_code!r}: {failure}"
+        )
         assert isinstance(failure, Classified), (
             "a drift is not Classified, so to_taxonomy logs it unmapped and retry() "
             "treats a terminal failure as retryable"
@@ -599,6 +606,19 @@ class TestResponseValidation:
             f"the escaped taxonomy code is {raised.value.code!r}, not ErrorCode.internal_error"
         )
         assert raised.value.retryable is False
+        cause = raised.value.__cause__
+        assert isinstance(cause, UpstreamContractError), (
+            f"the escaped failure's cause is {type(cause).__name__}, not the drift it "
+            "classified, so the wire code cannot reach the operator"
+        )
+        assert cause.wire_code, (
+            f"the drift's wire code is {cause.wire_code!r}, but §5 requires a public "
+            "exception to state the stable code the server branches on"
+        )
+        assert cause.wire_code in str(raised.value), (
+            f"the escaped operator message does not state the wire code "
+            f"{cause.wire_code!r}: {raised.value}"
+        )
 
 
 class TestFailureClassification:
@@ -633,6 +653,9 @@ class TestFailureClassification:
             status,
             "heartbeat",
         ), f"got {failure.wire_code!r}/{failure.status}/{failure.route!r}"
+        assert expected_code in str(failure), (
+            f"the message does not state the wire code {expected_code!r}: {failure}"
+        )
         assert failure.retryable is retryable, f"retryable is {failure.retryable!r}"
         assert isinstance(failure, Classified), (
             "the failure is not Classified, so to_taxonomy logs it unmapped and retry() "
