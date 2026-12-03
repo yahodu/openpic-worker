@@ -14,6 +14,7 @@ injected clock: a payload whose delay has not elapsed is skipped until it has.
 
 from __future__ import annotations
 
+import secrets
 from dataclasses import dataclass
 from itertools import count
 from typing import TYPE_CHECKING
@@ -53,6 +54,8 @@ class MemoryQueue:
         self._clock = clock if clock is not None else system_clock()
         self._queues: dict[str, list[_Entry]] = {}
         self._handles = count(1)
+        #: A random per-instance component, so two adapters never mint one handle.
+        self._handle_prefix = f"{_PROVIDER}:{secrets.token_hex(8)}"
         #: The handles this instance minted, so ``ack`` and ``nack`` can retire
         #: them. Per instance, so two adapters in one process never share one.
         self._claims: dict[str, ClaimedMessage] = {}
@@ -156,7 +159,7 @@ class MemoryQueue:
             The claim carrying the handle the caller stamps into ``queueRef``.
 
         """
-        handle = f"{self.provider}:{next(self._handles)}"
+        handle = f"{self._handle_prefix}:{next(self._handles)}"
         message = ClaimedMessage(
             envelope=QueueEnvelope.model_validate_json(entry.payload),
             message_id=handle,
