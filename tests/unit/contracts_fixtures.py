@@ -109,6 +109,12 @@ ENVELOPE_CONTRACT_FIELDS: tuple[str, ...] = (
 def _wire(model: BaseModel, overrides: Mapping[str, object]) -> dict[str, object]:
     """Dump a validated model to its wire mapping and apply the caller's overrides.
 
+    An optional field the document does not carry is omitted, not written as
+    ``null``: the contract's failed-item sample is ``{kind, id, outcome, error}``
+    (contract §10.3.2), and ``model_validate`` restores the documented default for
+    an absent field. A padded key set would satisfy an absence assertion for the
+    wrong reason.
+
     Args:
         model: The factory-built, already validated model.
         overrides: Wire keys that replace or extend the dumped mapping.
@@ -117,7 +123,7 @@ def _wire(model: BaseModel, overrides: Mapping[str, object]) -> dict[str, object
         The raw mapping a validator would receive from the control plane.
 
     """
-    document = cast("dict[str, object]", model.model_dump(mode="json"))
+    document = cast("dict[str, object]", model.model_dump(mode="json", exclude_none=True))
     document.update(overrides)
     return document
 
@@ -505,9 +511,9 @@ def failed_event_image_report_fields(**overrides: object) -> dict[str, object]:
         kind="event_image",
         id=IMAGE_ID,
         outcome="failed",
-        face_count=3,
-        duration_ms=3400,
-        model_keys=_model_keys(),
+        face_count=None,
+        duration_ms=None,
+        model_keys=None,
         error=build_report_error(
             code="internal_error",
             message="unclassified pipeline fault",
@@ -535,7 +541,11 @@ def failed_selfie_report_fields(**overrides: object) -> dict[str, object]:
         kind="selfie",
         id=SELFIE_ID,
         outcome="failed",
+        quality=None,
         liveness=build_selfie_report_liveness(passed=False, score=0.11),
+        matches_created=None,
+        match_run_started_at=None,
+        duration_ms=None,
         error=build_report_error(
             code="liveness_failed",
             message="screen replay detected",
