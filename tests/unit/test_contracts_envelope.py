@@ -189,7 +189,7 @@ class TestQueueRouting:
         re-run with ``priority: "high"`` (`openpic-webapp`
         ``apps/web/src/server/jobs/pipeline-sweep.ts:320``) and its
         ``defaultPriorityFor`` returns ``high`` for every kind but ``event_image``
-        (``apps/web/src/server/queue/envelope.ts:59``).
+        (``apps/web/src/server/queue/envelope.ts:70``).
         """
         assert default_priority_for(kind) is priority
 
