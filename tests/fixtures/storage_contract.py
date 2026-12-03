@@ -106,7 +106,7 @@ def object_key() -> str:
     """Return the original's object key, derived from its validated content hash.
 
     Returns:
-        The content-addressed key, e.g. ``<sha256>/v1.jpg`` (schema §11.2).
+        The content-addressed key the uploader writes, e.g. ``images/<sha256>.jpg``.
 
     """
     return build_object_key(SMALL_OBJECT_HASH, "jpg")
@@ -183,7 +183,7 @@ class StoragePortConformance:
 
         assert stored == DERIVATIVE_BYTES
         assert written.read_bytes() == DERIVATIVE_BYTES
-        assert written.is_relative_to(harness.spool_dir)
+        assert written.is_relative_to(harness.spool_dir.resolve())
 
     async def test_a_get_reads_an_object_another_writer_stored(
         self, build: Callable[[], StorageHarness]
@@ -270,20 +270,35 @@ class StoragePortConformance:
     @pytest.mark.parametrize(
         "crafted_key",
         [
-            f"{SMALL_OBJECT_HASH}/../v1.jpg",
-            f"/{SMALL_OBJECT_HASH}/v1.jpg",
-            f"{SMALL_OBJECT_HASH}\x00/v1.jpg",
-            f"{SMALL_OBJECT_HASH}\\v1.jpg",
-            f"{SMALL_OBJECT_HASH}/v1.bin",
+            f"images/../{SMALL_OBJECT_HASH}.jpg",
+            f"images/{SMALL_OBJECT_HASH}.jpg/../../etc/passwd",
+            f"/images/{SMALL_OBJECT_HASH}.jpg",
+            f"images/{SMALL_OBJECT_HASH}\x00.jpg",
+            f"images\\{SMALL_OBJECT_HASH}.jpg",
+            f"images/{SMALL_OBJECT_HASH}.bin",
+            f"{SMALL_OBJECT_HASH}/v1.jpg",
         ],
-        ids=["dot-dot", "leading-slash", "nul-byte", "backslash", "not-an-image"],
+        ids=[
+            "dot-dot",
+            "dot-dot-tail",
+            "leading-slash",
+            "nul-byte",
+            "backslash",
+            "not-an-image",
+            "schema-illustration",
+        ],
     )
     async def test_a_crafted_key_never_writes_a_spool_file(
         self, build: Callable[[], StorageHarness], crafted_key: str
     ) -> None:
-        """A traversal shape is refused at the boundary, before a byte is written."""
+        """A traversal shape is refused at the boundary, before a byte is written.
+
+        The row deliberately seeds nothing: a refusal must precede every lookup,
+        so an object under the crafted key could not change the answer. Seeding
+        through the port would also make the memory double weaker than the
+        adapter it stands in for, because that write arm refuses the same key.
+        """
         async with build() as harness:
-            await harness.store.seed(ORIGINAL_LOCATION, crafted_key, SMALL_OBJECT)
             with pytest.raises(ObjectKeyRefused):
                 await harness.storage.get_object(ORIGINAL_LOCATION, crafted_key, "crafted.jpg")
             left_behind = sorted(harness.spool_dir.rglob("*"))

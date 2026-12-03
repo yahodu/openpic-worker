@@ -36,10 +36,11 @@ implementation is written against. The contract it pins, in one place:
   and returns the store's ETag. A ``200`` without an ETag is upstream drift.
 - The URL is path-style (``{endpoint}/{bucket}/{objectKey}``), carries no query
   string and no presigned parameter, so a log line can never carry a signature.
-- A key that is not ``<validated Sha256Hex>/v1.<allow-listed extension>`` is
-  refused before any request is built; a redirect is refused rather than followed,
-  so a 3xx never sends the worker's signature to a host the allow-list does not
-  name.
+- A key that is not one of the three shapes the control plane writes —
+  ``images/<validated Sha256Hex>.<allow-listed extension>``, ``selfies/<validated
+  Sha256Hex>`` or ``thumbnails/<validated Sha256Hex>.webp`` — is refused before any
+  request is built; a redirect is refused rather than followed, so a 3xx never
+  sends the worker's signature to a host the allow-list does not name.
 - Every failure is one ``StorageError`` carrying the taxonomy ``code``, the
   ``retryable`` flag the scheduler and the report both branch on, the provider's
   ``upstream_code`` when it sent one, and the ``http_status`` when the failure was
@@ -55,6 +56,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import httpx
@@ -94,8 +96,6 @@ from openpic_worker.contracts.errors import ErrorCode
 from openpic_worker.ports.storage import ObjectKeyRefused, SpoolPathRefused, StorageError
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from openpic_worker.logging.memory_sink import MemorySink
     from respx import MockRouter
 
@@ -148,6 +148,19 @@ def spool_files(spool_dir: Path) -> list[Path]:
 
     """
     return sorted(path for path in spool_dir.rglob("*") if path.is_file())
+
+
+def resolved(path: Path) -> Path:
+    """Return the canonical form of a path, so a symlinked temp root cannot flake a row.
+
+    Args:
+        path: The path to canonicalise.
+
+    Returns:
+        The resolved path.
+
+    """
+    return path.resolve()
 
 
 def rendered_lines(sink: MemorySink) -> list[str]:
@@ -278,6 +291,9 @@ class TestPutObject:
 
         request = store.requests[0]
         assert request.method == "PUT"
+        assert request.url.path == f"/{BUCKETS[THUMBNAIL_LOCATION]}/{key}"
+        assert request.url.query == b"", "a presigned query string must never be built"
+        assert "X-Amz-Signature" not in str(request.url)
         assert request.headers["content-type"] == DERIVATIVE_CONTENT_TYPE
         assert request.headers["content-length"] == str(len(DERIVATIVE_BYTES))
         assert await harness.store.read(THUMBNAIL_LOCATION, key) == DERIVATIVE_BYTES
@@ -786,8 +802,25 @@ class TestSpoolContainment:
         written = await harness.storage.get_object(ORIGINAL_LOCATION, key, "nested/download.jpg")
         await harness.aclose()
 
-        assert written == tmp_path / "nested" / "download.jpg"
+        assert written == resolved(tmp_path) / "nested" / "download.jpg"
         assert written.read_bytes() == SMALL_OBJECT
+
+    async def test_an_absolute_destination_inside_the_spool_is_accepted(
+        self, egress_router: MockRouter, tmp_path: Path
+    ) -> None:
+        """A caller that already holds an absolute spool path must not be refused."""
+        destination = tmp_path / "nested" / "absolute.jpg"
+        store = FakeObjectStore()
+        harness = s3_harness(egress_router, tmp_path, store=store)
+        key = build_object_key(CONTENT_HASH, "jpg")
+        await harness.store.seed(ORIGINAL_LOCATION, key, SMALL_OBJECT)
+
+        written = await harness.storage.get_object(ORIGINAL_LOCATION, key, destination)
+        await harness.aclose()
+
+        assert written == resolved(destination)
+        assert written.read_bytes() == SMALL_OBJECT
+        assert written.is_relative_to(resolved(tmp_path))
 
     async def test_a_destination_that_normalises_outside_the_spool_is_refused(
         self, egress_router: MockRouter, tmp_path: Path
@@ -811,14 +844,25 @@ class TestKeyRefusalBeforeTheWire:
     @pytest.mark.parametrize(
         "crafted_key",
         [
-            f"{CONTENT_HASH}/../v1.jpg",
-            f"/{CONTENT_HASH}/v1.jpg",
-            f"{CONTENT_HASH}\x00/v1.jpg",
-            f"{CONTENT_HASH}\\v1.jpg",
-            f"{CONTENT_HASH}/v1.bin",
+            f"images/../{CONTENT_HASH}.jpg",
+            f"/images/{CONTENT_HASH}.jpg",
+            f"images/{CONTENT_HASH}\x00.jpg",
+            f"images\\{CONTENT_HASH}.jpg",
+            f"images/{CONTENT_HASH}.bin",
+            f"images/{CONTENT_HASH}.jpg.exe",
+            f"{CONTENT_HASH}/v1.jpg",
             "",
         ],
-        ids=["dot-dot", "leading-slash", "nul-byte", "backslash", "not-an-image", "empty"],
+        ids=[
+            "dot-dot",
+            "leading-slash",
+            "nul-byte",
+            "backslash",
+            "not-an-image",
+            "second-dot",
+            "schema-illustration",
+            "empty",
+        ],
     )
     async def test_a_crafted_key_never_builds_a_request(
         self, egress_router: MockRouter, tmp_path: Path, crafted_key: str
@@ -833,6 +877,26 @@ class TestKeyRefusalBeforeTheWire:
 
         assert store.requests == []
 
+    async def test_a_crafted_key_is_refused_even_when_the_store_holds_it(
+        self, egress_router: MockRouter, tmp_path: Path
+    ) -> None:
+        """The guard is the adapter's, not the store's: a seeded crafted key is unreachable.
+
+        The object is seeded out of band, exactly as ``FakeStoreView`` seeds any
+        other, so the refusal cannot be an artefact of the object being absent.
+        """
+        crafted = f"images/../{CONTENT_HASH}.jpg"
+        store = FakeObjectStore()
+        harness = s3_harness(egress_router, tmp_path, store=store)
+        await harness.store.seed(ORIGINAL_LOCATION, crafted, SMALL_OBJECT)
+
+        with pytest.raises(ObjectKeyRefused):
+            await harness.storage.get_object(ORIGINAL_LOCATION, crafted, "crafted.jpg")
+        await harness.aclose()
+
+        assert store.requests == []
+        assert spool_files(tmp_path) == []
+
     async def test_a_crafted_key_never_builds_an_upload_request(
         self, egress_router: MockRouter, tmp_path: Path
     ) -> None:
@@ -842,7 +906,10 @@ class TestKeyRefusalBeforeTheWire:
 
         with pytest.raises(ObjectKeyRefused):
             await harness.storage.put_object(
-                THUMBNAIL_LOCATION, f"{CONTENT_HASH}/../v1.webp", DERIVATIVE_BYTES, "image/webp"
+                THUMBNAIL_LOCATION,
+                f"thumbnails/../{CONTENT_HASH}.webp",
+                DERIVATIVE_BYTES,
+                "image/webp",
             )
         await harness.aclose()
 
@@ -915,6 +982,17 @@ class TestConstructorSeams:
             "a spool refusal is a bad argument, not a storage failure to report"
         )
 
-    def test_the_adapter_module_is_the_only_place_the_endpoint_is_named(self) -> None:
-        """The endpoint is a constructor argument, never a module-level constant."""
-        assert ENDPOINT not in inspect.getsource(S3Storage)
+    def test_the_adapter_module_bakes_no_endpoint_into_a_constant(self) -> None:
+        """The endpoint is a constructor argument, never a module-level constant.
+
+        The module's own text is read, not ``inspect.getsource(S3Storage)``: a
+        module-level constant lives outside the class body, so a class-only
+        inspection could not see the default this row exists to forbid.
+        """
+        source = Path(inspect.getfile(S3Storage)).read_text(encoding="utf-8")
+
+        assert STORAGE_HOST not in source, (
+            "the configured endpoint host must not appear in the adapter module: "
+            "the endpoint is a required constructor seam (conventions §7)"
+        )
+        assert ENDPOINT not in source

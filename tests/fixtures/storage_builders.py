@@ -307,6 +307,11 @@ class MemoryStoreView:
     async def seed(self, location_key: str, object_key: str, payload: bytes) -> None:
         """Store an object through the port, as an earlier run would have.
 
+        The memory adapter keeps no store the view can reach out of band, so this
+        is the only seeding arm it has. The shared suite therefore seeds sanctioned
+        keys only; a crafted key is refused before any lookup, so a refusal row
+        needs no seeded object and this arm never decides one.
+
         Args:
             location_key: The logical location the object lives in.
             object_key: The object key.
