@@ -24,10 +24,11 @@ The library rule is scoped to a mapping *destined for a validator*, not to every
 mapping a non-test module returns. A function that declares a name -> string
 lookup table (``dict[str, str]``, ``Mapping[str, str]``) is plumbing for the test
 environment — the import-alias index of a harness guard, the compose stack's
-credentials — and no contract document can be honestly typed that way, because
-every model in ``openpic_worker.contracts`` mixes an identifier, an int, a bool or
-a nested object into its fields (conventions §4 forbids an open ``dict[str, Any]``
-for the same reason). Everything else stays in scope: a ``dict``, a
+credentials — but the declaration alone cannot clear a contract document:
+``ModelKeys`` is a contract model whose two fields are plain strings. The
+exemption therefore applies only in a module that imports no
+``openpic_worker.contracts`` boundary; a contract-importing library module is
+judged like any other. Everything else stays in scope: a ``dict``, a
 ``dict[str, object]``, a ``dict[str, Any]`` and an unannotated mapping are all
 reported, so silence is never mistaken for cleanliness.
 """
@@ -370,9 +371,12 @@ def _is_a_string_table(function: ast.FunctionDef | ast.AsyncFunctionDef) -> bool
     """Return whether a function declares a name -> string lookup table.
 
     The declaration is what is judged, not the body: a lookup table is plumbing the
-    test environment reads, and its two type arguments say so. A function with no
-    annotation, a bare ``dict`` or any other value type stays in scope, so the guard
-    errs towards reporting rather than towards silence.
+    test environment reads, and its two type arguments say so. The caller only
+    accepts this exemption in a module that imports no contract boundary, because
+    ``ModelKeys`` is a contract model whose fields are plain strings, so the
+    annotation alone cannot clear a contract document. A function with no
+    annotation, a bare ``dict`` or any other value type stays in scope, so the
+    guard errs towards reporting rather than towards silence.
 
     Args:
         function: The function to judge.
@@ -404,7 +408,9 @@ def _fixture_library_violations(path: Path) -> list[str]:
 
     A mapping destined for a validator is reported wherever it is written; a
     declared name -> string lookup table is not, because it is the test
-    environment's own plumbing and no contract document is typed that way.
+    environment's own plumbing. That exemption stops at a module that imports a
+    contract boundary: ``ModelKeys`` is a contract model typed all-string, so a
+    ``dict[str, str]`` there is a contract document and is reported.
 
     Args:
         path: One module that is neither a test module nor in ``tests/factories``.
@@ -416,12 +422,13 @@ def _fixture_library_violations(path: Path) -> list[str]:
     """
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     names, modules = _factory_references(tree)
+    plumbing = not _imports_contracts(tree)
     return [
         f"{_where(path, function)} {function.name}() constructs a fixture mapping; "
         "project it from a tests/factories builder instead"
         for function in _definitions(tree)
         if not _is_pytest_fixture(function)
-        and not _is_a_string_table(function)
+        and not (plumbing and _is_a_string_table(function))
         and _returns_a_mapping(function)
         and not _calls_a_factory(function, names, modules)
     ]
@@ -829,7 +836,9 @@ SEEDED_SOURCES: tuple[tuple[str, str], ...] = (
 #: The library-module shapes the rule must tell apart, with the number of
 #: violations each must produce. The first two rows are the test environment's own
 #: plumbing; the rest are contract documents, and a mapping with no annotation
-#: counts as one.
+#: counts as one. An all-string document is only plumbing in a module that imports
+#: no contract boundary: ``ModelKeys`` is a contract model whose two fields are
+#: plain strings, so the annotation alone cannot tell the two apart.
 LIBRARY_MAPPING_SHAPES: tuple[tuple[str, str, int], ...] = (
     (
         "string-lookup-table",
@@ -846,6 +855,15 @@ LIBRARY_MAPPING_SHAPES: tuple[tuple[str, str, int], ...] = (
         "def credentials(environ: Mapping[str, str]) -> Mapping[str, str]:\n"
         '    return {"queue_rest_token": environ["QUEUE_REST_TOKEN"]}\n',
         0,
+    ),
+    (
+        "contract-string-document",
+        "from openpic_worker.contracts.work_items import ModelKeys\n"
+        "\n"
+        "\n"
+        "def model_keys() -> dict[str, str]:\n"
+        '    return {"detection": "scrfd_10g_bnkps", "recognition": "insightface_antelopev2"}\n',
+        1,
     ),
     (
         "object-valued-document",
@@ -963,7 +981,11 @@ class TestNoFixtureLibraryOutsideTheFactoriesPackage:
     A pytest fixture is exempt: it injects the test environment and never a
     contract document, so it has no factory to delegate to. A declared name ->
     string lookup table is exempt for the same reason, and only that shape: the
-    rows below pin every mapping a validator could read as reported.
+    rows below pin every mapping a validator could read as reported. That
+    exemption stops at a module that imports a contract boundary, because
+    ``ModelKeys`` is an all-string contract model and the annotation alone cannot
+    clear a document there: a genuine lookup table lives in a module that imports
+    no boundary, and the ``contract-string-document`` row pins the limit.
     """
 
     def test_no_library_module_builds_a_fixture_mapping_of_its_own(self) -> None:
@@ -989,7 +1011,7 @@ class TestNoFixtureLibraryOutsideTheFactoriesPackage:
     def test_the_rule_reports_a_mapping_destined_for_a_validator(
         self, tmp_path: Path, shape: str, source: str, expected: int
     ) -> None:
-        """A lookup table is plumbing; every contract-shaped mapping is reported."""
+        """A lookup table is plumbing only outside a contract module; otherwise it is reported."""
         path = tmp_path / f"{shape}.py"
         path.write_text(source, encoding="utf-8")
 
