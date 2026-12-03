@@ -37,7 +37,11 @@ pins is:
 - the renewal task never outlives its item: it stops on its ``stop`` event, a
   cancellation propagates unchanged, and no task is left behind;
 - no lease length and no attempt ceiling is a literal, and neither module reads
-  ``Settings``.
+  ``Settings``;
+- the report guard reads **both** pinned modules, so a silent claim skip has no
+  report path either (U2): the same forbidden-import and forbidden-name scan that
+  pins the lease-lost path applies to ``pipeline/claim.py``, and a synthetic
+  module carrying either shape proves the scan still bites.
 
 The module does not exist yet: this file is the specification the implementation
 is written against (conventions §2, RED).
@@ -94,11 +98,34 @@ FORBIDDEN_NAMES = frozenset(
     {"ReportBatcher", "ReportClient", "QueuePort", "ack", "enqueue", "nack"}
 )
 
-#: The packages that would let the lease module report or re-queue an item.
+#: The packages that would let a pinned module report or re-queue an item.
 FORBIDDEN_IMPORTS = (
     "openpic_worker.adapters.api.report",
     "openpic_worker.adapters.queue",
     "openpic_worker.ports.queue",
+)
+
+#: The synthetic module the import channel must report: the typed report client,
+#: imported and called. This is the shape the boundary guard in
+#: ``test_report_only_boundary.py`` cannot see — it publishes through
+#: ``ReportClient.report``, names no ``post_signed`` and addresses no route
+#: literally — so only this scan reports it.
+PLANTED_REPORT_CLIENT_SOURCE = (
+    "from openpic_worker.adapters.api.report import ReportBatcher, ReportClient\n"
+    "\n"
+    "\n"
+    "async def report_the_skip(\n"
+    "    client: ReportClient, batcher: ReportBatcher, request: object\n"
+    ") -> object:\n"
+    "    batcher.add(request)\n"
+    "    return await client.report(request)\n"
+)
+
+#: The synthetic module the names channel must report: it mentions the batcher
+#: without importing it, so a scan that only read imports would leave it green.
+PLANTED_REPORT_NAME_SOURCE = (
+    "async def report_the_skip(batcher: ReportBatcher, request: object) -> object:\n"
+    "    return await batcher.flush(request)\n"
 )
 
 #: A module-level name that would make a lease window or an attempt ceiling a knob.
@@ -681,26 +708,76 @@ class TestALeaseLostItemIsNeitherReportedNorRequeued:
             f"{[record.event for record in environment.sink.records]}"
         )
 
-    def test_the_lease_module_names_no_report_and_no_queue_client(self, repo_root: Path) -> None:
-        """The lease-lost path cannot report or re-queue, because it reaches neither.
+    @pytest.mark.parametrize("relative", LEASE_MODULES)
+    def test_the_pinned_module_names_no_report_and_no_queue_client(
+        self, repo_root: Path, relative: str
+    ) -> None:
+        """Neither pinned module can report or re-queue, because it reaches neither.
+
+        The claim's silent skip is the half U2 leaves unmeasured by the runtime
+        rows above: a ``None`` result that quietly published a report would raise
+        nothing and log nothing above ``debug``. The scan is structural, so it
+        holds for ``pipeline/claim.py`` and ``pipeline/lease.py`` alike.
 
         Args:
             repo_root: The checkout under test.
+            relative: The pinned module, relative to ``src/openpic_worker``.
 
         """
         tree = ast.parse(
-            (repo_root / "src" / "openpic_worker" / "pipeline" / "lease.py").read_text(
-                encoding="utf-8"
-            )
+            (repo_root / "src" / "openpic_worker" / relative).read_text(encoding="utf-8")
+        )
+        imports = _forbidden_imports(tree)
+        names = _forbidden_names(tree)
+
+        assert imports == [], (
+            f"{relative} must reach neither the report route nor a queue: a module that can "
+            "would publish an item this worker no longer owns — an abandoned lease, or a "
+            f"claim it skipped; got {imports}"
+        )
+        assert names == [], (
+            f"{relative} must name no client, no broker and no acknowledgement verb; got {names}"
         )
 
-        assert _forbidden_imports(tree) == [], (
-            "a lease module that can reach the report route or the queue could re-publish an "
-            f"abandoned item; got {_forbidden_imports(tree)}"
+
+class TestTheReportGuardBites:
+    """U2 and U7 — a planted report path is reported, so the guard is not vacuous.
+
+    The real-tree rows above only say the two pinned modules carry no report path
+    today. A scan whose import or name reader had stopped matching would keep them
+    green forever, so each channel is measured against a synthetic module shaped
+    like the violation it exists to refuse: the typed report client imported and
+    called, and a bare ``ReportBatcher`` name. These rows are calibrations, not
+    claims about the shipped modules.
+    """
+
+    def test_a_planted_report_client_import_is_reported(self) -> None:
+        """The import channel reports the typed report client by name."""
+        tree = ast.parse(PLANTED_REPORT_CLIENT_SOURCE, filename="planted_report_client.py")
+        imports = _forbidden_imports(tree)
+        names = _forbidden_names(tree)
+
+        assert imports == ["openpic_worker.adapters.api.report"], (
+            "a module importing the typed report client publishes without naming post_signed, "
+            f"so the import channel is the only one that sees it; got {imports}"
         )
-        assert _forbidden_names(tree) == [], (
-            "the abandonment names no client, no broker and no acknowledgement verb; got "
-            f"{_forbidden_names(tree)}"
+        assert names == ["ReportBatcher", "ReportClient"], (
+            f"the planted module names both report types; got {names}"
+        )
+
+    def test_a_planted_report_batcher_name_is_reported(self) -> None:
+        """The names channel reports a module that only mentions the batcher."""
+        tree = ast.parse(PLANTED_REPORT_NAME_SOURCE, filename="planted_report_name.py")
+        imports = _forbidden_imports(tree)
+        names = _forbidden_names(tree)
+
+        assert imports == [], (
+            "the planted module imports nothing, so this row measures the names channel alone: "
+            f"got {imports}"
+        )
+        assert names == ["ReportBatcher"], (
+            "a module that names the batcher can report an item whether or not it imported the "
+            f"client; got {names}"
         )
 
 
