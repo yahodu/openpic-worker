@@ -143,6 +143,12 @@ runtime-evaluated-base-classes = [
 "src/openpic_worker/runtime/random.py" = [
     "S311",  # the seeded generator is the seam's purpose, not a weak secret source
 ]
+# `ObjectKeyRefused` and `SpoolPathRefused` are the names the delivered specs
+# import by name (tests/unit/test_object_key.py, tests/unit/test_storage_s3.py),
+# so the N818 `Error` suffix cannot be added without editing a test.
+"src/openpic_worker/ports/storage.py" = [
+    "N818",  # the two refusal names are pinned by the delivered specs
+]
 # The vendor adapter pulls `asyncio` and `httpx`, so importing the package would
 # import `ssl` and open a socket before start-up; the sink is imported on first
 # use instead, which is what conventions §7 requires of the import.

@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from openpic_worker.runtime.errors import ClassifiedError, safe_message, to_taxonomy
+from openpic_worker.runtime.errors import Classified, ClassifiedError, safe_message, to_taxonomy
 
 if TYPE_CHECKING:
     import random
@@ -128,11 +128,14 @@ async def retry[Result](
             raise
         except Exception as failure:
             code = to_taxonomy(failure, logger=logger)
-            if code.retryable is not True:
-                raise ClassifiedError(code, safe_message(failure)) from failure
+            retryable = (
+                failure.retryable if isinstance(failure, Classified) else code.retryable is True
+            )
+            if not retryable:
+                raise ClassifiedError(code, safe_message(failure), retryable=False) from failure
             if attempt >= policy.max_attempts:
                 logger.log("warn", "runtime.retry.exhausted", attempt=attempt, code=code)
-                raise ClassifiedError(code, safe_message(failure)) from failure
+                raise ClassifiedError(code, safe_message(failure), retryable=True) from failure
             delay_ms = _delay_ms(policy, attempt, rng)
             logger.debug("runtime.retry.scheduled", attempt=attempt, code=code, delayMs=delay_ms)
             await clock.sleep(delay_ms / 1000)
