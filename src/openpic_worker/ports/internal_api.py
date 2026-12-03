@@ -6,16 +6,28 @@ and `X-Timestamp` within ±300 s) and §10.3.2 (the three routes the worker call
 `docs/CONVENTIONS.md` §6.5 (no body, credential or signature in a log line or an
 exception message) and §8.1 (the taxonomy a failure is mapped into).
 
+Every failure carries two codes. `wire_code` is the control plane's own
+wire-vocabulary code — the server's code when it sent one, the status's code
+otherwise. `code` is that failure projected into §8.1's closed taxonomy: every
+one of the ten wire codes projects to `ErrorCode.internal_error`, because no
+§8.1 member names "the worker's client could not reach or satisfy the control
+plane" (ADR-0013 D2). `retryable` therefore carries the real signal: it is
+decided by the status, and the retry seam reads it. In a log record `err.code`
+is the taxonomy code, while the client's failure line's top-level `code` field
+is the wire code.
+
 Nothing outside this module names a status code or a wire code: an adapter
 classifies one answer into one `InternalApiError`, and the caller branches on
-`code`, `retryable`, `status` and `route`. The message is built from those four
-values only, so a hostile or oversized body can never reach an operator's log or
-a traceback through a raise.
+`wire_code`, `code`, `retryable`, `status` and `route`. The message is built
+from those values only, so a hostile or oversized body can never reach an
+operator's log or a traceback through a raise.
 """
 
 from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict
+
+from openpic_worker.contracts.errors import ErrorCode
 
 __all__ = ["FieldError", "InternalApiError", "UpstreamContractError"]
 
@@ -35,14 +47,18 @@ class FieldError(BaseModel):
 class InternalApiError(Exception):
     """One classified control-plane failure.
 
-    `code` is the server's own stable code when it sent one and the status's
-    default otherwise; `retryable` is decided by the status (the card's
-    `429`/`500`/`502`/`503` set) so the runtime retry seam applies its backoff.
+    `wire_code` is the server's own stable code when it sent one and the
+    status's default otherwise; `code` is that failure projected into the §8.1
+    taxonomy, which is `internal_error` for every wire code (ADR-0013 D2);
+    `retryable` is decided by the status (the card's `429`/`500`/`502`/`503`
+    set) so the runtime retry seam applies its backoff.
     """
+
+    code: ErrorCode = ErrorCode.internal_error
 
     def __init__(
         self,
-        code: str,
+        wire_code: str,
         *,
         retryable: bool,
         status: int | None,
@@ -52,15 +68,15 @@ class InternalApiError(Exception):
         """Bind the classification and a value-free operator message.
 
         Args:
-            code: The wire code the failure is reported under.
+            wire_code: The wire code the failure is reported under.
             retryable: Whether another attempt is worth making.
             status: The HTTP status, or ``None`` when no answer arrived.
             route: The route name, never the URL or the body.
             fields: The `422` field paths, empty for every other failure.
 
         """
-        super().__init__(f"internal api route {route} failed: status {status}, code {code}")
-        self.code = code
+        super().__init__(f"internal api route {route} failed: status {status}, code {wire_code}")
+        self.wire_code = wire_code
         self.retryable = retryable
         self.status = status
         self.route = route

@@ -34,20 +34,28 @@ implementation is written against. The contract it pins, in one place:
   a 2xx body with the route's read model. A body that does not match is an
   ``UpstreamContractError`` and exactly one ``error contract.upstream_drift``
   naming the route and the model — never the body.
-- One failure type carries the classification: ``InternalApiError(code,
-  retryable, status, route, fields)``. Its message and its ``repr`` are built from
+- One failure type carries the classification: ``InternalApiError(wire_code,
+  retryable, status, route, fields)``. ``wire_code`` is the wire-vocabulary code
+  the client reports (the server's own code when it sent one, the status's code
+  otherwise); ``code`` is the taxonomy projection and is
+  ``ErrorCode.internal_error`` for every one of them, because §8.1's closed set
+  has no member for "the worker's own client could not reach or satisfy the
+  control plane" (ADR-0013 D2); ``retryable`` is the status-derived flag the
+  retry seam reads. Its message and its ``repr`` are built from
   those values only — never from the answer body or the server's prose — because a
   caller that renders an unmapped failure logs the exception text, so a body copied
   into the message would reach an operator's log even when no client log line
   carries it (conventions §6.5). The same holds for a drift: the raised
   ``UpstreamContractError`` never carries the mismatched body nor pydantic's
-  rendering of it. ``401`` (``internal_auth_failed`` /
+  rendering of it. A drift also carries ``code = ErrorCode.internal_error``, so
+  the taxonomy maps it silently instead of logging it unmapped, and ``retry``
+  sees its terminal ``retryable=False``. ``401`` (``internal_auth_failed`` /
   ``invalid_signature`` / ``stale_signature``) and ``422``
   (``validation_failed``) are non-retryable and log at ``error``; ``429``,
   ``500``, ``502`` and ``503`` are retryable and log at ``warn``, so the runtime
   retry seam (§8) applies the jittered backoff. Retryability is decided by the
-  **status** — the card names the set — while ``code`` is the server's own stable
-  code when it sent one (Appendix A.9 makes ``internal_error`` non-retryable for a
+  **status** — the card names the set — while ``wire_code`` is the server's own
+  stable code when it sent one (Appendix A.9 makes ``internal_error`` non-retryable for a
   semantic request; a report write is an idempotent upsert (§10.3.1), so the
   transport retry is safe and the card's set governs it). A 422 logs the field
   paths, not the server's prose.
@@ -63,7 +71,7 @@ from __future__ import annotations
 
 import json
 from datetime import timedelta
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import httpx
 import pytest
@@ -90,10 +98,14 @@ from openpic_worker.adapters.api import routes
 from openpic_worker.adapters.api.signing import canonical_body, sign_body
 from openpic_worker.config.errors import ConfigError
 from openpic_worker.contracts.derivative import DerivativeCompleteRequest
+from openpic_worker.contracts.errors import ErrorCode
 from openpic_worker.contracts.heartbeat import HeartbeatRequest, HeartbeatResponse
 from openpic_worker.contracts.report import ReportRequest, ReportResponse
 from openpic_worker.ports.internal_api import InternalApiError, UpstreamContractError
 from openpic_worker.runtime.clock import fixed_clock
+from openpic_worker.runtime.errors import Classified, ClassifiedError, to_taxonomy
+from openpic_worker.runtime.random import seeded_random
+from openpic_worker.runtime.retry import RetryPolicy, retry
 from pydantic import SecretStr
 
 if TYPE_CHECKING:
@@ -170,6 +182,23 @@ REFUSED_BASES = (
     "ftp://api.example.test",
     "",
 )
+
+
+class _ClassifiedPort(Protocol):
+    """The failure shape this spec demands: a wire code plus its taxonomy projection.
+
+    The shipped port carries only the wire string under ``code``, so the spec
+    states the decided shape here and reads every raised failure through it. The
+    cast that binds it changes no runtime object: a port that still lacks
+    ``wire_code`` raises ``AttributeError`` on the read, which is the RED this
+    file records, and the attribute is checked by name at run time, not by ty.
+    """
+
+    wire_code: str
+    code: ErrorCode
+    retryable: bool
+    status: int | None
+    route: str
 
 
 def _error_body(
@@ -502,6 +531,71 @@ class TestResponseValidation:
             await api.post_signed("heartbeat", build_heartbeat_request())
         await api.aclose()
 
+    async def test_a_drift_projects_into_the_taxonomy_without_an_unmapped_line(self) -> None:
+        """A drift is a classified ``internal_error``, not an unmapped exception (§8.1)."""
+        control = FakeControlPlane()
+        control.answer(httpx.Response(200, json={"acknowledged": True, "drift": RESPONSE_MARKER}))
+        logger, sink = api_logger()
+        api = internal_api(httpx.MockTransport(control), logger=logger)
+
+        with pytest.raises(UpstreamContractError) as raised:
+            await api.post_signed("heartbeat", build_heartbeat_request())
+        await api.aclose()
+
+        failure = raised.value
+        assert isinstance(failure, Classified), (
+            "a drift is not Classified, so to_taxonomy logs it unmapped and retry() "
+            "treats a terminal failure as retryable"
+        )
+        assert failure.code is ErrorCode.internal_error, (
+            f"the drift's taxonomy code is {failure.code!r}, not ErrorCode.internal_error"
+        )
+        assert isinstance(failure.code, ErrorCode), (
+            f"the drift's code is a {type(failure.code).__name__}, not an ErrorCode"
+        )
+        projection = to_taxonomy(raised.value, logger=logger)
+        assert projection is ErrorCode.internal_error, (
+            f"the drift's taxonomy projection is {projection!r}, not ErrorCode.internal_error"
+        )
+        unmapped = [
+            record for record in sink.records if record.event == "runtime.unmapped_exception"
+        ]
+        assert unmapped == [], f"the drift was logged as unmapped: {_rendered(sink)}"
+
+    async def test_a_drift_is_not_retried_through_the_retry_seam(self) -> None:
+        """A shape disagreement will not fix itself, so the budget must stop at one attempt."""
+        control = FakeControlPlane()
+        control.answer(httpx.Response(200, json={"acknowledged": True, "drift": RESPONSE_MARKER}))
+        logger, _sink = api_logger()
+        api = internal_api(httpx.MockTransport(control), logger=logger)
+
+        async def attempt() -> BaseModel | None:
+            """Send the one heartbeat a retry would repeat.
+
+            Returns:
+                The parsed answer, which never arrives for a drifted body.
+
+            """
+            return await api.post_signed("heartbeat", build_heartbeat_request())
+
+        with pytest.raises(ClassifiedError) as raised:
+            await retry(
+                attempt,
+                RetryPolicy(max_attempts=3, base_delay_ms=1),
+                clock=fixed_clock(FIXED_INSTANT),
+                rng=seeded_random(0),
+                logger=logger,
+            )
+        await api.aclose()
+
+        assert len(control.requests) == 1, (
+            f"a terminal drift was retried: {len(control.requests)} attempts"
+        )
+        assert raised.value.code is ErrorCode.internal_error, (
+            f"the escaped taxonomy code is {raised.value.code!r}, not ErrorCode.internal_error"
+        )
+        assert raised.value.retryable is False
+
 
 class TestFailureClassification:
     """U9 — the status and the code decide retryability, and the level follows it."""
@@ -529,17 +623,37 @@ class TestFailureClassification:
             await api.post_signed("heartbeat", build_heartbeat_request())
         await api.aclose()
 
-        failure = raised.value
-        assert (failure.code, failure.retryable, failure.status, failure.route) == (
+        failure = cast("_ClassifiedPort", raised.value)
+        assert (failure.wire_code, failure.status, failure.route) == (
             expected_code,
-            retryable,
             status,
             "heartbeat",
-        ), f"got {failure.code!r}/{failure.retryable}/{failure.status}/{failure.route!r}"
+        ), f"got {failure.wire_code!r}/{failure.status}/{failure.route!r}"
+        assert failure.retryable is retryable, f"retryable is {failure.retryable!r}"
+        assert isinstance(failure, Classified), (
+            "the failure is not Classified, so to_taxonomy logs it unmapped and retry() "
+            "never reads its status-derived flag"
+        )
+        assert failure.code is ErrorCode.internal_error, (
+            f"the failure's taxonomy code is {failure.code!r}, not ErrorCode.internal_error"
+        )
+        assert isinstance(failure.code, ErrorCode), (
+            f"the taxonomy code is a {type(failure.code).__name__}, not an ErrorCode"
+        )
+        projection = to_taxonomy(raised.value, logger=logger)
+        assert projection is ErrorCode.internal_error, (
+            f"the taxonomy projection is {projection!r}, not ErrorCode.internal_error"
+        )
         lines = [record for record in sink.records if record.level in {"warn", "error"}]
         assert len(lines) == 1, f"expected one failure line, got {len(lines)}"
         assert (lines[0].level, lines[0].event) == (level, "internal_api.call_failed")
         assert _extra(lines[0])["code"] == expected_code
+        unmapped = [
+            record for record in sink.records if record.event == "runtime.unmapped_exception"
+        ]
+        assert unmapped == [], (
+            f"the taxonomy logged a classified failure as unmapped: {_rendered(sink)}"
+        )
 
     async def test_a_validation_failure_names_the_field_paths_at_error(self) -> None:
         """A 422 is the one failure whose detail is actionable, so its paths are logged."""
@@ -608,6 +722,80 @@ class TestFailureClassification:
         assert SERVER_MESSAGE not in repr(failure), (
             f"the failure repr carries the server's prose: {failure!r}"
         )
+
+
+class TestRetrySeam:
+    """U9 and §8 — a terminal status stops the budget, a retryable one spends it."""
+
+    async def test_a_401_is_attempted_once_and_escapes_classified_internal_error(self) -> None:
+        """A refused signature is terminal, so the retry seam must not spend the budget."""
+        control = FakeControlPlane()
+        control.answer(httpx.Response(401, json=_error_body("invalid_signature")))
+        logger, _sink = api_logger()
+        api = internal_api(httpx.MockTransport(control), logger=logger)
+
+        async def attempt() -> BaseModel | None:
+            """Send the one heartbeat a retry would repeat.
+
+            Returns:
+                The parsed answer, which never arrives for a refused call.
+
+            """
+            return await api.post_signed("heartbeat", build_heartbeat_request())
+
+        with pytest.raises(ClassifiedError) as raised:
+            await retry(
+                attempt,
+                RetryPolicy(max_attempts=3, base_delay_ms=1),
+                clock=fixed_clock(FIXED_INSTANT),
+                rng=seeded_random(0),
+                logger=logger,
+            )
+        await api.aclose()
+
+        assert len(control.requests) == 1, (
+            f"a terminal 401 was retried: {len(control.requests)} attempts"
+        )
+        assert raised.value.code is ErrorCode.internal_error, (
+            f"the escaped taxonomy code is {raised.value.code!r}, not ErrorCode.internal_error"
+        )
+        assert raised.value.retryable is False
+
+    async def test_a_503_spends_the_budget_and_escapes_retryable(self) -> None:
+        """A 503 is worth another attempt, and the exhausted budget still carries a code."""
+        control = FakeControlPlane()
+        control.answer(httpx.Response(503, json=_error_body("service_unavailable")))
+        control.answer(httpx.Response(503, json=_error_body("service_unavailable")))
+        control.answer(httpx.Response(503, json=_error_body("service_unavailable")))
+        logger, _sink = api_logger()
+        api = internal_api(httpx.MockTransport(control), logger=logger)
+
+        async def attempt() -> BaseModel | None:
+            """Send the one heartbeat each attempt repeats.
+
+            Returns:
+                The parsed answer, which never arrives while the service is down.
+
+            """
+            return await api.post_signed("heartbeat", build_heartbeat_request())
+
+        with pytest.raises(ClassifiedError) as raised:
+            await retry(
+                attempt,
+                RetryPolicy(max_attempts=3, base_delay_ms=1),
+                clock=fixed_clock(FIXED_INSTANT),
+                rng=seeded_random(0),
+                logger=logger,
+            )
+        await api.aclose()
+
+        assert len(control.requests) == 3, (
+            f"a three-attempt budget sent {len(control.requests)} requests"
+        )
+        assert raised.value.code is ErrorCode.internal_error, (
+            f"the escaped taxonomy code is {raised.value.code!r}, not ErrorCode.internal_error"
+        )
+        assert raised.value.retryable is True
 
 
 class TestNoBodyOrCredentialInLogs:
@@ -800,12 +988,16 @@ class TestTransportFailure:
             await api.post_signed("heartbeat", build_heartbeat_request())
         await api.aclose()
 
-        reported = raised.value
-        assert (reported.code, reported.retryable, reported.status, reported.route) == (
+        reported = cast("_ClassifiedPort", raised.value)
+        assert (reported.wire_code, reported.retryable, reported.status, reported.route) == (
             "transport_error",
             True,
             None,
             "heartbeat",
+        )
+        assert reported.code is ErrorCode.internal_error, (
+            f"the transport failure's taxonomy code is {reported.code!r}, "
+            "not ErrorCode.internal_error"
         )
         lines = [record for record in sink.records if record.level in {"warn", "error"}]
         assert (len(lines), lines[0].level) == (1, "warn")
@@ -835,12 +1027,15 @@ class TestUnparseableAnswer:
             await api.post_signed("heartbeat", build_heartbeat_request())
         await api.aclose()
 
-        failure = raised.value
-        assert (failure.code, failure.retryable, failure.status, failure.route) == (
+        failure = cast("_ClassifiedPort", raised.value)
+        assert (failure.wire_code, failure.retryable, failure.status, failure.route) == (
             expected_code,
             retryable,
             status,
             "heartbeat",
+        )
+        assert failure.code is ErrorCode.internal_error, (
+            f"the fallback's taxonomy code is {failure.code!r}, not ErrorCode.internal_error"
         )
 
     @pytest.mark.parametrize(
@@ -863,7 +1058,11 @@ class TestUnparseableAnswer:
             await api.post_signed("heartbeat", build_heartbeat_request())
         await api.aclose()
 
-        assert raised.value.code == expected_code
+        failure = cast("_ClassifiedPort", raised.value)
+        assert failure.wire_code == expected_code
+        assert failure.code is ErrorCode.internal_error, (
+            f"the fallback's taxonomy code is {failure.code!r}, not ErrorCode.internal_error"
+        )
 
 
 class TestSecretHandling:

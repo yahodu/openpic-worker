@@ -13,8 +13,8 @@ classifies the status and parses a 2xx body with the route's read model. A body
 that does not match is a loud `UpstreamContractError` with one
 `contract.upstream_drift` line naming the route and the model — never the body.
 Retryability is decided by the status (the card's `429`/`500`/`502`/`503` set),
-while `code` is the server's own stable code when it sent one; a `422` logs the
-field paths and never the server's prose.
+while `wire_code` is the server's own stable code when it sent one; a `422` logs
+the field paths and never the server's prose.
 
 The secret, the clock, the logger and the transport are all injected, so no
 client, clock or sink is module-level state and a spec owns every seam.
@@ -52,8 +52,8 @@ _HTTP_SCHEME = "http"
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1"})
 _BASE_URL_REASON = "must be an https URL or a plain-http loopback URL"
 
-#: The statuses another attempt can fix (the card's set); `code` follows the wire
-#: when the server sent one, and the status when it did not.
+#: The statuses another attempt can fix (the card's set); `wire_code` is the
+#: server's own code when it sent one, and the status's code when it did not.
 _RETRYABLE_STATUSES = frozenset({429, 500, 502, 503})
 _STATUS_CODES: dict[int, str] = {
     401: "internal_auth_failed",
@@ -159,9 +159,9 @@ def _classify(status: int, content: bytes, route: str) -> InternalApiError:
 
     """
     error = _envelope(content)
-    code = _STATUS_CODES.get(status, _FALLBACK_CODE)
+    wire_code = _STATUS_CODES.get(status, _FALLBACK_CODE)
     if error is not None and error.code is not None:
-        code = error.code
+        wire_code = error.code
     details = error.details if error is not None else None
     fields = (
         tuple(FieldError(path=field.path) for field in details.fields)
@@ -169,7 +169,7 @@ def _classify(status: int, content: bytes, route: str) -> InternalApiError:
         else ()
     )
     return InternalApiError(
-        code,
+        wire_code=wire_code,
         retryable=status in _RETRYABLE_STATUSES,
         status=status,
         route=route,
@@ -256,7 +256,7 @@ class InternalApiClient:
         except httpx.TransportError as failure:
             self._logger.log("warn", _FAILED_EVENT, route=route, code=_TRANSPORT_CODE)
             raise InternalApiError(
-                _TRANSPORT_CODE, retryable=True, status=None, route=route
+                wire_code=_TRANSPORT_CODE, retryable=True, status=None, route=route
             ) from failure
         duration_ms = int((self._clock.monotonic() - started) * 1000)
         items = self._items(entry, request)
@@ -276,7 +276,7 @@ class InternalApiClient:
             _FAILED_EVENT,
             route=route,
             status=answer.status_code,
-            code=error.code,
+            code=error.wire_code,
             **items,
             **({"fields": [field.path for field in error.fields]} if error.fields else {}),
         )
