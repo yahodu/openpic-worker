@@ -51,6 +51,12 @@ SAMPLE_NAME = "sample.py"
 #: reported (U11).
 HARNESS_PREFIX = "fixtures/"
 
+#: The one shipped module that is the clock seam itself (OP-160,
+#: `tests/unit/test_runtime_clock.py`): it reads the wall clock and awaits
+#: `asyncio.sleep` because that is what the seam is. The exemption is an exact
+#: module path, never a prefix, so `runtime/clock_helpers.py` is still scanned.
+CLOCK_MODULE = "openpic_worker/runtime/clock.py"
+
 #: Every direct wall-clock or unseeded-random read that exists in ``src/`` today,
 #: as (root-relative path, canonical call) -> occurrences.
 SHIPPED_SOURCE_READS: dict[tuple[str, str], int] = {
@@ -257,13 +263,19 @@ class TestForbiddenClockAndRandomReads:
     def test_the_source_tree_carries_only_the_pinned_reads(self, repo_root: Path) -> None:
         """A new direct read in ``src/`` must fail, which is the point of the guard.
 
+        The clock seam is exempt by its exact module path: it reads the wall clock
+        because that is its contract, and a second module that does so is a new
+        violation, not a new exemption.
+
         Args:
             repo_root: The checkout under test.
 
         """
         actual = Counter(
             (violation.relpath, violation.call)
-            for violation in clock_and_random_violations(repo_root / "src")
+            for violation in clock_and_random_violations(
+                repo_root / "src", allowed_modules=(CLOCK_MODULE,)
+            )
         )
 
         assert actual == Counter(SHIPPED_SOURCE_READS), (
@@ -288,6 +300,25 @@ class TestForbiddenClockAndRandomReads:
             "a spec may not read the wall clock: pass fixtures.fixed_clock (or the "
             "deterministic seam under test) instead of adding a ledger entry. "
             f"measured {dict(actual)}, pinned {SHIPPED_TEST_READS}"
+        )
+
+    def test_only_the_exact_clock_module_is_exempt(self, tmp_path: Path) -> None:
+        """The clock seam's exemption must not become a directory-wide hole.
+
+        Args:
+            tmp_path: The scanned root.
+
+        """
+        _write(tmp_path, CLOCK_MODULE, FORBIDDEN_READS[0][0])
+        _write(tmp_path, "openpic_worker/runtime/clock_helpers.py", FORBIDDEN_READS[0][0])
+
+        violations = clock_and_random_violations(tmp_path, allowed_modules=(CLOCK_MODULE,))
+
+        assert [violation.relpath for violation in violations] == [
+            "openpic_worker/runtime/clock_helpers.py"
+        ], (
+            "only the module named exactly must be exempt, got "
+            f"{[violation.relpath for violation in violations]}"
         )
 
 
@@ -367,15 +398,35 @@ class TestSynchronisationSleeps:
         )
 
     def test_the_source_tree_does_not_sleep(self, repo_root: Path) -> None:
-        """Nothing the worker ships may block on a sleep.
+        """Nothing the worker ships may block on a sleep, except the clock seam.
 
         Args:
             repo_root: The checkout under test.
 
         """
-        violations = synchronisation_sleeps(repo_root / "src")
+        violations = synchronisation_sleeps(repo_root / "src", allowed_modules=(CLOCK_MODULE,))
 
         assert violations == [], (
             "the worker must not synchronise with a sleep (conventions §3), got "
             f"{[(violation.relpath, violation.lineno, violation.call) for violation in violations]}"
+        )
+
+    def test_only_the_exact_clock_module_may_sleep(self, tmp_path: Path) -> None:
+        """The seam's own sleep must not exempt a neighbouring module's wait.
+
+        Args:
+            tmp_path: The scanned root.
+
+        """
+        source = "import asyncio\n\n\nasync def wait():\n    await asyncio.sleep(0.01)\n"
+        _write(tmp_path, CLOCK_MODULE, source)
+        _write(tmp_path, "openpic_worker/runtime/clock_helpers.py", source)
+
+        violations = synchronisation_sleeps(tmp_path, allowed_modules=(CLOCK_MODULE,))
+
+        assert [violation.relpath for violation in violations] == [
+            "openpic_worker/runtime/clock_helpers.py"
+        ], (
+            "only the module named exactly must be exempt, got "
+            f"{[violation.relpath for violation in violations]}"
         )
