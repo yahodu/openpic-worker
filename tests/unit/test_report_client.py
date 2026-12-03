@@ -42,7 +42,8 @@ pins, in one place:
   The set is therefore compared over what ``StdoutSink`` emits —
   ``model_dump(exclude_none=True)`` — minus the context the port and the process
   logger own; on a lease-lost line that set is exactly ``{itemId}``, on a
-  rejected line ``{itemId, reason}`` (§6.3, §6.6).
+  rejected line ``{itemId, reason}``, and on a clean batch's flushed line
+  ``{applied, itemIds}`` (§6.3, §6.6).
 - Every call carries the configured timeout and the logger's ``traceId``, and the
   signed transport's ``debug internal_api.call`` line carries ``route``,
   ``status``, ``durationMs`` and ``itemIds`` and nothing else, by the same key
@@ -154,6 +155,9 @@ REJECTED_LINE_FIELDS: frozenset[str] = frozenset({"itemId", "reason"})
 
 #: The complete field set of the transport's call line beyond that context.
 CALL_LINE_FIELDS: frozenset[str] = frozenset({"durationMs", "route", "status", "itemIds"})
+
+#: The complete field set of a clean-batch info line beyond that context (§6.3).
+FLUSHED_LINE_FIELDS: frozenset[str] = frozenset({"applied", "itemIds"})
 
 
 def _item_id(index: int) -> str:
@@ -518,6 +522,13 @@ class TestReportAnswer:
             "applied": 3,
             "itemIds": [ITEM_ONE, ITEM_TWO, ITEM_THREE],
         }
+        assert _line_fields(flushed[0]) == FLUSHED_LINE_FIELDS, (
+            "a flushed line names the applied count and the batch's ids and nothing "
+            "else: the port declares kind, attempt, durationMs, queueKey and err, so a "
+            "declared field added to the line is invisible to model_extra and only the "
+            "whole emitted key set pins it (conventions §6.3, §6.6), got "
+            f"{sorted(_line_fields(flushed[0]))}"
+        )
 
     async def test_a_refused_batch_raises_and_is_not_retried_by_the_client(self) -> None:
         """A retryable status is the sweep's decision, not the client's."""
