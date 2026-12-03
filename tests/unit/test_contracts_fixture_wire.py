@@ -3,8 +3,8 @@
 Contract: `docs/API Contract.md` §10.3.2 shows a failed report item as
 ``{kind, id, outcome: "failed", error}`` and a successful one with only the fields
 its arm reports. Conventions §4 makes every fixture a projection from a
-``tests/factories`` builder, so the *shape* is the one thing a builder still
-states by hand: which keys the document carries.
+``tests/factories`` builder, so the *key set* is the one place a spec still states
+a shape: which keys a message or a document carries.
 
 Two projections of that shape are documented, and the two differ on purpose.
 
@@ -25,6 +25,17 @@ on a read model could not build it. The document builders therefore keep every
 column the read model declares, with the one exception the schema spells ``?``: a
 ``subject`` member the row does not hold is absent, not null (schema §15.3, whose
 claim operation ``$unset``s it).
+
+The two key sets are pinned differently, because only one of them is a fact this
+module can look up. A control-plane payload's keys are written out here: the
+contract spells each arm's fields, and no model states them without making the
+pin circular. A document's keys are derived from the read model the fixture
+projects — ``to_camel`` over ``Model.model_fields`` — because a read model *is*
+the schema's column list. A hand-written copy of that list is a snapshot of
+today: the control plane adds an optional column, the fixture keeps emitting the
+old row, and the copy agrees with the fixture while both disagree with the
+schema. Deriving the expectation makes that column a red case here instead of a
+silent drop.
 """
 
 from __future__ import annotations
@@ -47,11 +58,42 @@ from contracts_fixtures import (
     selfie_report_fields,
 )
 from openpic_worker.contracts.report import EventImageReportItem, SelfieReportItem
+from openpic_worker.contracts.work_items import (
+    AttendeeEventProfileDoc,
+    EventImageDoc,
+    FaceModelDoc,
+    MediaAssetDoc,
+    PlatformSettingsDoc,
+    ProcessingState,
+    SelfieDoc,
+)
+from pydantic.alias_generators import to_camel
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from pydantic import BaseModel
+
 pytestmark = pytest.mark.unit
+
+
+def _read_model_keys(model: type[BaseModel]) -> frozenset[str]:
+    """Return the wire spelling of every column a read model declares.
+
+    The read model is the schema's column list, so deriving a document's
+    expectation from it means a column the control plane adds cannot pass
+    unnoticed: the fixture either emits the column or this module goes red
+    (conventions §4).
+
+    Args:
+        model: The read model the document fixture projects.
+
+    Returns:
+        The model's fields, spelled the camelCase way the stored row spells them.
+
+    """
+    return frozenset(to_camel(name) for name in model.model_fields)
+
 
 #: The documented keys of each control-plane payload builder: the fields the
 #: message carries, with no ``None`` padding. The values are pinned by the
@@ -81,120 +123,24 @@ WIRE_KEY_SETS: tuple[tuple[str, Callable[..., dict[str, object]], frozenset[str]
     ("report-body", report_fields, frozenset({"workerId", "items"})),
 )
 
-#: The columns of a stored ``processing`` sub-document (schema §18.2). Its sample
-#: spells every unset column as an explicit ``null``; the two mandatory blocks,
-#: ``queueRef`` and ``modelKeys``, are on the row this fixture builds.
-PROCESSING_DOCUMENT_KEYS: frozenset[str] = frozenset(
-    {
-        "status",
-        "priority",
-        "attempts",
-        "maxAttempts",
-        "leaseExpiresAt",
-        "workerId",
-        "queuedAt",
-        "startedAt",
-        "finishedAt",
-        "durationMs",
-        "lastError",
-        "queueRef",
-        "modelKeys",
-    }
-)
+#: The columns of a stored ``processing`` sub-document (schema §18.2), derived
+#: from the read model the fixture projects. Its sample spells every unset column
+#: as an explicit ``null``; the two mandatory blocks, ``queueRef`` and
+#: ``modelKeys``, are on the row this fixture builds.
+PROCESSING_DOCUMENT_KEYS: frozenset[str] = _read_model_keys(ProcessingState)
 
-#: The documented keys of each MongoDB document builder: the schema's column
+#: The documented keys of each MongoDB document builder: the read model's column
 #: list, with every optional column present. A stored row carries the column, so
 #: the two projections disagree here and this table is what pins the difference.
+#: Every expectation is derived from the model its builder projects, so a column
+#: added to a read model and dropped by the fixture reddens this module.
 DOCUMENT_KEY_SETS: tuple[tuple[str, Callable[..., dict[str, object]], frozenset[str]], ...] = (
-    (
-        "event-image-document",
-        event_image_fields,
-        frozenset(
-            {
-                "id",
-                "tenantId",
-                "eventId",
-                "assetId",
-                "uploadedByUserId",
-                "sequence",
-                "processing",
-                "faceCount",
-                "visibility",
-                "createdAt",
-                "deletedAt",
-            }
-        ),
-    ),
-    (
-        "selfie-document",
-        selfie_fields,
-        frozenset(
-            {
-                "id",
-                "tenantId",
-                "eventId",
-                "subject",
-                "profileId",
-                "assetId",
-                "quality",
-                "processing",
-                "spaceKey",
-                "isActive",
-                "createdAt",
-            }
-        ),
-    ),
-    (
-        "profile-document",
-        profile_fields,
-        frozenset(
-            {
-                "id",
-                "tenantId",
-                "eventId",
-                "subject",
-                "status",
-                "activeSelfieId",
-                "matchCount",
-                "lastMatchRunAt",
-                "firstMatchNotifiedAt",
-                "claimedAt",
-                "createdAt",
-                "updatedAt",
-            }
-        ),
-    ),
-    (
-        "media-asset-document",
-        media_asset_fields,
-        frozenset(
-            {"tenantId", "contentHash", "kind", "storage", "status", "refCount", "createdAt"}
-        ),
-    ),
-    (
-        "face-model-document",
-        face_model_fields,
-        frozenset(
-            {
-                "modelKey",
-                "role",
-                "spaceKey",
-                "vectorPath",
-                "dimensions",
-                "similarity",
-                "vectorIndexName",
-                "thresholds",
-                "status",
-                "activatedAt",
-                "retiredAt",
-            }
-        ),
-    ),
-    (
-        "platform-settings-document",
-        platform_settings_fields,
-        frozenset({"face", "pipeline", "updatedAt"}),
-    ),
+    ("event-image-document", event_image_fields, _read_model_keys(EventImageDoc)),
+    ("selfie-document", selfie_fields, _read_model_keys(SelfieDoc)),
+    ("profile-document", profile_fields, _read_model_keys(AttendeeEventProfileDoc)),
+    ("media-asset-document", media_asset_fields, _read_model_keys(MediaAssetDoc)),
+    ("face-model-document", face_model_fields, _read_model_keys(FaceModelDoc)),
+    ("platform-settings-document", platform_settings_fields, _read_model_keys(PlatformSettingsDoc)),
     ("processing-document", processing_fields, PROCESSING_DOCUMENT_KEYS),
 )
 
