@@ -22,7 +22,9 @@ shows ``leaseExpiresAt: null``, ``workerId: null`` and ``durationMs: null`` — 
 conventions §4 defines ``null`` as "known absent". A fixture that omitted those
 keys would not be the row the worker reads, and a spec that needs "known absent"
 on a read model could not build it. The document builders therefore keep every
-column the schema declares.
+column the read model declares, with the one exception the schema spells ``?``: a
+``subject`` member the row does not hold is absent, not null (schema §15.3, whose
+claim operation ``$unset``s it).
 """
 
 from __future__ import annotations
@@ -288,21 +290,6 @@ class TestAPayloadOmitsAbsentKeys:
             ],
         ]
 
-    @pytest.mark.parametrize(
-        "builder",
-        [builder for _, builder in SUBJECT_BUILDERS],
-        ids=[name for name, _ in SUBJECT_BUILDERS],
-    )
-    def test_a_subject_omits_the_absent_attendee_session_key(
-        self, builder: Callable[..., dict[str, object]]
-    ) -> None:
-        """The subject is a user, so ``attendeeSessionId`` is absent rather than null."""
-        subject = cast("dict[str, object]", builder()["subject"])
-
-        assert set(subject) == {"kind", "userId"}, (
-            f"expected the documented subject keys, got {sorted(subject)}"
-        )
-
 
 class TestADocumentKeepsAbsentColumns:
     """A stored row carries every schema column, with ``null`` for "known absent"."""
@@ -352,4 +339,19 @@ class TestADocumentKeepsAbsentColumns:
         assert set(processing) == PROCESSING_DOCUMENT_KEYS, (
             f"the embedded processing row carries {sorted(PROCESSING_DOCUMENT_KEYS)}, "
             f"got {sorted(processing)}"
+        )
+
+    @pytest.mark.parametrize(
+        "builder",
+        [builder for _, builder in SUBJECT_BUILDERS],
+        ids=[name for name, _ in SUBJECT_BUILDERS],
+    )
+    def test_a_subject_omits_the_absent_attendee_session_key(
+        self, builder: Callable[..., dict[str, object]]
+    ) -> None:
+        """The documented exception: a ``subject`` member is spelled ``?``, so it is absent."""
+        subject = cast("dict[str, object]", builder()["subject"])
+
+        assert set(subject) == {"kind", "userId"}, (
+            f"expected the documented subject keys, got {sorted(subject)}"
         )
