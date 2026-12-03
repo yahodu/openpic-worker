@@ -185,8 +185,10 @@ class TestAppliedConfiguration:
 
         await channel.apply(_live_answer(lease_minutes=20))
 
-        assert channel.current.lease_minutes == 20
-        assert clock_now + timedelta(minutes=channel.current.lease_minutes) == (
+        current = channel.current
+        assert current is not None
+        assert current.lease_minutes == 20
+        assert clock_now + timedelta(minutes=current.lease_minutes) == (
             FIXED_INSTANT + timedelta(minutes=20)
         )
 
@@ -197,8 +199,10 @@ class TestAppliedConfiguration:
 
         await channel.apply(_live_answer(max_attempts=9))
 
-        assert channel.current.max_attempts == 9
-        budget = RetryPolicy(max_attempts=channel.current.max_attempts, base_delay_ms=100)
+        current = channel.current
+        assert current is not None
+        assert current.max_attempts == 9
+        budget = RetryPolicy(max_attempts=current.max_attempts, base_delay_ms=100)
         assert budget.max_attempts == 9
 
     async def test_a_new_answer_replaces_the_configuration_instead_of_mutating_it(self) -> None:
@@ -212,7 +216,9 @@ class TestAppliedConfiguration:
         assert previous is not None
         assert previous.lease_minutes == INITIAL_LEASE_MINUTES
         assert channel.current is not previous
-        assert channel.current.lease_minutes == 20
+        current = channel.current
+        assert current is not None
+        assert current.lease_minutes == 20
 
     async def test_an_unchanged_answer_changes_nothing(self) -> None:
         """A steady-state tick is silent: the same answer is not a change."""
@@ -254,6 +260,7 @@ class TestThePauseSwitch:
 
         await channel.apply(_live_answer(pause_requested=True))
 
+        assert channel.current is not None
         assert channel.current.pause_requested is True
         paused = records_for(sink, "worker.paused")
         assert len(paused) == 1
@@ -268,6 +275,7 @@ class TestThePauseSwitch:
         await channel.apply(_live_answer(pause_requested=True, lease_minutes=15))
 
         assert len(records_for(sink, "worker.paused")) == 1
+        assert channel.current is not None
         assert channel.current.lease_minutes == 15
 
     async def test_resuming_logs_once_and_reopens_the_signal(self) -> None:
@@ -278,6 +286,7 @@ class TestThePauseSwitch:
 
         await channel.apply(_live_answer(pause_requested=False))
 
+        assert channel.current is not None
         assert channel.current.pause_requested is False
         resumed = records_for(sink, "worker.resumed")
         assert len(resumed) == 1
@@ -312,8 +321,10 @@ class TestRefusedAnswer:
 
         assert changed is False, f"{label} was applied"
         assert channel.generation == generation_before
-        assert channel.current.lease_minutes == INITIAL_LEASE_MINUTES
-        assert channel.current.max_attempts == INITIAL_MAX_ATTEMPTS
+        current = channel.current
+        assert current is not None
+        assert current.lease_minutes == INITIAL_LEASE_MINUTES
+        assert current.max_attempts == INITIAL_MAX_ATTEMPTS
         assert len(records_for(sink, "worker.config.applied")) == applied_before
         drift = records_for(sink, "contract.upstream_drift")
         assert len(drift) == 1, f"{label} produced {len(drift)} drift lines"
@@ -344,6 +355,7 @@ class TestTheSpacePromotionPath:
 
         changed = await channel.apply(_live_answer(active_space_key=SPACE_B))
 
+        assert channel.current is not None
         assert channel.current.active_space_key == SPACE_B
         assert reloader.space_keys == [SPACE_B]
         assert reloader.generations == [1]
@@ -372,6 +384,7 @@ class TestTheSpacePromotionPath:
         await channel.apply(_live_answer(lease_minutes=20))
 
         assert reloader.space_keys == []
+        assert channel.current is not None
         assert channel.current.active_space_key == SPACE_A
 
     async def test_a_failed_reload_keeps_the_previous_space_and_is_retried(self) -> None:
@@ -384,6 +397,7 @@ class TestTheSpacePromotionPath:
         changed = await channel.apply(_live_answer(active_space_key=SPACE_B))
 
         assert changed is False
+        assert channel.current is not None
         assert channel.current.active_space_key == SPACE_A
         assert channel.generation == 1
         failed = records_for(sink, "worker.config.reload_failed")
@@ -406,6 +420,7 @@ class TestTheSpacePromotionPath:
 
         assert changed is True
         assert reloader.space_keys == [SPACE_B, SPACE_B]
+        assert channel.current is not None
         assert channel.current.active_space_key == SPACE_B
 
 

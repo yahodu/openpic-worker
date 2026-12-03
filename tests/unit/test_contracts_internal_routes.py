@@ -51,8 +51,10 @@ class TestHeartbeatRequest:
         assert request.in_flight == 8
         assert request.capacity == 16
         assert request.throughput_per_min == 220
-        assert request.queue_depth_observed.selfie == 0
-        assert request.queue_depth_observed.image == 4120
+        queue_depth = request.queue_depth_observed
+        assert queue_depth is not None
+        assert queue_depth.selfie == 0
+        assert queue_depth.image == 4120
         assert request.gpu.present is True
         assert request.gpu.utilization_percent == 78
         assert request.gpu.memory_used_mb == 4120
