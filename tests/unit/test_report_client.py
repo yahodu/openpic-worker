@@ -35,9 +35,19 @@ pins, in one place:
   line; a rejected entry logs one ``error pipeline.report.rejected`` carrying
   ``itemId`` and ``reason``. Both are item-scoped, so the logger the client is
   built with is bound with ``tenantId`` and ``eventId`` (§6.3).
+- "Nothing else" is pinned as the line's whole key set, not its ``model_extra``.
+  The port declares ``kind``, ``attempt``, ``durationMs``, ``queueKey`` and
+  ``err`` as owned fields (``logging/port.py``), so a line that starts carrying
+  one of them adds no extra key and would slip past a ``model_extra`` assertion.
+  The set is therefore compared over what ``StdoutSink`` emits —
+  ``model_dump(exclude_none=True)`` — minus the context the port and the process
+  logger own; on a lease-lost line that set is exactly ``{itemId}``, on a
+  rejected line ``{itemId, reason}``, and on a clean batch's flushed line
+  ``{applied, itemIds}`` (§6.3, §6.6).
 - Every call carries the configured timeout and the logger's ``traceId``, and the
   signed transport's ``debug internal_api.call`` line carries ``route``,
-  ``status``, ``durationMs`` and ``itemIds`` and nothing else.
+  ``status``, ``durationMs`` and ``itemIds`` and nothing else, by the same key
+  set.
 - A replayed batch sends byte-identical content: the body carries no nonce, no
   timestamp and no per-call field, so the server's lease predicate is the only
   thing that decides whether a second application is a no-op.
@@ -77,6 +87,7 @@ from pydantic import ValidationError
 
 if TYPE_CHECKING:
     import httpx
+    from openpic_worker.logging.port import LogRecord
 
 pytestmark = pytest.mark.unit
 
@@ -127,6 +138,27 @@ LEASE_LOST_EVENT = "pipeline.lease_lost"
 REJECTED_EVENT = "pipeline.report.rejected"
 CALL_EVENT = "internal_api.call"
 
+#: The keys the port and the process logger own on every line (conventions §6.3):
+#: the timestamp, the level, the event name, and the process and envelope ids. A
+#: line's remaining keys are the fields its caller named, so a key set over this
+#: complement sees a *declared* field (``durationMs``, ``err``) that
+#: ``model_extra`` cannot.
+_LINE_CONTEXT: frozenset[str] = frozenset(
+    {"ts", "level", "event", "traceId", "workerId", "tenantId", "eventId"}
+)
+
+#: The complete field set of a lease-lost line beyond that context (§6.3).
+LEASE_LOST_LINE_FIELDS: frozenset[str] = frozenset({"itemId"})
+
+#: The complete field set of a rejected line beyond that context (§6.3).
+REJECTED_LINE_FIELDS: frozenset[str] = frozenset({"itemId", "reason"})
+
+#: The complete field set of the transport's call line beyond that context.
+CALL_LINE_FIELDS: frozenset[str] = frozenset({"durationMs", "route", "status", "itemIds"})
+
+#: The complete field set of a clean-batch info line beyond that context (§6.3).
+FLUSHED_LINE_FIELDS: frozenset[str] = frozenset({"applied", "itemIds"})
+
 
 def _item_id(index: int) -> str:
     """Return the ``index``-th synthetic work-item id.
@@ -169,6 +201,24 @@ def _items_of(request: httpx.Request) -> list[dict[str, object]]:
     items = _body(request)["items"]
     assert isinstance(items, list)
     return cast("list[dict[str, object]]", items)
+
+
+def _line_fields(record: LogRecord) -> frozenset[str]:
+    """Return the keys one line carries beyond the port's own context.
+
+    ``StdoutSink`` writes ``model_dump(exclude_none=True)``, so that dump is the
+    emitted wire. Subtracting the context the port and the process logger own
+    leaves exactly the fields the caller named — including a *declared* field
+    such as ``durationMs`` or ``err``, which never appears in ``model_extra``.
+
+    Args:
+        record: One record a sink received.
+
+    Returns:
+        The emitted field names, in the §6.3 wire spelling.
+
+    """
+    return frozenset(record.model_dump(exclude_none=True)) - _LINE_CONTEXT
 
 
 def _event_image_item(*, item_id: str = ITEM_ONE) -> EventImageReportItem:
@@ -433,8 +483,12 @@ class TestReportAnswer:
         assert warnings[0].model_dump()["itemId"] == ITEM_ONE, (
             "the item id must reach the operator under the §6.3 wire name"
         )
-        assert [record.model_extra for record in warnings] == [{}, {}], (
-            "a lease-lost line names the id and nothing else"
+        item_fields = [_line_fields(record) for record in warnings]
+        assert item_fields == [LEASE_LOST_LINE_FIELDS, LEASE_LOST_LINE_FIELDS], (
+            "a lease-lost line names the id and nothing else: the port declares kind, "
+            "attempt, durationMs, queueKey and err, so a declared field added to the "
+            "line is invisible to model_extra and only the whole emitted key set pins "
+            f"it (conventions §6.3, §6.6), got {item_fields}"
         )
 
     async def test_a_clean_answer_discards_nothing(self) -> None:
@@ -468,6 +522,13 @@ class TestReportAnswer:
             "applied": 3,
             "itemIds": [ITEM_ONE, ITEM_TWO, ITEM_THREE],
         }
+        assert _line_fields(flushed[0]) == FLUSHED_LINE_FIELDS, (
+            "a flushed line names the applied count and the batch's ids and nothing "
+            "else: the port declares kind, attempt, durationMs, queueKey and err, so a "
+            "declared field added to the line is invisible to model_extra and only the "
+            "whole emitted key set pins it (conventions §6.3, §6.6), got "
+            f"{sorted(_line_fields(flushed[0]))}"
+        )
 
     async def test_a_refused_batch_raises_and_is_not_retried_by_the_client(self) -> None:
         """A retryable status is the sweep's decision, not the client's."""
@@ -512,6 +573,12 @@ class TestRejectedItems:
             "the item id must reach the operator under the §6.3 wire name"
         )
         assert rejected[0].model_extra == {"reason": reason}
+        assert _line_fields(rejected[0]) == REJECTED_LINE_FIELDS, (
+            "a rejected line names the id and its reason and nothing else: the port "
+            "declares kind, attempt, durationMs, queueKey and err, so a declared field "
+            "added to the line is invisible to model_extra and only the whole emitted "
+            f"key set pins it (conventions §6.3, §6.6), got {sorted(_line_fields(rejected[0]))}"
+        )
         assert len(harness.transport.requests) == 1, (
             "a rejected item is terminal; the client must not send it again"
         )
@@ -550,6 +617,11 @@ class TestReportCallCorrelation:
             "status": 200,
             "itemIds": [ITEM_ONE],
         }
+        assert _line_fields(record) == CALL_LINE_FIELDS, (
+            "the call line carries its route, its status, its duration and the item "
+            "ids and nothing else, so a declared field added to it is caught "
+            f"(conventions §6.3), got {sorted(_line_fields(record))}"
+        )
 
     async def test_no_body_marker_reaches_a_log_line(self) -> None:
         """A line may name an id, never a field value from the item."""
