@@ -233,8 +233,10 @@ that lacks `tenantId`/`eventId` when they are known is a defect.
 
 `<domain>.<subject>.<verb>`, past tense for facts, present for decisions:
 `pipeline.item.claimed`, `pipeline.image.done`, `pipeline.selfie.done`,
-`pipeline.item.skipped`, `pipeline.lease_lost`, `queue.poison_message`,
+`pipeline.item.skipped`, `pipeline.lease_lost`, `pipeline.report.flushed`,
+`pipeline.report.rejected`, `queue.poison_message`,
 `inference.model_loaded`, `inference.cpu_fallback`, `media.derivative.uploaded`,
+`media.derivative.reported`,
 `worker.paused`, `worker.resumed`, `worker.shutdown_drained`,
 `worker.config.applied`, `worker.config.reload_failed`,
 `worker.heartbeat.failed`, `worker.heartbeat.depth_unknown`,

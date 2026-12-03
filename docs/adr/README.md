@@ -15,6 +15,7 @@ here, landing in the same pull request as the record.
 
 | ADR | Title | Status | Date |
 | --- | ----- | ------ | ---- |
+| `ADR-0004` | No worker domain events: the report route publishes every outcome | Accepted | 2026-12-03 |
 | `ADR-0008` | Test-spec labels are class-owned, and one card writes the guard module at a time | Accepted | 2026-11-30 |
 | `ADR-0009` | The PR size gate is removed from `pr-checks.yml` | Accepted | 2026-12-01 |
 | `ADR-0010` | The report boundary follows the shipped route: two extra reportable codes and a top-level workerId | Accepted | 2026-12-02 |
@@ -35,7 +36,6 @@ for unrelated work, and do not renumber them.
 
 | ADR | Reserved for | Owner |
 | --- | ------------ | ----- |
-| `ADR-0004` | Q1 — the worker emits no domain events; the report route publishes every outcome | card resolving §11.1 Q1 |
 | `ADR-0007` | Q2a/Q2b — `match_incremental` projection ownership, and the incremental watermark lookback | card resolving §11.1 Q2a/Q2b |
 
 ## Naming
