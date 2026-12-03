@@ -18,7 +18,9 @@ from datetime import UTC, datetime
 __all__ = [
     "API_CREDENTIAL",
     "BASE_URL",
+    "EVENT_ID",
     "FIXED_INSTANT",
+    "TENANT_ID",
     "TIMEOUT_MS",
     "TRACE_ID",
     "WORKER_ID",
@@ -34,6 +36,11 @@ API_CREDENTIAL = "internal-api-secret-value"
 #: The process trace id and worker id the logger context carries (conventions §6.3).
 TRACE_ID = "trace-0f0f0f0f0f0f0f0f"
 WORKER_ID = "worker-under-test"
+
+#: The envelope a logger is bound with while a work item is in hand: a line that
+#: names one item names its tenant and event too (conventions §6.3).
+TENANT_ID = "tenant-0a0a0a0a0a0a0a0a"
+EVENT_ID = "event-0b0b0b0b0b0b0b0b"
 
 #: The fixed instant the injected clock starts from; no spec reads the wall clock.
 FIXED_INSTANT = datetime(2026, 9, 25, 9, 12, tzinfo=UTC)
