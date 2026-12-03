@@ -16,23 +16,34 @@ from __future__ import annotations
 
 import os
 import uuid
+from typing import TYPE_CHECKING
 
 from openpic_worker.config.settings import ConfigError, load_settings
 from openpic_worker.logging.get_logger import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 _FATAL_EVENT = "worker.boot.failed"
 _READY_EVENT = "worker.boot.ready"
 _WORKER_ID_VARIABLE = "WORKER_ID"
 
 
-def _worker_id() -> str:
-    """Return the stable worker id: ``WORKER_ID``, or one minted for this process.
+def resolve_worker_id(environ: Mapping[str, str]) -> str:
+    """Return the process's one worker id: ``WORKER_ID``, or one minted for it.
+
+    The id is what the heartbeat body, the report body and every log line carry,
+    so it is resolved once at the boot and never re-derived downstream.
+
+    Args:
+        environ: The process environment, or one test mapping of it.
 
     Returns:
-        The configured id, or a generated one when the key is unset or blank.
+        The configured id, trimmed; or a 32-hex id generated once per process
+        when the key is absent, empty or blank.
 
     """
-    return os.environ.get(_WORKER_ID_VARIABLE, "").strip() or uuid.uuid4().hex
+    return environ.get(_WORKER_ID_VARIABLE, "").strip() or uuid.uuid4().hex
 
 
 def main() -> int:
@@ -46,7 +57,7 @@ def main() -> int:
     # fatal line it is owed; the sink still follows LOG_SINK (conventions §6.1).
     logger = get_logger(
         level="info",
-        context={"traceId": uuid.uuid4().hex, "workerId": _worker_id()},
+        context={"traceId": uuid.uuid4().hex, "workerId": resolve_worker_id(os.environ)},
     )
     try:
         settings = load_settings(os.environ)
