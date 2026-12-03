@@ -38,6 +38,7 @@ __all__ = [
     "build_image_face_document",
     "build_media_asset_document",
     "build_platform_settings_document",
+    "build_processing",
     "build_selfie_document",
     "hex_id",
 ]
@@ -106,6 +107,24 @@ def _processing(status: str = "queued", **overrides: object) -> dict[str, Any]:
     }
     document.update(overrides)
     return document
+
+
+def build_processing(*, status: str = "queued", **overrides: object) -> dict[str, Any]:
+    """Return a ``processing`` sub-document as the driver stores it (schema §18.2).
+
+    A spec seeds a row that is already leased — or already drained — through this
+    builder, so a claim or a renewal meets the same shape production writes and no
+    spec spells the sub-document itself.
+
+    Args:
+        status: The durable job state to store.
+        **overrides: Fields to replace, as the driver spells them (camelCase).
+
+    Returns:
+        The sub-document the fixture document carries.
+
+    """
+    return _processing(status, **overrides)
 
 
 def build_event_image_document(**overrides: object) -> dict[str, Any]:

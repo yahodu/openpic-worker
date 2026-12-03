@@ -15,6 +15,8 @@ filter.
 
 from __future__ import annotations
 
+import copy
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -22,7 +24,6 @@ from openpic_worker.logging.memory_sink import MemorySink
 from openpic_worker.logging.port import Logger
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
     from datetime import datetime
 
 __all__ = [
@@ -132,6 +133,85 @@ class FakeUpdateResult:
     acknowledged: bool = True
 
 
+def _wants_after(return_document: object | None) -> bool:
+    """Return whether the caller asked the driver for the document after the update.
+
+    Args:
+        return_document: The driver's flag, or ``None`` when it was not passed.
+
+    Returns:
+        ``True`` for ``ReturnDocument.AFTER``, its integer twin and ``"after"``.
+
+    """
+    if return_document is None or return_document is False:
+        return False
+    if isinstance(return_document, str):
+        return return_document.lower() == "after"
+    name = getattr(return_document, "name", "")
+    return return_document is True or (isinstance(name, str) and name == "AFTER")
+
+
+def _assign_at(target: dict[str, Any], parts: list[str], value: object) -> None:
+    """Assign ``value`` at a dotted path inside ``target``.
+
+    Args:
+        target: The document copy to modify.
+        parts: The path split on ``.``.
+        value: The value to store at the path.
+
+    """
+    key = parts[0]
+    if len(parts) == 1:
+        target[key] = value
+        return
+    child = target.setdefault(key, {})
+    if isinstance(child, dict):
+        _assign_at(child, parts[1:], value)
+
+
+def _increment_at(target: dict[str, Any], parts: list[str], amount: object) -> None:
+    """Increment an integer at a dotted path inside ``target``.
+
+    Args:
+        target: The document copy to modify.
+        parts: The path split on ``.``.
+        amount: The increment; a non-integer is ignored.
+
+    """
+    key = parts[0]
+    step = amount if isinstance(amount, int) else 0
+    if len(parts) == 1:
+        current = target.get(key)
+        target[key] = (current if isinstance(current, int) else 0) + step
+        return
+    child = target.setdefault(key, {})
+    if isinstance(child, dict):
+        _increment_at(child, parts[1:], amount)
+
+
+def _after_image(document: Mapping[str, Any], update: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the document an update leaves, as ``ReturnDocument.AFTER`` answers it.
+
+    Args:
+        document: The seeded document the driver would answer as the pre-image.
+        update: The update document the repository built.
+
+    Returns:
+        A copy of the document with the ``$set`` and ``$inc`` operators applied.
+
+    """
+    result: dict[str, Any] = copy.deepcopy(dict(document))
+    set_fields = update.get("$set")
+    if isinstance(set_fields, Mapping):
+        for path, value in set_fields.items():
+            _assign_at(result, str(path).split("."), copy.deepcopy(value))
+    increment_fields = update.get("$inc")
+    if isinstance(increment_fields, Mapping):
+        for path, amount in increment_fields.items():
+            _increment_at(result, str(path).split("."), amount)
+    return result
+
+
 class FakeCollection:
     """One collection that records the calls made on it and answers seeded documents."""
 
@@ -183,24 +263,41 @@ class FakeCollection:
         update: Mapping[str, Any],
         upsert: bool = False,
         session: object | None = None,
+        *,
+        return_document: object | None = None,
     ) -> dict[str, Any] | None:
         """Record the filter and update, and answer the claimed document.
+
+        The driver answers the **pre-image** unless ``return_document`` asks for
+        the document after the update. The fake honours that flag, so a spec
+        measures whichever seam the implementation chose: a repository that
+        reconstructs the post-image itself (``repositories/base.py``) and one that
+        asks the driver for it are both observable, and neither has to edit this
+        double to pass.
 
         Args:
             filter: The filter the repository built.
             update: The update document the repository built.
             upsert: Whether the call asked for an upsert.
             session: The transaction session, when one was passed.
+            return_document: The driver's flag; the after-image is answered when
+                the caller asks for it, as ``ReturnDocument.AFTER`` spells it.
 
         Returns:
-            The first seeded document, or ``None`` when none was seeded.
+            The seeded document (pre-image), the document the update leaves
+            (after-image), or ``None`` when none was seeded.
 
         """
         self.calls.append(
             RecordedCall(self.name, "find_one_and_update", filter, update, upsert, session)
         )
         self._raise_if_failing()
-        return self.documents[0] if self.documents else None
+        if not self.documents:
+            return None
+        document = self.documents[0]
+        if _wants_after(return_document):
+            return _after_image(document, update)
+        return document
 
     async def update_one(
         self,
