@@ -229,6 +229,17 @@ must not produce 5,000 info lines.
 `event` and `traceId` are mandatory on every line. A tenant- or event-scoped line
 that lacks `tenantId`/`eventId` when they are known is a defect.
 
+An item-scoped line names the envelope its own work item came from:
+`tenantId` and `eventId` are that envelope's, never a sibling item's. The
+report path (§1.3) is the measured case: the process builds one
+`InternalApiClient`, and per envelope one `ReportClient` and `ReportBatcher`
+over a logger obtained by `process_logger.bind(tenantId=…, eventId=…)`,
+flushed before that envelope's work ends. A report batch never mixes
+envelopes, so the 100-item cap of contract §10.3.2 is a per-envelope cap and
+never a reason to combine two envelopes in one call: the answer's `leaseLost`
+is a bare count, so a mixed batch would charge one item's lost lease to
+every item in it.
+
 ### 6.4 Event names
 
 `<domain>.<subject>.<verb>`, past tense for facts, present for decisions:
