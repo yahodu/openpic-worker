@@ -30,8 +30,9 @@ pins, in one place:
 - A clean batch logs exactly one ``info pipeline.report.flushed`` carrying
   ``applied`` and ``itemIds`` — never one line per item.
 - ``leaseLost > 0`` logs one ``warn pipeline.lease_lost`` per affected id whose
-  only field is ``id``; a rejected entry logs one ``error
-  pipeline.report.rejected`` carrying ``id`` and ``reason``.
+  only field is ``itemId`` — the §6.3 name for the work-item id, so an operator's
+  ``itemId=`` query sees it; a rejected entry logs one ``error
+  pipeline.report.rejected`` carrying ``itemId`` and ``reason``.
 - Every call carries the configured timeout and the logger's ``traceId``, and the
   signed transport's ``debug internal_api.call`` line carries ``route``,
   ``status``, ``durationMs`` and ``itemIds`` and nothing else.
@@ -426,7 +427,10 @@ class TestReportAnswer:
             f"got {[record.model_extra for record in warnings]}"
         )
         assert all(record.level == "warn" for record in warnings)
-        assert [record.model_extra for record in warnings] == [{"id": ITEM_ONE}, {"id": ITEM_TWO}]
+        assert [record.model_extra for record in warnings] == [
+            {"itemId": ITEM_ONE},
+            {"itemId": ITEM_TWO},
+        ]
 
     async def test_a_clean_answer_discards_nothing(self) -> None:
         """No lost lease and no rejection leaves nothing to abandon."""
@@ -498,7 +502,7 @@ class TestRejectedItems:
         rejected = records_for(harness.sink, REJECTED_EVENT)
         assert len(rejected) == 1, "a rejected entry is one error line, not one per attempt"
         assert rejected[0].level == "error"
-        assert rejected[0].model_extra == {"id": ITEM_ONE, "reason": reason}
+        assert rejected[0].model_extra == {"itemId": ITEM_ONE, "reason": reason}
         assert len(harness.transport.requests) == 1, (
             "a rejected item is terminal; the client must not send it again"
         )

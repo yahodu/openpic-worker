@@ -16,8 +16,11 @@ test and an accepted record.
 The two typed clients own the publish surface. Each route in the table is
 addressed by exactly one module, so "who may publish" is a property of the tree
 rather than a convention a reviewer has to remember. The route name reaches
-``post_signed`` as a string literal or a module-level string constant, so a
-reader — and this guard — can see which route a module owns without running it.
+``post_signed`` positionally or as the ``route`` keyword, as a string literal or
+a module-level string constant — annotated or not — so a reader and this guard can
+see which route a module owns without running it. The record's reservation is
+pinned too: a number cannot stay reserved for a later card and be consumed by
+this one.
 
 The record and the two clients do not exist yet: this file is the specification
 the implementation is written against (conventions §2, RED).
@@ -86,9 +89,16 @@ PLANTED_PUBLICATION_PATHS: tuple[tuple[str, str], ...] = (
     ),
 )
 
-#: The synthetic module the guard must accept: a typed client over the one table.
+#: The synthetic module the guard must accept: a typed client that really calls
+#: ``post_signed`` with a route name a reader can resolve statically.
 ACCEPTED_PUBLICATION_SOURCE = (
-    'from openpic_worker.adapters.api.routes import ROUTES\n\nROUTE = ROUTES["report"].name\n'
+    "from openpic_worker.adapters.api.routes import ROUTES\n"
+    "\n"
+    'ROUTE = "report"\n'
+    "\n"
+    "\n"
+    "async def publish(client: object, request: object) -> object:\n"
+    "    return await client.post_signed(ROUTE, request=request)\n"
 )
 
 #: The accepted shapes, each one the guard must not report. A docstring may state
@@ -103,6 +113,46 @@ ACCEPTED_PUBLICATION_SOURCES: tuple[tuple[str, str], ...] = (
     ),
 )
 
+#: One module that owns the ``report`` route, addressing it positionally: the
+#: shape the tree already reads.
+POSITIONAL_REPORT_PUBLISHER = (
+    'ROUTE = "report"\n'
+    "\n"
+    "\n"
+    "async def publish(client: object, request: object) -> object:\n"
+    "    return await client.post_signed(ROUTE, request=request)\n"
+)
+
+#: A *second* module that reaches the owned ``report`` route through the keyword
+#: form. It carries no forbidden import and no domain-event client, so only route
+#: attribution can see it — which is why the guard resolves ``route=`` as well as
+#: a positional argument, for a literal and for a module constant.
+KEYWORD_REPORT_PUBLISHERS: tuple[tuple[str, str], ...] = (
+    (
+        "literal",
+        "async def publish(client: object, request: object) -> object:\n"
+        '    return await client.post_signed(route="report", request=request)\n',
+    ),
+    (
+        "module-constant",
+        'ROUTE = "report"\n'
+        "\n"
+        "\n"
+        "async def publish(client: object, request: object) -> object:\n"
+        "    return await client.post_signed(route=ROUTE, request=request)\n",
+    ),
+)
+
+#: An annotated module constant (``ast.AnnAssign``) is still a module-level string
+#: constant, so the contract reads it as a route name with no spelling attached.
+ANNOTATED_CONSTANT_REPORT_PUBLISHER = (
+    '_ROUTE: str = "report"\n'
+    "\n"
+    "\n"
+    "async def publish(client: object, request: object) -> object:\n"
+    "    return await client.post_signed(_ROUTE, request=request)\n"
+)
+
 #: The ADR number this card consumes, taken from the card and never from the ledger.
 CONSUMED_RECORD_NUMBER = "ADR-0004"
 
@@ -114,6 +164,9 @@ RECORD_FILENAME = re.compile(r"ADR-0004-[a-z0-9]+(?:-[a-z0-9]+)*\.md")
 
 #: One ledger row, split on the table's pipes: number, title, status, date.
 LEDGER_ROW_CELLS = 4
+
+#: One reserved-numbers row, split on the table's pipes: number, reserved for, owner.
+RESERVED_ROW_CELLS = 3
 
 _ADR_DIRECTORY = REPO_ROOT / "docs" / "adr"
 _ADR_LEDGER = _ADR_DIRECTORY / "README.md"
@@ -145,22 +198,75 @@ def _label(path: Path) -> str:
 def _module_constants(tree: ast.Module) -> dict[str, str]:
     """Return the module-level string constants a route name may be bound to.
 
+    Both spellings bind a name to a string: a plain assignment and an annotated
+    one (``NAME: str = "report"``). The contract says "a module-level string
+    constant" with no spelling attached, so a guard that read only the plain form
+    would redden a conforming client.
+
     Args:
         tree: The parsed module.
 
     Returns:
-        ``name -> value`` for every single-target string assignment at module scope.
+        ``name -> value`` for every single-target string assignment or annotation
+        at module scope.
 
     """
     constants: dict[str, str] = {}
     for node in tree.body:
-        targets = node.targets if isinstance(node, ast.Assign) else []
-        if len(targets) != 1 or not isinstance(targets[0], ast.Name):
+        if isinstance(node, ast.AnnAssign):
+            target, value = node.target, node.value
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+        else:
             continue
-        value = getattr(node, "value", None)
-        if isinstance(value, ast.Constant) and isinstance(value.value, str):
-            constants[targets[0].id] = value.value
+        if (
+            isinstance(target, ast.Name)
+            and isinstance(value, ast.Constant)
+            and isinstance(value.value, str)
+        ):
+            constants[target.id] = value.value
     return constants
+
+
+def _route_argument(call: ast.Call) -> ast.expr | None:
+    """Return the expression one ``post_signed`` call passes as its route.
+
+    The argument is positional in the two clients and may be the ``route``
+    keyword elsewhere; both reach the same transport parameter, so both must be
+    read or a second publisher stays invisible to route attribution.
+
+    Args:
+        call: The ``post_signed`` call.
+
+    Returns:
+        The argument expression, or ``None`` when the call passes neither form.
+
+    """
+    if call.args:
+        return call.args[0]
+    for keyword in call.keywords:
+        if keyword.arg == "route":
+            return keyword.value
+    return None
+
+
+def _route_name(argument: ast.expr, constants: dict[str, str]) -> str | None:
+    """Return the route name one argument expression names statically.
+
+    Args:
+        argument: The expression passed as the route.
+        constants: The module-level string constants of the same module.
+
+    Returns:
+        The literal, or the value of the module constant it names; ``None`` when
+        the argument reads a value no reader can resolve statically.
+
+    """
+    if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+        return argument.value
+    if isinstance(argument, ast.Name):
+        return constants.get(argument.id)
+    return None
 
 
 def _addressed_routes(tree: ast.Module) -> set[str]:
@@ -170,9 +276,10 @@ def _addressed_routes(tree: ast.Module) -> set[str]:
         tree: The parsed module.
 
     Returns:
-        The resolved route names; an argument that is neither a literal nor a
-        module-level string constant contributes nothing, because such a call
-        already reads a name no reader can resolve statically.
+        The resolved route names, positionally or through the ``route`` keyword;
+        an argument that is neither a literal nor a module-level string constant
+        contributes nothing, because such a call already reads a name no reader
+        can resolve statically.
 
     """
     constants = _module_constants(tree)
@@ -180,14 +287,36 @@ def _addressed_routes(tree: ast.Module) -> set[str]:
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
             continue
-        if node.func.attr != "post_signed" or not node.args:
+        if node.func.attr != "post_signed":
             continue
-        first = node.args[0]
-        if isinstance(first, ast.Constant) and isinstance(first.value, str):
-            addressed.add(first.value)
-        elif isinstance(first, ast.Name) and first.id in constants:
-            addressed.add(constants[first.id])
+        argument = _route_argument(node)
+        if argument is None:
+            continue
+        name = _route_name(argument, constants)
+        if name is not None:
+            addressed.add(name)
     return addressed
+
+
+def _owners_of(sources: tuple[tuple[str, str], ...]) -> dict[str, set[str]]:
+    """Return which label addresses each route, over synthetic module sources.
+
+    This is the tree scan with the filesystem taken out, so a planted second
+    publisher is attributed exactly as a real module would be.
+
+    Args:
+        sources: ``(label, source)`` per module, the tree the guard reads.
+
+    Returns:
+        ``route name -> labels``.
+
+    """
+    owners: dict[str, set[str]] = {}
+    for label, source in sources:
+        tree = ast.parse(source, filename=label)
+        for route_name in _addressed_routes(tree):
+            owners.setdefault(route_name, set()).add(label)
+    return owners
 
 
 def _route_owners() -> dict[str, set[str]]:
@@ -197,12 +326,9 @@ def _route_owners() -> dict[str, set[str]]:
         ``route name -> repository-relative module paths``.
 
     """
-    owners: dict[str, set[str]] = {}
-    for path in _modules():
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for route_name in _addressed_routes(tree):
-            owners.setdefault(route_name, set()).add(_label(path))
-    return owners
+    return _owners_of(
+        tuple((_label(path), path.read_text(encoding="utf-8")) for path in _modules())
+    )
 
 
 def _docstring_names(tree: ast.Module) -> set[int]:
@@ -400,6 +526,37 @@ class TestReportOnlyBoundary:
 
         assert violations == []
 
+    def test_the_accepted_typed_client_is_attributed_to_the_route_it_publishes(self) -> None:
+        """The accepted shape resolves, so the accepted row is not a tautology."""
+        owners = _owners_of((("report.py", ACCEPTED_PUBLICATION_SOURCE),))
+
+        assert owners == {"report": {"report.py"}}
+
+    @pytest.mark.parametrize(
+        ("spelling", "source"),
+        KEYWORD_REPORT_PUBLISHERS,
+        ids=[spelling for spelling, _ in KEYWORD_REPORT_PUBLISHERS],
+    )
+    def test_a_second_module_addressing_an_owned_route_is_reported(
+        self, spelling: str, source: str
+    ) -> None:
+        """A ``route=`` call is attributed, so a second publisher of a route is named."""
+        owners = _owners_of(
+            (("report.py", POSITIONAL_REPORT_PUBLISHER), ("rogue_publisher.py", source))
+        )
+
+        assert owners.get("report") == {"report.py", "rogue_publisher.py"}, (
+            "a second module addresses the report route through the "
+            f"{spelling} keyword form; the guard attributed the route to "
+            f"{sorted(owners.get('report', set()))}"
+        )
+
+    def test_an_annotated_module_constant_binds_a_route(self) -> None:
+        """``NAME: str = "..."`` is a module-level string constant, as the contract reads."""
+        owners = _owners_of((("report.py", ANNOTATED_CONSTANT_REPORT_PUBLISHER),))
+
+        assert owners == {"report": {"report.py"}}
+
 
 class TestReportOnlyRecord:
     """U12 — the record exists under the consumed number, and its ledger row lands.
@@ -442,6 +599,21 @@ class TestReportOnlyRecord:
         assert matching[0][2] == _record_status(record), (
             "a ledger row mirrors its record's Status cell; the row says "
             f"{matching[0][2]!r} and the record says {_record_status(record)!r}"
+        )
+
+    def test_the_reservation_is_struck_once_the_record_exists(self) -> None:
+        """One number, one home: the record and its row, never a live reservation too."""
+        assert _record_text(), (
+            f"{CONSUMED_RECORD_NUMBER} must exist before its reservation can be checked"
+        )
+
+        reserved = _reserved_numbers(_ADR_LEDGER.read_text(encoding="utf-8"))
+
+        assert CONSUMED_RECORD_NUMBER not in reserved, (
+            f"docs/adr/README.md still reserves {CONSUMED_RECORD_NUMBER} under "
+            f"`## Reserved numbers` while the record exists; the record and its ledger row "
+            f"are the single home for that number, so the stale row must go in the same "
+            f"pull request: {sorted(reserved)}"
         )
 
     def test_the_numbering_guard_passes(self) -> None:
@@ -524,6 +696,22 @@ def _prose(text: str) -> str:
     return without_comments.strip()
 
 
+def _cells(line: str) -> list[str]:
+    """Return one markdown table row's cells, stripped.
+
+    Args:
+        line: One line of a pipe table.
+
+    Returns:
+        The cells; empty when the line is not a table row or is a separator.
+
+    """
+    stripped = line.strip()
+    if not stripped.startswith("|"):
+        return []
+    return [cell.strip() for cell in stripped.strip("|").split("|")]
+
+
 def _ledger_rows(document: str) -> list[tuple[str, str, str]]:
     """Return the ledger rows, reading only the ``## Ledger`` section.
 
@@ -538,7 +726,7 @@ def _ledger_rows(document: str) -> list[tuple[str, str, str]]:
     section = _section(document, "Ledger")
     rows: list[tuple[str, str, str]] = []
     for line in section.splitlines():
-        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        cells = _cells(line)
         if len(cells) != LEDGER_ROW_CELLS:
             continue
         number = cells[0].strip("`")
@@ -546,6 +734,31 @@ def _ledger_rows(document: str) -> list[tuple[str, str, str]]:
             continue
         rows.append((number, cells[1], cells[2]))
     return rows
+
+
+def _reserved_numbers(document: str) -> set[str]:
+    """Return the numbers ``docs/adr/README.md`` still reserves for a later card.
+
+    `docs/adr/README.md` keeps reservations in a second table under
+    ``## Reserved numbers``: a number there is *not* a record yet. Once the record
+    exists, the ledger row is its only home.
+
+    Args:
+        document: ``docs/adr/README.md`` as written.
+
+    Returns:
+        The reserved ``ADR-NNNN`` numbers, with the table's backticks stripped.
+
+    """
+    numbers: set[str] = set()
+    for line in _section(document, "Reserved numbers").splitlines():
+        cells = _cells(line)
+        if len(cells) != RESERVED_ROW_CELLS:
+            continue
+        number = cells[0].strip("`")
+        if number.startswith("ADR-"):
+            numbers.add(number)
+    return numbers
 
 
 def _record_status(document: str) -> str | None:
