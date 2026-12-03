@@ -16,7 +16,9 @@ dependencies = [
 # The toolchain the gates of conventions §8 and §10 pin. `ty` is Astral's
 # checker; `pytest-asyncio` carries `asyncio_mode = "auto"` below.
 dev = [
+    "boto3>=1.35",
     "polyfactory>=3.5.0",
+    "pymongo>=4.9",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
@@ -125,6 +127,12 @@ runtime-evaluated-base-classes = [
     "S101",  # specs assert with a bare assert
     "PLR2004",  # specs compare literal ids
     "S603",  # specs run a fixed argument vector through subprocess
+]
+# `seeded_random` is the determinism seam itself: a reproducible stream is the
+# requirement, so the pseudo-random generator is the implementation and not a
+# crypto defect. Nothing a spec generates from it is a credential.
+"tests/fixtures/determinism.py" = [
+    "S311",  # the seeded generator is the seam's purpose, not a weak secret source
 ]
 # The vendor adapter pulls `asyncio` and `httpx`, so importing the package would
 # import `ssl` and open a socket before start-up; the sink is imported on first

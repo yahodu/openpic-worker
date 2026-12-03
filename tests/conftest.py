@@ -12,9 +12,38 @@ import shutil
 from pathlib import Path
 
 import pytest
+from fixtures.markers import LAYER_MARKERS, layer_marker_for_path
+
+#: The harness's pytest plugins. `fixtures.budget` is registered by module name so
+#: the hook objects a spec imports are the ones the session registered, and the
+#: network module carries the two autouse egress guards.
+pytest_plugins = ["fixtures.budget", "fixtures.network"]
 
 PASSED_THROUGH_VARIABLES = ("HOME", "LANG", "LC_ALL", "TMPDIR", "XDG_CACHE_HOME")
 RUNTIME_PATH_DIRECTORIES = ("/usr/local/bin", "/usr/bin", "/bin")
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Apply the directory's layer marker to an item that declares none.
+
+    The applied marker is what the `-m` selection reads, so a module dropped into
+    `tests/e2e` is excluded from the default run before its own `pytestmark` is
+    written. An item that already declares a layer keeps it: this hook fills a
+    gap, it never corrects a wrong declaration.
+
+    Args:
+        items: The collected items of the session.
+
+    """
+    for item in items:
+        if any(mark.name in LAYER_MARKERS for mark in item.iter_markers()):
+            continue
+
+        layer = layer_marker_for_path(item.path)
+
+        if layer is not None:
+            item.add_marker(getattr(pytest.mark, layer))
+
 
 #: A complete, valid worker environment for the configuration specs (OP-154).
 #: Every value is an obvious test literal: hosts end in ``.test`` (RFC 6761
