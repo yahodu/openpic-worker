@@ -27,9 +27,11 @@ pins is:
 - a skipped claim is silent: no exception, no report, no line above ``debug``,
   and specifically not a ``warn`` — one ``debug pipeline.item.skipped`` names the
   item and the reason ``live_lease``;
-- a stored ``tenantId`` or ``eventId`` that disagrees with the envelope is refused
-  as if absent, with one ``warn security.tenant_mismatch`` that never names the
-  other tenant;
+- a stored ``tenantId`` or ``eventId`` that disagrees with the envelope is excluded
+  by the same predicate, so the claim answers the same silent skip a live lease
+  produces: one atomic call, no second read, and no line that names the other
+  tenant (``security.tenant_mismatch`` is the *read* path's line, pinned by
+  ``test_repository_isolation.py``; the claim never observes the document);
 - ``attempts`` is incremented by the claim itself, so a twice-claimed message
   counts twice;
 - one implementation serves both arms, differing only by the collection it reads,
@@ -56,6 +58,7 @@ from fixtures.claim_builders import (
     OTHER_EVENT_ID,
     OTHER_SPACE_KEY,
     OTHER_TENANT_ID,
+    OTHER_WORKER_ID,
     WORKER_ID,
     ClaimEnvironment,
     claim_environment,
@@ -251,6 +254,37 @@ class TestTheClaimPredicate:
         assert claimed.processing.lease_expires_at == INSTANT + LEASE_WINDOW
         assert claimed.processing.started_at == INSTANT
 
+    async def test_a_lease_that_expires_exactly_now_still_holds(
+        self, environment: ClaimEnvironment
+    ) -> None:
+        """The bound is strictly earlier, so an expiry at the instant is live.
+
+        Contract §10.3.1 spells ``$lt``: a lease that expires *at* the claim
+        instant has not expired yet, and a ``$lte`` bound would let two workers
+        claim one row in the instant it turns over.
+
+        Args:
+            environment: The item under test.
+
+        """
+        seed_document(
+            environment,
+            processing=build_processing(
+                status="processing",
+                attempts=1,
+                workerId=OTHER_WORKER_ID,
+                startedAt=INSTANT - LEASE_WINDOW,
+                leaseExpiresAt=INSTANT,
+            ),
+        )
+
+        claimed = await claim(environment)
+
+        assert claimed is None, (
+            "a lease that expires at the claim instant has not expired, so the predicate "
+            "bound is $lt and never $lte; this row was claimed anyway"
+        )
+
 
 class TestTheLeaseInstant:
     """U8 and U10 — the window comes from the channel, the instant from the clock."""
@@ -307,12 +341,27 @@ class TestASkippedClaimIsSilent:
     """U2 — a loser is silent: no raise, no report, nothing above ``debug``."""
 
     async def test_a_live_lease_is_a_silent_skip(self, environment: ClaimEnvironment) -> None:
-        """The claim answers ``None`` and says so at ``debug`` only.
+        """A row another worker still holds is skipped, at ``debug`` only.
+
+        The row is real and fails the predicate on the lease alone, so the silence
+        is measured against the case the card exists for — a second worker meeting
+        a live lease — and not against an empty collection.
 
         Args:
             environment: The item under test.
 
         """
+        seed_document(
+            environment,
+            processing=build_processing(
+                status="processing",
+                attempts=1,
+                workerId=OTHER_WORKER_ID,
+                startedAt=INSTANT - LEASE_WINDOW,
+                leaseExpiresAt=INSTANT + LEASE_WINDOW,
+            ),
+        )
+
         claimed = await claim(environment)
 
         assert claimed is None, "a live lease must answer None, never raise"
@@ -344,6 +393,23 @@ class TestASkippedClaimIsSilent:
             "itemId",
             "reason",
         }, f"the skip line carries the id and the reason only, got {record.model_dump()}"
+
+    async def test_an_absent_row_is_the_same_silent_skip(
+        self, environment: ClaimEnvironment
+    ) -> None:
+        """A row that is not there at all is indistinguishable from a live lease.
+
+        Args:
+            environment: The item under test.
+
+        """
+        claimed = await claim(environment)
+
+        assert claimed is None, "an absent row must answer None, never raise"
+        assert len(environment.sink.records) == 1, (
+            f"an absent row is one debug line, got {environment.sink.records!r}"
+        )
+        assert environment.sink.records[0].level == "debug"
 
     async def test_a_skipped_claim_never_increments_an_attempt(
         self, environment: ClaimEnvironment
@@ -397,10 +463,17 @@ class TestTheClaimReadsTheDocument:
             f"space key wins over the envelope's; got {claimed.space_key!r}"
         )
 
-    async def test_a_stored_tenant_mismatch_is_refused_as_absent(
+    async def test_a_row_of_another_tenant_is_excluded_by_the_predicate(
         self, environment: ClaimEnvironment
     ) -> None:
-        """A foreign tenant is skipped with one warn that names no other tenant.
+        """The stored tenant is a filter term, so a foreign row behaves as absent.
+
+        The claim never sees the document: the handle's ``tenantId`` criterion
+        excludes it inside the one atomic call. The refusal is therefore the
+        predicate — the same silent skip a live lease produces — and never a second
+        read that would open the race the claim exists to close. The read path's
+        ``security.tenant_mismatch`` warn is pinned by
+        ``tests/unit/test_repository_isolation.py``; a claim cannot reach it.
 
         Args:
             environment: The item under test.
@@ -411,22 +484,32 @@ class TestTheClaimReadsTheDocument:
         claimed = await claim(environment)
 
         assert claimed is None, "a document of another tenant must be refused as absent"
-        mismatches = records_for(environment.sink, "security.tenant_mismatch")
-        assert len(mismatches) == 1, (
-            "a refused document is one warn line, got "
+        call = _claim_call(environment)
+        assert call.filter["tenantId"] == environment.envelope.tenant_id, (
+            "the exclusion is the filter's, so the tenant is part of the one atomic "
+            f"predicate; got {dict(call.filter)!r}"
+        )
+        assert not records_for(environment.sink, "pipeline.item.claimed")
+        skipped = records_for(environment.sink, "pipeline.item.skipped")
+        assert len(skipped) == 1, (
+            "a refused document is the same one debug skip a live lease produces, got "
             f"{[record.event for record in environment.sink.records]}"
         )
-        assert mismatches[0].level == "warn"
-        assert mismatches[0].item_id == environment.envelope.id
-        assert mismatches[0].kind == "event_image"
+        assert skipped[0].level == "debug", (
+            "the claim never observed the row, so it must not warn about it; a warn here "
+            "would need a second read the atomic claim may not make"
+        )
+        assert not records_for(environment.sink, "security.tenant_mismatch"), (
+            "the mismatch warn belongs to the read path; the claim's answer is 'absent'"
+        )
         assert OTHER_TENANT_ID not in logged_text(environment.sink), (
             "the line must never name the other tenant, so a log cannot enumerate tenants"
         )
 
-    async def test_a_stored_event_mismatch_is_refused_as_absent(
+    async def test_a_row_of_another_event_is_excluded_by_the_predicate(
         self, environment: ClaimEnvironment
     ) -> None:
-        """A document of another event is refused exactly like a foreign tenant.
+        """The stored event id is a filter term too, refused exactly like a tenant.
 
         Args:
             environment: The item under test.
@@ -437,11 +520,14 @@ class TestTheClaimReadsTheDocument:
         claimed = await claim(environment)
 
         assert claimed is None, "a document of another event must be refused as absent"
-        mismatches = records_for(environment.sink, "security.tenant_mismatch")
-        assert len(mismatches) == 1, (
-            "a refused document is one warn line, got "
+        call = _claim_call(environment)
+        assert call.filter["eventId"] == ObjectId(environment.envelope.event_id)
+        skipped = records_for(environment.sink, "pipeline.item.skipped")
+        assert len(skipped) == 1, (
+            "a refused document is one debug skip, got "
             f"{[record.event for record in environment.sink.records]}"
         )
+        assert skipped[0].level == "debug"
         assert OTHER_EVENT_ID not in logged_text(environment.sink), (
             "the line names the item, never the other document's scope"
         )

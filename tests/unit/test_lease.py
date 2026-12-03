@@ -27,6 +27,10 @@ pins is:
 - a lost lease is one ``warn pipeline.lease_lost`` carrying ``itemId``, ``kind``
   and ``attempt`` and nothing else: the item is neither reported nor re-queued,
   because the sweep owns it from that instant;
+- a lost lease stops the item's own work before its result write, and the arm that
+  swallows the cancellation and writes anyway is refused by name
+  (``ResultWriteAfterLeaseLostError``), so "zero writes after the flag" cannot pass
+  because the write path was unreachable;
 - the renewal task never outlives its item: it stops on its ``stop`` event, a
   cancellation propagates unchanged, and no task is left behind;
 - no lease length and no attempt ceiling is a literal, and neither module reads
@@ -362,13 +366,17 @@ class TestALostLeaseAbandonsTheItem:
             f"the loss writes nothing beyond the failed renewal, got {operations}"
         )
 
-    async def test_the_lost_lease_cancels_the_item_before_its_result_write(
+    async def test_the_lost_lease_stops_the_item_before_its_result_write(
         self, environment: ClaimEnvironment
     ) -> None:
-        """The in-flight item is cancelled, so the duplicate-face write never runs.
+        """The in-flight item is stopped, so the duplicate-face write never runs.
 
         This is the failure mode the card exists for: a worker that keeps writing
-        after the sweep reclaimed the row duplicates every face it touches.
+        after the sweep reclaimed the row duplicates every face it touches. The arm
+        below swallows the cancellation to run its own cleanup — as a real arm does
+        — and then honours the flag, so the write is reachable *only* when the guard
+        stopped the work without flagging the loss first, or refused it: both are
+        failures, and both are reported by name.
 
         Args:
             environment: The item under test.
@@ -384,9 +392,9 @@ class TestALostLeaseAbandonsTheItem:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
                 work_cancelled.set()
-                raise
             if guard.lost:
                 spy.lease_lost()
+                return
             await spy.write(WRITE_LABEL)
 
         async def item() -> None:
@@ -412,10 +420,81 @@ class TestALostLeaseAbandonsTheItem:
         assert group_error.subgroup(LeaseLostError) is not None, (
             f"the group's failure is the loss, got {group_error.exceptions!r}"
         )
-        assert guard.lost is True
-        assert work_cancelled.is_set(), "the item's in-flight work must be cancelled"
+        assert group_error.subgroup(ResultWriteAfterLeaseLostError) is None, (
+            "a result write arrived after the lease was lost, which duplicates faces: "
+            f"{group_error.exceptions!r}"
+        )
         assert spy.writes == [], (
-            f"a result write arrived after the lease was lost, which duplicates faces: {spy.writes}"
+            "a result write arrived after the lease was lost, which duplicates every face it "
+            f"touches; the probe recorded {spy.writes}"
+        )
+        assert work_cancelled.is_set(), "the item's in-flight work must be cancelled"
+        assert guard.lost is True, "the abandonment must leave the lease-lost flag set"
+
+    async def test_a_swallowed_cancellation_that_writes_is_refused_by_name(
+        self, environment: ClaimEnvironment
+    ) -> None:
+        """Calibration: the duplicate-face arm is refused, and the refusal is named.
+
+        The arm below is the regression itself — it swallows the cancellation the
+        guard delivered and writes its result anyway. The probe refuses that write
+        with ``a result write arrived after the lease was lost: face-upsert``, and
+        the group carries the refusal, which is exactly what the
+        ``subgroup(ResultWriteAfterLeaseLostError) is None`` assertion above
+        rejects. Without this row, "zero writes after the flag" could pass because
+        the write path was unreachable.
+
+        Args:
+            environment: The item under test.
+
+        """
+        guard = guard_for(environment)
+        spy = WriteSpy()
+        swallowed = asyncio.Event()
+
+        async def swallow_then_write() -> None:
+            """Swallow the loss, then write as if the lease still held."""
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                swallowed.set()
+            if guard.lost:
+                spy.lease_lost()
+            await spy.write(WRITE_LABEL)
+
+        async def item() -> None:
+            """Run the regression beside the renewal the guard owns."""
+            async with asyncio.TaskGroup() as group:
+                group.create_task(guard.renew_once())
+                group.create_task(swallow_then_write())
+
+        group_error: BaseExceptionGroup[BaseException] | None = None
+        try:
+            await asyncio.wait_for(item(), timeout=ABANDON_TIME_LIMIT_SECONDS)
+        except TimeoutError:
+            pytest.fail(
+                "the lost lease never reached the item, so this row cannot tell a swallowed "
+                "cancellation from a stopped one"
+            )
+        except BaseExceptionGroup as raised:
+            group_error = raised
+
+        assert swallowed.is_set(), "the arm must have swallowed the guard's cancellation"
+        assert group_error is not None, (
+            "a write after a lost lease must never pass silently: the group carries the loss "
+            "and the probe's refusal"
+        )
+        refusal = group_error.subgroup(ResultWriteAfterLeaseLostError)
+        assert refusal is not None, (
+            "the probe must refuse a result write that arrives after the lease was lost, with "
+            f"'a result write arrived after the lease was lost: {WRITE_LABEL}'; got the writes "
+            f"{spy.writes!r} in {group_error.exceptions!r}"
+        )
+        assert [str(error) for error in refusal.exceptions] == [
+            "a result write arrived after the lease was lost: face-upsert"
+        ], f"the refusal names the write, got {refusal.exceptions!r}"
+        assert spy.writes == [], (
+            "the refused write is never recorded, so a bare list would have hidden it"
         )
 
 

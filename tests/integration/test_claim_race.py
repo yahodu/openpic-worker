@@ -1,4 +1,4 @@
-"""I1 to I4 — the claim race and the sweep's reclaim, on a real replica set.
+"""I1 to I6 — the claim race, the sweep's reclaim, and the rows the predicate hides.
 
 Contract: `docs/CONVENTIONS.md` §3 — "MongoDB integration tests run against a real
 replica set, never a mock — multi-document transactions and ``findOneAndUpdate``
@@ -12,8 +12,10 @@ The unit layer pins the filter and the update as text; this module pins what onl
 a server can answer: that two claimers of one row produce exactly one winner, that
 the loser observes the winner's ``workerId`` on its next read, that an expired
 lease is claimable by a different worker with the attempt count advanced, that a
-renewal after a reclaim matches nothing and leaves the row **byte-identical**, and
-that the predicate excludes the two terminal states.
+renewal after a reclaim matches nothing and leaves the row **byte-identical**, that
+the predicate excludes the two terminal states, and that a row of another tenant,
+another event or another worker's live lease is the same silent skip — the loser's
+silence measured, not just the winner's count.
 
 Every document is this test's own: ``tests/integration/conftest.py`` truncates
 every collection before and after each item, and ``identities`` mints a fresh
@@ -33,6 +35,7 @@ from factories import build_queue_envelope
 from factories import mongo as documents
 from factories.mongo import build_processing
 from fakes.mongo import FixedInstantClock
+from fixtures.log_records import logged_text, records_for
 from fixtures.services import mint_identities, replica_set_uri
 from openpic_worker.contracts.envelope import QueueKind
 from openpic_worker.logging.memory_sink import MemorySink
@@ -288,7 +291,7 @@ class TestTheReclaimedRow:
             attempt=1,
             clock=FixedInstantClock(INSTANT),
             config=config,
-            logger=_logger(identities, WORKER_A),
+            logger=_logger(identities, WORKER_A, MemorySink()),
         )
         # The sweep's reclaim: the row is queued again and carries no worker.
         await database[EVENT_IMAGES].update_one(
@@ -371,6 +374,133 @@ class TestTheTerminalStates:
         assert processing["status"] == status
 
 
+class TestTheRowsThePredicateExcludes:
+    """I5 and I6 — a foreign row and a live lease are the same silent skip.
+
+    U2 and U3 pin these at the unit layer, where the fake now evaluates the claim
+    predicate. This module pins the same behaviour where the **driver** evaluates
+    it: a row of another tenant, a row of another event and a row under another
+    worker's live lease must all answer ``None``, write nothing, and leave one
+    ``debug`` skip — the loser's silence is a measured row here, not only I1's
+    single-winner count.
+    """
+
+    @pytest.mark.parametrize("scope", ["tenant", "event"])
+    async def test_a_row_of_another_scope_is_refused_as_absent(
+        self,
+        database: AsyncDatabase[dict[str, object]],
+        identities: Identities,
+        config: LiveConfig,
+        scope: str,
+    ) -> None:
+        """The stored scope is a filter term, so the row is invisible and untouched.
+
+        Args:
+            database: The database handle.
+            identities: The tenant/event pair the envelope carries.
+            config: The live configuration.
+            scope: Which stored value to disagree on.
+
+        """
+        foreign = mint_identities()
+        item_id = documents.hex_id(f"foreign-{scope}")
+        document = _document(
+            QueueKind.event_image,
+            identities,
+            item_id,
+            tenant_id=foreign.tenant_id if scope == "tenant" else None,
+            event_id=foreign.event_id if scope == "event" else None,
+        )
+        await database[EVENT_IMAGES].insert_one(document)
+        before = await database[EVENT_IMAGES].find_one({"_id": ObjectId(item_id)})
+        assert before is not None
+        sink = MemorySink()
+
+        claimed = await _claim(
+            EventImagesRepository(_handle(database, identities, WORKER_A)),
+            _envelope(QueueKind.event_image, identities, item_id),
+            config,
+            WORKER_A,
+            identities,
+            _logger(identities, WORKER_A, sink),
+        )
+
+        assert claimed is None, (
+            f"a row of another {scope} must be refused as if absent, got {claimed!r}"
+        )
+        after = await database[EVENT_IMAGES].find_one({"_id": ObjectId(item_id)})
+        assert after is not None
+        assert BSON.encode(after) == BSON.encode(before), (
+            f"the claim of another {scope}'s row must leave it byte-identical, got {after!r}"
+        )
+        skipped = records_for(sink, "pipeline.item.skipped")
+        assert len(skipped) == 1, (
+            f"a refused row is one debug skip, got {[record.event for record in sink.records]}"
+        )
+        assert skipped[0].level == "debug"
+        assert not records_for(sink, "security.tenant_mismatch"), (
+            "the claim never observed the row, so the mismatch warn cannot be its line"
+        )
+        assert foreign.tenant_id not in logged_text(sink), (
+            "no line may name the other tenant, so a log cannot enumerate tenants"
+        )
+
+    async def test_a_row_under_a_live_lease_is_skipped_in_silence(
+        self,
+        database: AsyncDatabase[dict[str, object]],
+        identities: Identities,
+        config: LiveConfig,
+    ) -> None:
+        """The loser of a live lease writes nothing and says so at ``debug`` only.
+
+        Args:
+            database: The database handle.
+            identities: The tenant/event pair.
+            config: The live configuration.
+
+        """
+        item_id = documents.hex_id("live-lease-image")
+        await database[EVENT_IMAGES].insert_one(
+            _document(
+                QueueKind.event_image,
+                identities,
+                item_id,
+                processing=build_processing(
+                    status="processing",
+                    attempts=1,
+                    workerId=WORKER_A,
+                    startedAt=INSTANT,
+                    leaseExpiresAt=INSTANT + LEASE_WINDOW,
+                ),
+            )
+        )
+        before = await database[EVENT_IMAGES].find_one({"_id": ObjectId(item_id)})
+        assert before is not None
+        sink = MemorySink()
+
+        claimed = await _claim(
+            EventImagesRepository(_handle(database, identities, WORKER_B)),
+            _envelope(QueueKind.event_image, identities, item_id),
+            config,
+            WORKER_B,
+            identities,
+            _logger(identities, WORKER_B, sink),
+        )
+
+        assert claimed is None, "a live lease must answer None, never raise"
+        after = await database[EVENT_IMAGES].find_one({"_id": ObjectId(item_id)})
+        assert after is not None
+        assert BSON.encode(after) == BSON.encode(before), (
+            f"the loser must leave the winner's lease untouched, got {after!r}"
+        )
+        assert not records_for(sink, "pipeline.item.claimed")
+        skipped = records_for(sink, "pipeline.item.skipped")
+        assert len(skipped) == 1, (
+            f"the loser emits one debug skip, got {[record.event for record in sink.records]}"
+        )
+        assert skipped[0].level == "debug", f"the loser never warns, got {skipped[0].level!r}"
+
+
 def _processing(document: Mapping[str, object]) -> Mapping[str, object]:
     """Return the stored ``processing`` sub-document of one row.
 
@@ -386,19 +516,20 @@ def _processing(document: Mapping[str, object]) -> Mapping[str, object]:
     return cast("Mapping[str, object]", nested)
 
 
-def _logger(identities: Identities, worker_id: str) -> Logger:
+def _logger(identities: Identities, worker_id: str, sink: MemorySink) -> Logger:
     """Build a memory-backed logger bound to one worker and one envelope.
 
     Args:
         identities: The tenant/event pair the item belongs to.
         worker_id: The worker the lines are attributed to.
+        sink: The in-memory sink the spec reads the lines back from.
 
     Returns:
         The port the claim and the renewal log through.
 
     """
     return Logger(
-        MemorySink(),
+        sink,
         "debug",
         {
             "traceId": "trace-under-test",
@@ -427,7 +558,7 @@ def _handle(
         identities.tenant_id,
         database,
         clock=FixedInstantClock(INSTANT),
-        logger=_logger(identities, worker_id),
+        logger=_logger(identities, worker_id, MemorySink()),
     )
 
 
@@ -465,7 +596,13 @@ def _collection(kind: QueueKind) -> str:
 
 
 def _document(
-    kind: QueueKind, identities: Identities, item_id: str, **overrides: object
+    kind: QueueKind,
+    identities: Identities,
+    item_id: str,
+    *,
+    tenant_id: str | None = None,
+    event_id: str | None = None,
+    **overrides: object,
 ) -> dict[str, object]:
     """Return the stored document the envelope of ``kind`` points at.
 
@@ -473,6 +610,8 @@ def _document(
         kind: The work kind the envelope names.
         identities: The tenant/event pair the document belongs to.
         item_id: The document id the envelope carries.
+        tenant_id: A tenant to store the row under instead, for a foreign row.
+        event_id: An event to store the row under instead, for a foreign row.
         **overrides: Fields to replace, as the driver stores them.
 
     Returns:
@@ -488,8 +627,8 @@ def _document(
         "dict[str, object]",
         builder(
             _id=ObjectId(item_id),
-            tenantId=identities.tenant_id,
-            eventId=ObjectId(identities.event_id),
+            tenantId=identities.tenant_id if tenant_id is None else tenant_id,
+            eventId=ObjectId(identities.event_id if event_id is None else event_id),
             **overrides,
         ),
     )
@@ -523,6 +662,7 @@ async def _claim(
     config: LiveConfig,
     worker_id: str,
     identities: Identities,
+    logger: Logger | None = None,
 ) -> EventImageDoc | SelfieDoc | None:
     """Claim one row through the module's own entry point.
 
@@ -532,6 +672,8 @@ async def _claim(
         config: The live configuration.
         worker_id: The worker claiming the lease.
         identities: The tenant/event pair, for the line's context.
+        logger: The port the spec reads the claim's lines back from, when it
+            asserts on them; a throwaway one otherwise.
 
     Returns:
         The claimed document, or ``None`` when the claim was skipped.
@@ -542,5 +684,5 @@ async def _claim(
         envelope,
         config=config,
         worker_id=worker_id,
-        logger=_logger(identities, worker_id),
+        logger=logger if logger is not None else _logger(identities, worker_id, MemorySink()),
     )

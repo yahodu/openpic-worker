@@ -43,6 +43,7 @@ __all__ = [
     "OTHER_EVENT_ID",
     "OTHER_SPACE_KEY",
     "OTHER_TENANT_ID",
+    "OTHER_WORKER_ID",
     "SPACE_KEY",
     "TRACE_ID",
     "WORKER_ID",
@@ -76,9 +77,12 @@ OTHER_SPACE_KEY = "arcface_r50_512"
 #: The trace id every recorded line carries (conventions §6.3).
 TRACE_ID = "trace-under-test"
 
-#: A second tenant and event, seeded to prove a stored mismatch is refused.
+#: A second tenant and event, seeded to prove a stored mismatch is excluded.
 OTHER_TENANT_ID = "64b7f0c2a1d3e4f5a6b7c8db"
 OTHER_EVENT_ID = "64b7f0c2a1d3e4f5a6b7c8dc"
+
+#: A second worker, so a live lease can belong to somebody else.
+OTHER_WORKER_ID = "worker-other"
 
 
 def item_id_for(kind: QueueKind) -> str:

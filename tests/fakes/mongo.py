@@ -6,11 +6,19 @@ integration layer (`tests/integration/test_repository_mongo.py`), so at the unit
 layer the driver is replaced by a fake that **records** every call and answers
 with the documents it was seeded with.
 
-The fake never applies a filter. That is deliberate: a unit spec asks "does the
-filter the repository built carry the tenant id", which is a property of the
-filter, not of a driver. Whether a second tenant's document is truly invisible is
-answered by the integration isolation proof, where a real server evaluates the
-filter.
+The fake evaluates a filter in exactly one place: ``find_one_and_update``, the
+seam a claim is built on. A claim *is* its predicate — "exactly one claimer per
+live lease" is the statement that the stored row fails every loser's filter — so a
+unit claim spec that could not make a filtered row disappear would be measuring
+the fake instead of the claim. The other methods stay filter-blind on purpose: a
+spec there asks "does the filter the repository built carry the tenant id", which
+is a property of the filter; their zero-match branch is expressed by an empty
+collection, and ``tests/integration/test_repository_mongo.py`` answers the same
+question where a real server evaluates the filter.
+
+What is still **not** the driver's: the fake never mutates a seeded document, and
+it answers the pre-image unless ``return_document`` asks for the after-image.
+``docs/CONVENTIONS.md`` §3: a fake has behaviour, not a call log.
 """
 
 from __future__ import annotations
@@ -18,7 +26,7 @@ from __future__ import annotations
 import copy
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from openpic_worker.logging.memory_sink import MemorySink
 from openpic_worker.logging.port import Logger
@@ -212,6 +220,153 @@ def _after_image(document: Mapping[str, Any], update: Mapping[str, Any]) -> dict
     return result
 
 
+class _Missing:
+    """The absence of a path inside a document, distinguishable from ``None``."""
+
+
+#: Returned by :func:`_resolve` when the document has no such path.
+MISSING = _Missing()
+
+#: The comparison operators one filter may spell.
+_COMPARISON_OPERATORS = frozenset({"$lt", "$lte", "$gt", "$gte"})
+
+
+def _compare(operator: str, value: object, bound: object) -> bool:
+    """Apply one MongoDB comparison operator to a stored value.
+
+    The operands are cast through ``Any`` because a dotted path's type is only
+    known at runtime; a mismatched pair raises ``TypeError`` from the comparison,
+    which is the loud outcome a spec wants.
+
+    Args:
+        operator: One of ``$lt``, ``$lte``, ``$gt``, ``$gte``.
+        value: The stored value.
+        bound: The operand the filter spelled.
+
+    Returns:
+        ``True`` when the comparison holds.
+
+    """
+    left = cast("Any", value)
+    right = cast("Any", bound)
+    if operator == "$lt":
+        return bool(left < right)
+    if operator == "$lte":
+        return bool(left <= right)
+    if operator == "$gt":
+        return bool(left > right)
+    return bool(left >= right)
+
+
+def _resolve(document: Mapping[str, Any], path: str) -> object:
+    """Return the value a dotted path names, or :data:`MISSING`.
+
+    Args:
+        document: The seeded document.
+        path: The dotted path, e.g. ``processing.leaseExpiresAt``.
+
+    Returns:
+        The nested value, or :data:`MISSING` when any segment is absent.
+
+    """
+    current: object = document
+    for part in path.split("."):
+        if not isinstance(current, Mapping) or part not in current:
+            return MISSING
+        current = current[part]
+    return current
+
+
+def _matches_operator(value: object, operator: str, expected: object) -> bool:
+    """Return whether one stored value satisfies one filter operator.
+
+    An operator this double does not implement raises rather than answering
+    ``True``: a filter nobody evaluated must never look like a filter that
+    matched.
+
+    Args:
+        value: The stored value, or :data:`MISSING`.
+        operator: The driver operator, e.g. ``$lt``.
+        expected: The operand the filter spelled.
+
+    Returns:
+        ``True`` when the stored value satisfies the operator.
+
+    Raises:
+        NotImplementedError: When the operator is outside the claim predicate's
+            vocabulary.
+
+    """
+    if operator == "$in":
+        if not isinstance(expected, list | tuple):
+            message = f"$in takes a list, got {expected!r}"
+            raise TypeError(message)
+        return any(value is not MISSING and value == candidate for candidate in expected)
+    if operator == "$ne":
+        return value is MISSING or value != expected
+    if operator not in _COMPARISON_OPERATORS:
+        message = (
+            f"the fake's filter evaluator does not implement {operator}; "
+            "extend it instead of letting an unevaluated filter match"
+        )
+        raise NotImplementedError(message)
+    if value is MISSING:
+        return False
+    return _compare(operator, value, expected)
+
+
+def _matches_value(value: object, condition: object) -> bool:
+    """Return whether one stored value satisfies one filter entry.
+
+    Args:
+        value: The stored value, or :data:`MISSING`.
+        condition: The filter's value: a literal or an operator document.
+
+    Returns:
+        ``True`` when the entry matches. A ``None`` literal matches an absent
+        path as well as a stored ``None``, exactly as MongoDB treats null.
+
+    """
+    if isinstance(condition, Mapping) and any(str(key).startswith("$") for key in condition):
+        return all(
+            _matches_operator(value, str(operator), expected)
+            for operator, expected in condition.items()
+        )
+    if value is MISSING:
+        return condition is None
+    return value == condition
+
+
+def _matches(document: Mapping[str, Any], criteria: Mapping[str, Any]) -> bool:
+    """Return whether one seeded document satisfies one filter.
+
+    The vocabulary is the claim predicate's own: dotted paths, literals, ``$in``,
+    the four comparisons and ``$or``. Anything else is refused loudly by
+    :func:`_matches_operator`, so a filter the double cannot evaluate can never be
+    mistaken for one that matched.
+
+    Args:
+        document: The seeded document.
+        criteria: The filter the repository built.
+
+    Returns:
+        ``True`` when every entry of the filter matches.
+
+    """
+    for path, condition in criteria.items():
+        if path == "$or":
+            branches = condition
+            if not isinstance(branches, list | tuple):
+                message = f"$or takes a list, got {branches!r}"
+                raise TypeError(message)
+            if not any(_matches(document, branch) for branch in branches):
+                return False
+            continue
+        if not _matches_value(_resolve(document, path), condition):
+            return False
+    return True
+
+
 class FakeCollection:
     """One collection that records the calls made on it and answers seeded documents."""
 
@@ -268,12 +423,21 @@ class FakeCollection:
     ) -> dict[str, Any] | None:
         """Record the filter and update, and answer the claimed document.
 
+        This is the one method that **evaluates** the filter: a claim is its
+        predicate, so a seeded row that fails the predicate must answer ``None``
+        exactly as the driver would. A row of another tenant, a row under a live
+        lease and a finished row therefore all behave as absent here, and the
+        claim's silence is measured rather than assumed.
+
         The driver answers the **pre-image** unless ``return_document`` asks for
         the document after the update. The fake honours that flag, so a spec
         measures whichever seam the implementation chose: a repository that
         reconstructs the post-image itself (``repositories/base.py``) and one that
         asks the driver for it are both observable, and neither has to edit this
         double to pass.
+
+        The seeded document is never mutated: a unit spec reseeds rather than
+        depending on a write the fake applied.
 
         Args:
             filter: The filter the repository built.
@@ -285,16 +449,18 @@ class FakeCollection:
 
         Returns:
             The seeded document (pre-image), the document the update leaves
-            (after-image), or ``None`` when none was seeded.
+            (after-image), or ``None`` when no seeded document matches the filter.
 
         """
         self.calls.append(
             RecordedCall(self.name, "find_one_and_update", filter, update, upsert, session)
         )
         self._raise_if_failing()
-        if not self.documents:
+        document = next(
+            (seeded for seeded in self.documents if _matches(seeded, dict(filter))), None
+        )
+        if document is None:
             return None
-        document = self.documents[0]
         if _wants_after(return_document):
             return _after_image(document, update)
         return document
