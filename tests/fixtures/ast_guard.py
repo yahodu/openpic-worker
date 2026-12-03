@@ -57,12 +57,16 @@ class Violation:
     call: str
 
 
-def _scanned_files(root: Path, allowed_prefixes: Sequence[str]) -> Iterator[tuple[str, Path]]:
+def _scanned_files(
+    root: Path, allowed_prefixes: Sequence[str], allowed_modules: Sequence[str] = ()
+) -> Iterator[tuple[str, Path]]:
     """Yield every scannable module under `root`, in a stable order.
 
     Args:
         root: The tree to walk.
         allowed_prefixes: Root-relative prefixes the guard must exempt.
+        allowed_modules: Root-relative module paths the guard must exempt, matched
+            exactly, so the seam module itself is not reported.
 
     Yields:
         The root-relative POSIX path and the absolute path of each module.
@@ -74,13 +78,16 @@ def _scanned_files(root: Path, allowed_prefixes: Sequence[str]) -> Iterator[tupl
 
         relpath = path.relative_to(root).as_posix()
 
+        if relpath in allowed_modules:
+            continue
+
         if any(relpath.startswith(prefix) for prefix in allowed_prefixes):
             continue
 
         yield relpath, path
 
 
-def _import_aliases(module: ast.Module) -> dict[str, str]:
+def import_aliases(module: ast.Module) -> dict[str, str]:
     """Map every imported name to the canonical dotted path of its source.
 
     Args:
@@ -104,7 +111,7 @@ def _import_aliases(module: ast.Module) -> dict[str, str]:
     return aliases
 
 
-def _canonical(node: ast.expr, aliases: dict[str, str]) -> str | None:
+def canonical_name(node: ast.expr, aliases: dict[str, str]) -> str | None:
     """Return the canonical dotted name of an expression.
 
     Args:
@@ -132,7 +139,7 @@ def _canonical(node: ast.expr, aliases: dict[str, str]) -> str | None:
 
 
 def clock_and_random_violations(
-    root: Path, allowed_prefixes: Sequence[str] = ()
+    root: Path, allowed_prefixes: Sequence[str] = (), allowed_modules: Sequence[str] = ()
 ) -> list[Violation]:
     """Report every direct wall-clock or unseeded-random read under `root`.
 
@@ -140,6 +147,8 @@ def clock_and_random_violations(
         root: The tree to scan.
         allowed_prefixes: Root-relative prefixes the guard must exempt, so the
             harness's own seam is not reported as a violation.
+        allowed_modules: Root-relative module paths the guard must exempt exactly:
+            the clock seam reads the wall clock, and nothing else may.
 
     Returns:
         The violations, ordered by path and line.
@@ -147,15 +156,15 @@ def clock_and_random_violations(
     """
     violations: list[Violation] = []
 
-    for relpath, path in _scanned_files(root, allowed_prefixes):
+    for relpath, path in _scanned_files(root, allowed_prefixes, allowed_modules):
         module = ast.parse(path.read_text(encoding="utf-8"))
-        aliases = _import_aliases(module)
+        aliases = import_aliases(module)
 
         for node in ast.walk(module):
             if not isinstance(node, ast.Call):
                 continue
 
-            call = _canonical(node.func, aliases)
+            call = canonical_name(node.func, aliases)
 
             if call in FORBIDDEN_CALLS:
                 violations.append(Violation(relpath, node.lineno, call))
@@ -163,13 +172,17 @@ def clock_and_random_violations(
     return sorted(violations, key=lambda violation: (violation.relpath, violation.lineno))
 
 
-def synchronisation_sleeps(root: Path, allowed_prefixes: Sequence[str] = ()) -> list[Violation]:
+def synchronisation_sleeps(
+    root: Path, allowed_prefixes: Sequence[str] = (), allowed_modules: Sequence[str] = ()
+) -> list[Violation]:
     """Report every timed `asyncio.sleep`/`time.sleep` under `root`.
 
     Args:
         root: The tree to scan.
         allowed_prefixes: Root-relative prefixes the guard must exempt, so the
             harness's bounded wait helper is not reported as a violation.
+        allowed_modules: Root-relative module paths the guard must exempt exactly:
+            the clock seam is the one module whose sleep is the delay itself.
 
     Returns:
         The violations, ordered by path and line.
@@ -177,15 +190,15 @@ def synchronisation_sleeps(root: Path, allowed_prefixes: Sequence[str] = ()) -> 
     """
     violations: list[Violation] = []
 
-    for relpath, path in _scanned_files(root, allowed_prefixes):
+    for relpath, path in _scanned_files(root, allowed_prefixes, allowed_modules):
         module = ast.parse(path.read_text(encoding="utf-8"))
-        aliases = _import_aliases(module)
+        aliases = import_aliases(module)
 
         for node in ast.walk(module):
             if not isinstance(node, ast.Call):
                 continue
 
-            call = _canonical(node.func, aliases)
+            call = canonical_name(node.func, aliases)
 
             if call not in FORBIDDEN_SLEEPS:
                 continue

@@ -1,0 +1,139 @@
+"""The retry budget: the retryable set, the attempt count and the backoff.
+
+Contract: `docs/CONVENTIONS.md` §8.1 (each taxonomy code carries its
+``retryable`` flag) and §8 (cancellation is honoured and nothing is swallowed).
+
+``retry(operation, policy, ...)`` calls ``operation`` until it returns, and gives
+up on the budget or on a code the taxonomy marks non-retryable:
+
+- every failure is classified through ``runtime.errors.to_taxonomy``, so the
+  taxonomy decides and never the caller;
+- only a code whose ``retryable`` flag is ``True`` earns another attempt, and the
+  budget is ``policy.max_attempts`` attempts in total — never one more;
+- the delay after attempt *n* is ``base_delay_ms * multiplier ** (n - 1)`` plus
+  one draw from the injected generator, ``rng.uniform(-jitter_ms, +jitter_ms)``,
+  awaited through the injected clock, so a spec pins the exact sequence with no
+  real waiting;
+- ``asyncio.CancelledError`` is never caught: it propagates untouched on the
+  first attempt, and no delay is awaited after it;
+- the escaped exception is always the ``ClassifiedError`` carrying the taxonomy
+  code, with the raw failure as its ``__cause__``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from typing import TYPE_CHECKING, Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from openpic_worker.runtime.errors import ClassifiedError, safe_message, to_taxonomy
+
+if TYPE_CHECKING:
+    import random
+    from collections.abc import Awaitable, Callable
+
+    from openpic_worker.logging.port import Logger
+    from openpic_worker.runtime.clock import Clock
+
+__all__ = ["RetryPolicy", "retry"]
+
+#: The default growth of the delay per attempt.
+_DEFAULT_MULTIPLIER = 2.0
+
+
+class RetryPolicy(BaseModel):
+    """One retry budget: the attempt cap, the base delay and the jitter."""
+
+    model_config = ConfigDict(frozen=True)
+
+    max_attempts: int = Field(ge=1)
+    base_delay_ms: float = Field(gt=0)
+    multiplier: float = Field(default=_DEFAULT_MULTIPLIER, gt=0)
+    jitter_ms: float = Field(default=0.0, ge=0)
+
+    @model_validator(mode="after")
+    def _jitter_never_exceeds_the_base(self) -> Self:
+        """Refuse a jitter that could schedule a negative delay.
+
+        Returns:
+            The validated policy.
+
+        Raises:
+            ValueError: When ``jitter_ms`` is larger than ``base_delay_ms``.
+
+        """
+        if self.jitter_ms > self.base_delay_ms:
+            message = (
+                f"RetryPolicy needs jitter_ms <= base_delay_ms, got {self.jitter_ms} > "
+                f"{self.base_delay_ms}"
+            )
+            raise ValueError(message)
+        return self
+
+
+def _delay_ms(policy: RetryPolicy, attempt: int, rng: random.Random) -> float:
+    """Return the jittered exponential delay after a failed attempt.
+
+    Args:
+        policy: The budget the delay belongs to.
+        attempt: The 1-based attempt that just failed.
+        rng: The injected generator the jitter is drawn from.
+
+    Returns:
+        The delay in milliseconds: the exponential base plus one seeded draw.
+
+    """
+    exponential: float = policy.base_delay_ms * math.pow(policy.multiplier, float(attempt - 1))
+    delay: float = exponential + rng.uniform(-policy.jitter_ms, policy.jitter_ms)
+    return delay
+
+
+async def retry[Result](
+    operation: Callable[[], Awaitable[Result]],
+    policy: RetryPolicy,
+    *,
+    clock: Clock,
+    rng: random.Random,
+    logger: Logger,
+) -> Result:
+    """Run ``operation`` until it returns, within the policy's retry budget.
+
+    Determinism contract: the attempt count, the delay sequence and every logged
+    field are fixed by the injected clock and generator, so one seed replays a
+    failed batch value for value. Cancellation: ``CancelledError`` is never
+    classified and never retried — it propagates on the first attempt.
+
+    Args:
+        operation: The coroutine factory each attempt calls.
+        policy: The attempt cap, the base delay and the jitter.
+        clock: The clock the backoff delay is awaited through.
+        rng: The generator the jitter is drawn from.
+        logger: The port the scheduled retry and the exhaustion are logged on.
+
+    Returns:
+        The operation's value from the attempt that succeeded.
+
+    Raises:
+        ClassifiedError: When the budget is exhausted or the code is terminal,
+            carrying the taxonomy code and the raw failure as ``__cause__``.
+
+    """
+    attempt = 1
+    while True:
+        try:
+            return await operation()
+        except asyncio.CancelledError:
+            raise
+        except Exception as failure:
+            code = to_taxonomy(failure, logger=logger)
+            if code.retryable is not True:
+                raise ClassifiedError(code, safe_message(failure)) from failure
+            if attempt >= policy.max_attempts:
+                logger.log("warn", "runtime.retry.exhausted", attempt=attempt, code=code)
+                raise ClassifiedError(code, safe_message(failure)) from failure
+            delay_ms = _delay_ms(policy, attempt, rng)
+            logger.debug("runtime.retry.scheduled", attempt=attempt, code=code, delayMs=delay_ms)
+            await clock.sleep(delay_ms / 1000)
+        attempt += 1
