@@ -6,6 +6,14 @@ document mapping itself. The shape follows the schema's §15.3, §16.1, §16.3,
 §16.4, §17.2, §17.3, §17.5 and §20.4 documents as the driver returns them: a
 BSON ``_id`` where the schema stores one, camelCase keys, and aware UTC dates.
 
+The identifier types are the shipped control plane's, not a guess: its
+`tenantRepo` stamps ``tenantId`` as the **string** it was built with
+(`apps/web/src/server/repos/collection.ts`), while ``eventId``, ``profileId``,
+``imageId``, ``assetId`` and every other reference are ``ObjectId`` (for example
+`uploads/registration.ts` writes ``tenantId: tenantKey`` beside ``eventId``, a
+24-hex ``ObjectId``). A fixture that mixes the two makes a filter that matches
+nothing in production look correct in a test.
+
 Every builder takes ``**overrides`` so a spec changes one field and leaves the
 rest of a valid document intact. A builder returns a plain ``dict`` on purpose:
 it is the *wire* form the repository must decode, never a validated model.
@@ -13,6 +21,7 @@ it is the *wire* form the repository must decode, never a validated model.
 
 from __future__ import annotations
 
+import hashlib
 from datetime import UTC, datetime
 from typing import Any
 
@@ -55,14 +64,18 @@ SPACE_KEY = "arcface_r100_512"
 def hex_id(seed: str) -> str:
     """Return a deterministic 24-hex document id derived from ``seed``.
 
+    The first 12 bytes of the seed's SHA-256 digest are the ObjectId, so two
+    labels never collide on a shared prefix and no caller depends on the seed's
+    length. An empty seed is hashed like any other, so the answer is still fixed.
+
     Args:
-        seed: A short label; the first 12 bytes of its SHA-256 are used.
+        seed: A short label.
 
     Returns:
         A 24-character lowercase hexadecimal identifier.
 
     """
-    return str(ObjectId(seed.encode("utf-8").ljust(12, b"0")[:12])) if seed else str(ObjectId())
+    return hashlib.sha256(seed.encode("utf-8")).digest()[:12].hex()
 
 
 def _processing(status: str = "queued", **overrides: object) -> dict[str, Any]:
@@ -107,7 +120,7 @@ def build_event_image_document(**overrides: object) -> dict[str, Any]:
     """
     document: dict[str, Any] = {
         "_id": ObjectId(hex_id("event-image")),
-        "tenantId": ObjectId(TENANT_ID),
+        "tenantId": TENANT_ID,
         "eventId": ObjectId(EVENT_ID),
         "assetId": ObjectId(hex_id("asset")),
         "uploadedByUserId": None,
@@ -134,7 +147,7 @@ def build_selfie_document(**overrides: object) -> dict[str, Any]:
     """
     document: dict[str, Any] = {
         "_id": ObjectId(hex_id("selfie")),
-        "tenantId": ObjectId(TENANT_ID),
+        "tenantId": TENANT_ID,
         "eventId": ObjectId(EVENT_ID),
         "subject": {"kind": "anonymous", "attendeeSessionId": ObjectId(hex_id("session"))},
         "profileId": ObjectId(hex_id("profile")),
@@ -161,7 +174,7 @@ def build_attendee_event_profile_document(**overrides: object) -> dict[str, Any]
     """
     document: dict[str, Any] = {
         "_id": ObjectId(hex_id("profile")),
-        "tenantId": ObjectId(TENANT_ID),
+        "tenantId": TENANT_ID,
         "eventId": ObjectId(EVENT_ID),
         "subject": {"kind": "anonymous", "attendeeSessionId": ObjectId(hex_id("session"))},
         "status": "processing",
@@ -188,7 +201,7 @@ def build_media_asset_document(**overrides: object) -> dict[str, Any]:
 
     """
     document: dict[str, Any] = {
-        "tenantId": ObjectId(TENANT_ID),
+        "tenantId": TENANT_ID,
         "contentHash": CONTENT_HASH,
         "kind": "event_image",
         "storage": {"objectKey": "originals/ab/cd", "bytes": 1024, "contentType": "image/jpeg"},
@@ -212,7 +225,7 @@ def build_image_face_document(**overrides: object) -> dict[str, Any]:
     """
     document: dict[str, Any] = {
         "_id": ObjectId(hex_id("image-face")),
-        "tenantId": ObjectId(TENANT_ID),
+        "tenantId": TENANT_ID,
         "eventId": ObjectId(EVENT_ID),
         "imageId": ObjectId(hex_id("event-image")),
         "assetId": ObjectId(hex_id("asset")),
@@ -244,7 +257,7 @@ def build_face_match_document(**overrides: object) -> dict[str, Any]:
     """
     document: dict[str, Any] = {
         "_id": ObjectId(hex_id("face-match")),
-        "tenantId": ObjectId(TENANT_ID),
+        "tenantId": TENANT_ID,
         "eventId": ObjectId(EVENT_ID),
         "profileId": ObjectId(hex_id("profile")),
         "subject": {"kind": "anonymous", "attendeeSessionId": ObjectId(hex_id("session"))},

@@ -119,6 +119,11 @@ class FakeUpdateResult:
     The driver returns an object, never a bare ``int``: a repository that reads
     ``matched_count`` off a plain number would pass against a fake and fail
     against MongoDB, so the fake answers with the driver's own shape.
+
+    ``upserted_id`` is always ``None`` here, because the fake never inserts: the
+    zero-match branch of an upsert is therefore ``False``, which is the half of
+    U11 that a seeded collection cannot express. A real insert reports an
+    ``upserted_id`` and the same rule answers ``True`` (I1 and I3).
     """
 
     matched_count: int

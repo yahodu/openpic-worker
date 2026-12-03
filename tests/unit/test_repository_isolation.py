@@ -550,7 +550,7 @@ class TestAMismatchedDocumentIsAbsent:
         """
         environment.database.seed(
             EVENT_IMAGES,
-            _document_for(EVENT_IMAGES) | {"tenantId": ObjectId(OTHER_TENANT_ID)},
+            _document_for(EVENT_IMAGES) | {"tenantId": OTHER_TENANT_ID},
         )
         tenant, _ = _handles(environment)
 
@@ -766,9 +766,12 @@ class TestTheWriteSurfaceIsClosed:
 class TestAZeroMatchWriteBranches:
     """U11 — a write that matched no stored document answers ``False``; it never raises.
 
-    The value is ``matched_count > 0``, the driver's own branch: an upsert that
-    inserts a new row answers ``False`` because no stored row was updated, and the
-    caller never has to catch a zero-match outcome.
+    The value is ``matched_count > 0 or upserted_id is not None``, the driver's own
+    branch: a plain update that matched nothing answers ``False``, while an upsert
+    that inserted a new row answers ``True`` because the driver reports its
+    ``upserted_id``. The caller never has to catch a zero-match outcome, and it can
+    still tell an insert from a matched update if it wants to. The fake reports no
+    ``upserted_id``, so the empty-collection branch below is the ``False`` one.
     """
 
     @pytest.mark.parametrize(
