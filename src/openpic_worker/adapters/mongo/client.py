@@ -40,8 +40,9 @@ MONGO_APP_NAME = "openpic-worker"
 #: How long a server selection may block before the call fails: 5 seconds.
 SERVER_SELECTION_TIMEOUT_MS = 5_000
 
-#: The write concern every repository shares: an acknowledged primary write.
-WRITE_CONCERN = 1
+#: The write concern every repository shares: acknowledged by a majority of the
+#: replica set, so a lease a worker believes it holds survives a primary failover.
+WRITE_CONCERN = "majority"
 
 
 def create_client(settings: Settings) -> AsyncMongoClient[dict[str, object]]:
