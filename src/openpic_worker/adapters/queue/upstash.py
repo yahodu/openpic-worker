@@ -35,6 +35,7 @@ is not honoured here. The memory adapter does honour it.
 from __future__ import annotations
 
 import hashlib
+import secrets
 from itertools import count
 from typing import TYPE_CHECKING
 
@@ -126,6 +127,8 @@ class UpstashQueue:
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
         self._handles = count(1)
+        #: A random per-instance component, so two adapters never mint one handle.
+        self._handle_prefix = f"{_PROVIDER}:{secrets.token_hex(8)}"
         #: The handles this instance minted, so ``ack`` and ``nack`` can retire
         #: them. Per instance, so two adapters in one process own their own.
         self._claims: dict[str, tuple[ClaimedMessage, str]] = {}
@@ -387,7 +390,7 @@ class UpstashQueue:
             The claim carrying the handle the caller stamps into ``queueRef``.
 
         """
-        handle = f"{self.provider}:{next(self._handles)}"
+        handle = f"{self._handle_prefix}:{next(self._handles)}"
         message = ClaimedMessage(envelope=envelope, message_id=handle, queue_key=queue_key)
         self._claims[handle] = (message, payload)
         return message
