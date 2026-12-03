@@ -10,6 +10,16 @@ what several specs test (a missing field, an unknown enum, a key the contract
 forbids). ``_wire`` therefore dumps the validated model to its wire spelling and
 then lets the caller replace or add wire keys — which is how an illegal value
 reaches the validator under test without this module ever writing a mapping.
+
+The dump has two documented projections, and the difference is the *row*, not the
+message. A control-plane payload omits a key it does not carry, because the
+contract's failed-item sample is ``{kind, id, outcome, error}`` (contract §10.3.2).
+A stored MongoDB document carries the columns it knows are absent, and those are
+``null`` — "null means known absent" (conventions §4), and schema §18.2 shows
+``leaseExpiresAt: null`` — so ``_wire`` takes them per row in ``null_columns``. A
+``subject`` member is the documented exception: it is spelled ``userId?`` /
+``attendeeSessionId?`` (schema §15.3) and the claim operation ``$unset``s the one
+the row does not hold, so it stays absent.
 """
 
 from __future__ import annotations
@@ -91,6 +101,18 @@ RECOGNITION_MODEL = "insightface_antelopev2"
 #: The attempt budget a generated processing state carries here (schema §18.2).
 MAX_ATTEMPTS = 5
 
+#: The ``processing`` columns a stored row carries as ``null`` when the value is
+#: known absent. Schema §18.2 spells each of them ``null`` in its sample, so the
+#: row a worker reads has the column even before a claim fills it in.
+PROCESSING_NULL_COLUMNS: tuple[str, ...] = (
+    "leaseExpiresAt",
+    "workerId",
+    "startedAt",
+    "finishedAt",
+    "durationMs",
+    "lastError",
+)
+
 #: The ten envelope fields §10.4 lists, spelled as the control plane sends them.
 ENVELOPE_CONTRACT_FIELDS: tuple[str, ...] = (
     "v",
@@ -106,24 +128,41 @@ ENVELOPE_CONTRACT_FIELDS: tuple[str, ...] = (
 )
 
 
-def _wire(model: BaseModel, overrides: Mapping[str, object]) -> dict[str, object]:
+def _wire(
+    model: BaseModel,
+    overrides: Mapping[str, object],
+    *,
+    null_columns: tuple[str, ...] = (),
+) -> dict[str, object]:
     """Dump a validated model to its wire mapping and apply the caller's overrides.
 
-    An optional field the document does not carry is omitted, not written as
-    ``null``: the contract's failed-item sample is ``{kind, id, outcome, error}``
-    (contract §10.3.2), and ``model_validate`` restores the documented default for
-    an absent field. A padded key set would satisfy an absence assertion for the
-    wrong reason.
+    An optional field a message or a document does not carry is omitted, not
+    written as ``null``, so a padded key set cannot satisfy an absence assertion
+    for the wrong reason: the contract's failed-item sample is ``{kind, id,
+    outcome, error}`` (contract §10.3.2), and a ``subject`` member is spelled
+    ``userId?`` / ``attendeeSessionId?`` (schema §15.3), with the claim operation
+    ``$unset``-ting the one it does not hold.
+
+    A stored MongoDB document also carries the columns it knows are absent, and
+    those are ``null``: "null means known absent" (conventions §4), and schema
+    §18.2 spells it ``leaseExpiresAt: null``. ``null_columns`` names them per row
+    — the empty default is the control-plane payload, where no column is padded.
+    ``setdefault`` only fills a column the dump omitted, so a value a caller set
+    is never overwritten.
 
     Args:
         model: The factory-built, already validated model.
         overrides: Wire keys that replace or extend the dumped mapping.
+        null_columns: Wire names of the columns this row carries as ``null`` when
+            the value is known absent — the shape of a stored document.
 
     Returns:
-        The raw mapping a validator would receive from the control plane.
+        The raw mapping a validator, or a read model, would receive.
 
     """
     document = cast("dict[str, object]", model.model_dump(mode="json", exclude_none=True))
+    for column in null_columns:
+        document.setdefault(column, None)
     document.update(overrides)
     return document
 
@@ -200,7 +239,7 @@ def processing_fields(**overrides: object) -> dict[str, object]:
         The raw ``processing`` mapping.
 
     """
-    return _wire(_processing(), overrides)
+    return _wire(_processing(), overrides, null_columns=PROCESSING_NULL_COLUMNS)
 
 
 def event_image_fields(**overrides: object) -> dict[str, object]:
@@ -226,7 +265,11 @@ def event_image_fields(**overrides: object) -> dict[str, object]:
         created_at=FIXTURE_INSTANT,
         deleted_at=None,
     )
-    return _wire(image, overrides)
+    return _wire(
+        image,
+        {"processing": processing_fields(), **overrides},
+        null_columns=("deletedAt",),
+    )
 
 
 def selfie_fields(**overrides: object) -> dict[str, object]:
@@ -252,7 +295,10 @@ def selfie_fields(**overrides: object) -> dict[str, object]:
         is_active=True,
         created_at=FIXTURE_INSTANT,
     )
-    return _wire(selfie, overrides)
+    return _wire(
+        selfie,
+        {"processing": processing_fields(priority="high"), **overrides},
+    )
 
 
 def profile_fields(**overrides: object) -> dict[str, object]:
@@ -279,7 +325,11 @@ def profile_fields(**overrides: object) -> dict[str, object]:
         created_at=FIXTURE_INSTANT,
         updated_at=FIXTURE_INSTANT,
     )
-    return _wire(profile, overrides)
+    return _wire(
+        profile,
+        overrides,
+        null_columns=("firstMatchNotifiedAt", "claimedAt"),
+    )
 
 
 def media_asset_fields(**overrides: object) -> dict[str, object]:
@@ -331,7 +381,7 @@ def face_model_fields(**overrides: object) -> dict[str, object]:
         activated_at=FIXTURE_INSTANT,
         retired_at=None,
     )
-    return _wire(model, overrides)
+    return _wire(model, overrides, null_columns=("retiredAt",))
 
 
 def platform_settings_fields(**overrides: object) -> dict[str, object]:
