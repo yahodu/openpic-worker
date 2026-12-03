@@ -996,6 +996,25 @@ class TestReservationReading:
             "nobody reserved, never let a real reservation hide behind prose"
         )
 
+    def test_a_four_cell_prose_line_is_a_ledger_row(self) -> None:
+        """A four-cell prose line under ``## Ledger`` is read as a ledger row."""
+        row = "`ADR-0004` | see the note below | prose | prose"
+
+        assert _ledger_rows(_ledger_document(row)) == [
+            ("ADR-0004", "see the note below", "prose")
+        ], (
+            "a paragraph carrying three separators is read as a ledger row: this "
+            "is the fail-closed direction, where a false row can only make the "
+            "ledger guard complain about a record that does not exist, never let a "
+            "real record hide behind prose"
+        )
+
+        assert _ledger_rows(_ledger_document("`ADR-0004` | see the note below")) == [], (
+            "a two-cell piped prose line is a reservation row, not a ledger row: "
+            f"the ledger reader keeps only LEDGER_ROW_CELLS ({LEDGER_ROW_CELLS}) "
+            "cells, so this pins the width filter rather than `_cells`"
+        )
+
 
 def _record_text() -> str:
     """Return the consumed record's text, failing when it is absent.
@@ -1060,10 +1079,14 @@ def _cells(line: str) -> list[str]:
 
     The floor is deliberately loose, and the direction it is loose in fails closed:
     a prose line that carries a pipe is read as a row, so a paragraph such as
-    ``` `ADR-0004` | see the note below ``` counts as a reservation or a ledger
-    row. That can only make the guard complain about a number nobody reserved,
-    never hide a reservation or a ledger row behind prose — so the shape is pinned
-    by ``test_a_prose_line_with_a_pipe_is_read_as_a_row`` rather than narrowed.
+    ``` `ADR-0004` | see the note below ``` counts as a reservation row at two
+    cells. The ledger half carries its width: ``_ledger_rows`` keeps only
+    ``LEDGER_ROW_CELLS`` (four) cells, so that same two-cell paragraph is not a
+    ledger row, while a four-cell prose line is. That can only make the guard
+    complain about a number nobody reserved, never hide a reservation or a ledger
+    row behind prose — so the shape is pinned by
+    ``test_a_prose_line_with_a_pipe_is_read_as_a_row`` and the width by
+    ``test_a_four_cell_prose_line_is_a_ledger_row`` rather than narrowed.
 
     Args:
         line: One line of a pipe table.
@@ -1113,6 +1136,23 @@ def _reservation_document(*rows: str) -> str:
     """
     header = ("| ADR | Reserved for | Owner |", "| --- | ------------ | ----- |")
     return "\n".join(("## Reserved numbers", "", *header, *rows, ""))
+
+
+def _ledger_document(*rows: str) -> str:
+    """Return a ``## Ledger`` section holding the given table rows.
+
+    Args:
+        *rows: The table rows to place under the header and separator.
+
+    Returns:
+        The markdown the ledger reader sees.
+
+    """
+    header = (
+        "| ADR | Title | Status | Date |",
+        "| --- | ----- | ------ | ---- |",
+    )
+    return "\n".join(("## Ledger", "", *header, *rows, ""))
 
 
 def _reserved_numbers(document: str) -> set[str]:
