@@ -94,7 +94,8 @@ class ObjectStore(Protocol):
             **kwargs: The request, naming the bucket and the keys to delete.
 
         Returns:
-            The driver's delete response, ignored by the caller.
+            The delete response, whose per-key ``Errors`` array the reset reads: S3 and
+            MinIO report a failed key inside an HTTP 200, never as a raised exception.
 
         """
         ...
@@ -175,6 +176,11 @@ def truncate_buckets(store: ObjectStore, buckets: Sequence[str]) -> list[str]:
         and `NextContinuationToken` is followed to the end: memory holds one page,
         never the bucket.
 
+    Raises:
+        RuntimeError: When a delete answers 200 with a non-empty per-key ``Errors``
+            array. The bucket is not emptied, so a reset that returned would report
+            a clean store while the objects are still there.
+
     """
     emptied: list[str] = []
 
@@ -192,10 +198,22 @@ def truncate_buckets(store: ObjectStore, buckets: Sequence[str]) -> list[str]:
             keys = [str(entry["Key"]) for entry in contents]
 
             if keys:
-                store.delete_objects(
-                    Bucket=bucket,
-                    Delete={"Objects": [{"Key": key} for key in keys], "Quiet": True},
+                response = cast(
+                    "Mapping[str, object]",
+                    store.delete_objects(
+                        Bucket=bucket,
+                        Delete={"Objects": [{"Key": key} for key in keys], "Quiet": True},
+                    ),
                 )
+                errors = cast("Sequence[Mapping[str, object]]", response.get("Errors") or ())
+
+                if errors:
+                    failed = ", ".join(str(entry.get("Key")) for entry in errors[:5])
+                    message = (
+                        f"the reset could not empty bucket {bucket!r}: the store refused "
+                        f"{len(errors)} key(s) inside a 200, first {failed}"
+                    )
+                    raise RuntimeError(message)
 
             continuation = page.get("NextContinuationToken")
             token = str(continuation) if continuation is not None else None
