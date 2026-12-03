@@ -15,7 +15,9 @@ decides *how* the queue and the store are emptied is therefore a pure rule in
   flush; either spelling the shim documents (``FLUSHDB``/``FLUSHALL``) satisfies it.
 - ``truncate_buckets(store, buckets)`` — every object of every bucket deleted, with
   the continuation followed: ``list_objects_v2`` answers at most 1000 keys per page,
-  so a reset that reads one page leaves the rest of the volume behind.
+  so a reset that reads one page leaves the rest of the volume behind. A delete the
+  store answers with a per-key ``Errors`` array inside an HTTP 200 is a *failed*
+  reset, not an empty bucket: the response is the only place S3 and MinIO report it.
 - the two call sites in ``tests/integration/conftest.py`` — a helper the fixtures
   import but never call closes nothing, and the behaviour pins are the ones a
   developer without docker never runs.
@@ -29,7 +31,7 @@ would stop the rest of the module from running.
 from __future__ import annotations
 
 import ast
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, override
 
 import pytest
 from fixtures import services
@@ -152,6 +154,35 @@ class _FakeBucketStore:
         return {}
 
 
+class _FailingDeleteStore(_FakeBucketStore):
+    """A store whose per-key delete failed inside an HTTP 200 response.
+
+    S3 and MinIO answer 200 for the request as a whole and report each key they
+    could not delete in an ``Errors`` array, so a client that only reacts to a
+    raised exception reads a partially emptied bucket as clean.
+    """
+
+    @override
+    def delete_objects(self, **kwargs: object) -> dict[str, object]:
+        """Report every requested key as failed, as a store with an outage does.
+
+        Args:
+            **kwargs: The request, holding ``Bucket`` and the ``Delete`` body with one
+                ``{"Key": ...}`` per object.
+
+        Returns:
+            The 200 body of a delete that removed nothing.
+
+        """
+        request = cast("DeleteRequest", kwargs["Delete"])
+
+        return {
+            "Errors": [
+                {"Key": entry["Key"], "Code": "InternalError"} for entry in request["Objects"]
+            ]
+        }
+
+
 def _helper(name: str) -> Callable[..., object]:
     """Return one reset helper the fixtures module must expose.
 
@@ -172,6 +203,24 @@ def _helper(name: str) -> Callable[..., object]:
     )
 
     return cast("Callable[..., object]", helper)
+
+
+def _reset_failure(call: Callable[[], object]) -> RuntimeError | None:
+    """Run one reset and return the ``RuntimeError`` it raised, if any.
+
+    Args:
+        call: The reset invocation under test.
+
+    Returns:
+        The raised exception, or ``None`` when the call returned instead of failing.
+
+    """
+    try:
+        call()
+    except RuntimeError as error:
+        return error
+
+    return None
 
 
 def _integration_conftest(repo_root: Path) -> str:
@@ -267,6 +316,33 @@ class TestStorageResetHelper:
             "the reset must follow NextContinuationToken: list_objects_v2 answers at most "
             "1000 keys per page, so a reset that reads one page leaves the rest of the "
             f"volume behind, still held {store.objects['originals']}"
+        )
+
+    def test_a_per_key_delete_error_fails_the_reset(self) -> None:
+        """A 200 response carrying ``Errors`` is a failed reset, not a clean bucket.
+
+        S3 and MinIO do not raise for a delete they could not apply: they answer
+        the request as a whole with 200 and name each failed key in ``Errors``. A
+        helper that discards the response reports the bucket as emptied while the
+        object is still there, which is the accumulation the reset exists to stop.
+        """
+        store = _FailingDeleteStore({"originals": ["a.bin"], "thumbnails": []})
+
+        failure = _reset_failure(lambda: _helper("truncate_buckets")(store, ("originals",)))
+
+        assert failure is not None, (
+            "a per-key Errors array inside a 200 is a failed delete, so truncate_buckets must "
+            "raise RuntimeError (or a subclass) naming the bucket or the failed key instead of "
+            "reporting the bucket as emptied; it returned, and the bucket still holds "
+            f"{store.objects['originals']}"
+        )
+
+        message = str(failure)
+
+        assert "originals" in message or "a.bin" in message, (
+            "the failure must name the bucket or the key it could not delete, or the next "
+            "reader cannot tell which residue broke the isolation promise; got "
+            f"{message!r}"
         )
 
 
