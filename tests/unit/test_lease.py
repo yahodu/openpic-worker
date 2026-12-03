@@ -31,6 +31,9 @@ pins is:
   swallows the cancellation and writes anyway is refused by name
   (``ResultWriteAfterLeaseLostError``), so "zero writes after the flag" cannot pass
   because the write path was unreachable;
+- the loop renews again on **every** interval — two intervals produce two renewal
+  writes — and a zero-match renewal inside the loop escapes as ``LeaseLostError``
+  instead of being logged and waited over;
 - the renewal task never outlives its item: it stops on its ``stop`` event, a
   cancellation propagates unchanged, and no task is left behind;
 - no lease length and no attempt ceiling is a literal, and neither module reads
@@ -45,12 +48,13 @@ from __future__ import annotations
 import ast
 import asyncio
 import re
+from contextlib import suppress
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import pytest
 from bson import ObjectId
-from fakes.clock import BlockingClock, RecordingClock
+from fakes.clock import BlockingClock, RecordingClock, SteppingClock
 from fakes.lease_probe import ResultWriteAfterLeaseLostError, WriteSpy
 from fixtures.claim_builders import (
     INSTANT,
@@ -325,6 +329,76 @@ class TestTheRenewalCadence:
         await asyncio.wait_for(renewal, timeout=ABANDON_TIME_LIMIT_SECONDS)
         assert renewal.done() and not renewal.cancelled()
 
+    async def test_the_loop_renews_again_on_the_next_interval(
+        self, environment: ClaimEnvironment
+    ) -> None:
+        """Two intervals produce two renewal writes: a long item stays leased.
+
+        A loop that renews once and then only waits is indistinguishable from a
+        correct one when the item stops at its first wait. That is the failure this
+        row exists for: the lease expires mid-item, the sweep reclaims the row, and
+        the worker goes on to write results it no longer owns.
+
+        Args:
+            environment: The item under test.
+
+        """
+        seed_document(environment)
+        clock = SteppingClock(INSTANT)
+        guard = guard_for(environment, clock=clock)
+        stop = asyncio.Event()
+        interval = LEASE_MINUTES * 60 / 3
+        collection = collection_for(environment.envelope.kind)
+        calls = environment.database.collections[collection].calls
+
+        renewal = asyncio.create_task(guard.run(stop=stop))
+        after_first = -1
+        after_second = -1
+        try:
+            await asyncio.wait_for(clock.wait_for_wait(1), timeout=ABANDON_TIME_LIMIT_SECONDS)
+            clock.release(1)
+            await asyncio.wait_for(clock.wait_for_wait(2), timeout=ABANDON_TIME_LIMIT_SECONDS)
+            after_first = len(calls)
+            clock.release(2)
+            await asyncio.wait_for(clock.wait_for_wait(3), timeout=ABANDON_TIME_LIMIT_SECONDS)
+            after_second = len(calls)
+        except TimeoutError:
+            renewal.cancel()
+            with suppress(asyncio.CancelledError):
+                await renewal
+            pytest.fail(
+                "the renewal loop never reached its next interval, so a long item loses its "
+                "lease part-way through: the sweep would reclaim a live row and this worker "
+                f"would then write results it no longer owns; delays seen: {clock.sleeps}"
+            )
+
+        stop.set()
+        clock.release(3)
+        try:
+            await asyncio.wait_for(renewal, timeout=ABANDON_TIME_LIMIT_SECONDS)
+        except TimeoutError:
+            renewal.cancel()
+            with suppress(asyncio.CancelledError):
+                await renewal
+            pytest.fail(
+                "the renewal loop ignored its item's stop signal, so the task would outlive "
+                f"the item; delays seen: {clock.sleeps}"
+            )
+
+        assert after_first == 1, (
+            "one interval is one renewal: after the first wait the row must carry exactly one "
+            f"renewal write, got {after_first}"
+        )
+        assert after_second == 2, (
+            "the lease must be extended again on the second interval; after two intervals the "
+            f"row carries {after_second} renewal write(s) — a single renewal lets the lease "
+            "expire while the item is still processing"
+        )
+        assert clock.sleeps == [interval, interval, interval], (
+            f"every wait is one third of the lease, got {clock.sleeps}"
+        )
+        assert renewal.done() and not renewal.cancelled()
+
 
 class TestALostLeaseAbandonsTheItem:
     """U6 — the correctness gate: a lost lease cancels the item before any write."""
@@ -365,6 +439,69 @@ class TestALostLeaseAbandonsTheItem:
         assert operations == ["update_one"], (
             f"the loss writes nothing beyond the failed renewal, got {operations}"
         )
+
+    async def test_a_zero_match_renewal_escapes_the_loop_as_the_loss(
+        self, environment: ClaimEnvironment
+    ) -> None:
+        """Inside the loop, a reclaimed row ends the item as ``LeaseLostError``.
+
+        The row is absent, so the first renewal after one interval matches nothing.
+        A loop that logs the loss and goes back to waiting leaves the item running
+        with no lease behind it — the exact duplicate-face window this card closes.
+        The loss must leave the loop as an exception, which is what cancels the
+        item's task group.
+
+        Args:
+            environment: The item under test.
+
+        """
+        clock = SteppingClock(INSTANT)
+        guard = guard_for(environment, clock=clock)
+        stop = asyncio.Event()
+
+        renewal = asyncio.create_task(guard.run(stop=stop))
+        try:
+            await asyncio.wait_for(clock.wait_for_wait(1), timeout=ABANDON_TIME_LIMIT_SECONDS)
+            clock.release(1)
+        except TimeoutError:
+            renewal.cancel()
+            with suppress(asyncio.CancelledError):
+                await renewal
+            pytest.fail(
+                "the renewal loop never reached its first wait, so the loss below was never "
+                f"exercised; delays seen: {clock.sleeps}"
+            )
+
+        failure: LeaseLostError | None = None
+        try:
+            await asyncio.wait_for(renewal, timeout=ABANDON_TIME_LIMIT_SECONDS)
+        except TimeoutError:
+            renewal.cancel()
+            with suppress(asyncio.CancelledError):
+                await renewal
+            pytest.fail(
+                "the renewal loop swallowed the lost lease and kept waiting: a zero-match "
+                "renewal must escape as LeaseLostError so the item's task group is cancelled; "
+                f"after the delays {clock.sleeps} the guard still reports lost={guard.lost}"
+            )
+        except LeaseLostError as raised:
+            failure = raised
+
+        assert failure is not None, (
+            "the renewal loop returned instead of abandoning the item: a zero-match renewal "
+            "must escape as LeaseLostError, because the sweep owns the row from that instant"
+        )
+        assert failure.item_id == environment.envelope.id
+        assert failure.code is ErrorCode.lease_lost
+        assert guard.lost is True, "the loop's loss must leave the lease-lost flag set"
+        assert clock.sleeps == [LEASE_MINUTES * 60 / 3], (
+            f"the loop stops at the loss rather than waiting again, got the delays {clock.sleeps}"
+        )
+        assert [record.event for record in environment.sink.records] == ["pipeline.lease_lost"], (
+            "the loss is one warn line and nothing else, got "
+            f"{[record.event for record in environment.sink.records]}"
+        )
+        assert renewal.done() and not renewal.cancelled()
 
     async def test_the_lost_lease_stops_the_item_before_its_result_write(
         self, environment: ClaimEnvironment
@@ -431,18 +568,22 @@ class TestALostLeaseAbandonsTheItem:
         assert work_cancelled.is_set(), "the item's in-flight work must be cancelled"
         assert guard.lost is True, "the abandonment must leave the lease-lost flag set"
 
-    async def test_a_swallowed_cancellation_that_writes_is_refused_by_name(
+    async def test_the_probe_refuses_the_write_of_an_arm_that_honours_the_flag(
         self, environment: ClaimEnvironment
     ) -> None:
-        """Calibration: the duplicate-face arm is refused, and the refusal is named.
+        """Calibration of the probe, not of the abandonment.
 
-        The arm below is the regression itself — it swallows the cancellation the
-        guard delivered and writes its result anyway. The probe refuses that write
-        with ``a result write arrived after the lease was lost: face-upsert``, and
-        the group carries the refusal, which is exactly what the
-        ``subgroup(ResultWriteAfterLeaseLostError) is None`` assertion above
-        rejects. Without this row, "zero writes after the flag" could pass because
-        the write path was unreachable.
+        This row makes no claim about whether a loss cancels the item's group — the
+        row above is that assertion, and it is the one that fails when a guard logs
+        and flags a loss without abandoning the item. Its one job is to prove that
+        the refusal which ``subgroup(ResultWriteAfterLeaseLostError) is None`` above
+        would surface really exists, with the exact message, so "zero writes" can
+        never pass because the probe was silent. The arm below is the duplicate-face
+        path itself: it reads the flag the guard set and then writes.
+
+        Its only dependence is stated, not hidden behind a timeout: a zero-match
+        ``renew_once`` sets ``lost`` and raises, which is pinned by the row above
+        it. The arm then writes anyway, and the probe must refuse that write.
 
         Args:
             environment: The item under test.
@@ -450,49 +591,25 @@ class TestALostLeaseAbandonsTheItem:
         """
         guard = guard_for(environment)
         spy = WriteSpy()
-        swallowed = asyncio.Event()
 
-        async def swallow_then_write() -> None:
-            """Swallow the loss, then write as if the lease still held."""
-            try:
-                await asyncio.Event().wait()
-            except asyncio.CancelledError:
-                swallowed.set()
+        with pytest.raises(LeaseLostError):
+            await guard.renew_once()
+
+        async def honour_the_flag_then_write() -> None:
+            """Do what a real arm does after its cancellation, then write anyway."""
             if guard.lost:
                 spy.lease_lost()
             await spy.write(WRITE_LABEL)
 
-        async def item() -> None:
-            """Run the regression beside the renewal the guard owns."""
-            async with asyncio.TaskGroup() as group:
-                group.create_task(guard.renew_once())
-                group.create_task(swallow_then_write())
+        with pytest.raises(ResultWriteAfterLeaseLostError) as caught:
+            await honour_the_flag_then_write()
 
-        group_error: BaseExceptionGroup[BaseException] | None = None
-        try:
-            await asyncio.wait_for(item(), timeout=ABANDON_TIME_LIMIT_SECONDS)
-        except TimeoutError:
-            pytest.fail(
-                "the lost lease never reached the item, so this row cannot tell a swallowed "
-                "cancellation from a stopped one"
-            )
-        except BaseExceptionGroup as raised:
-            group_error = raised
-
-        assert swallowed.is_set(), "the arm must have swallowed the guard's cancellation"
-        assert group_error is not None, (
-            "a write after a lost lease must never pass silently: the group carries the loss "
-            "and the probe's refusal"
+        assert caught.value.label == WRITE_LABEL
+        expected = "a result write arrived after the lease was lost: face-upsert"
+        assert str(caught.value) == expected, (
+            "the refusal names the write, so a duplicate-face regression reports itself; got "
+            f"{str(caught.value)!r}"
         )
-        refusal = group_error.subgroup(ResultWriteAfterLeaseLostError)
-        assert refusal is not None, (
-            "the probe must refuse a result write that arrives after the lease was lost, with "
-            f"'a result write arrived after the lease was lost: {WRITE_LABEL}'; got the writes "
-            f"{spy.writes!r} in {group_error.exceptions!r}"
-        )
-        assert [str(error) for error in refusal.exceptions] == [
-            "a result write arrived after the lease was lost: face-upsert"
-        ], f"the refusal names the write, got {refusal.exceptions!r}"
         assert spy.writes == [], (
             "the refused write is never recorded, so a bare list would have hidden it"
         )

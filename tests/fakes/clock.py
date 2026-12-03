@@ -10,9 +10,12 @@ measured with:
   is opened by ``advance`` rather than by waiting;
 - ``BlockingClock`` parks its caller inside ``sleep`` until the spec releases it,
   which is how a cancellation spec observes the loop while it waits instead of
-  racing a loop that never yields.
+  racing a loop that never yields;
+- ``SteppingClock`` numbers every wait, so a spec can drive a renewal loop through
+  interval after interval — ``wait_for_wait(2)`` then ``release(2)`` — instead of
+  holding the loop at its first wait, which is all a single gate can do.
 
-Neither double is a mock: both have behaviour, and neither records a call the
+None of the doubles is a mock: each has behaviour, and none records a call the
 spec has to re-assert.
 """
 
@@ -21,7 +24,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta
 
-__all__ = ["BlockingClock", "RecordingClock"]
+__all__ = ["BlockingClock", "RecordingClock", "SteppingClock"]
 
 
 class RecordingClock:
@@ -143,3 +146,83 @@ class BlockingClock:
         self.sleeps.append(seconds)
         self.entered.set()
         await self.release.wait()
+
+
+class SteppingClock:
+    """A clock whose every ``sleep`` is its own gate, opened by interval number.
+
+    ``BlockingClock`` holds a renewal loop at its *first* wait and nothing else, so
+    a spec cannot see whether the loop renews again on the next interval: a loop
+    that renews once and then only waits looks identical to a correct one at the
+    moment the item stops. This double numbers the waits instead. ``wait_for_wait``
+    returns once the loop has asked for a delay, ``release`` opens that delay, and
+    ``sleeps`` is the ordered list of delays the loop asked for — so "renewed
+    twice" is a measured property rather than a race with a real delay.
+
+    ``now`` is constant and ``monotonic`` is zero: this double exists for cadence,
+    and the lease *instant* comes from the handle's own clock.
+    """
+
+    def __init__(self, start: datetime) -> None:
+        """Build a clock parked at ``start`` with no wait recorded.
+
+        Args:
+            start: The aware instant ``now`` answers; it never moves.
+
+        """
+        self._instant = start
+        #: Every delay the loop asked for, in the order it asked.
+        self.sleeps: list[float] = []
+        self._gates: list[asyncio.Event] = []
+        self._arrived = asyncio.Condition()
+
+    def now(self) -> datetime:
+        """Return the constant instant.
+
+        Returns:
+            The instant the clock was built with.
+
+        """
+        return self._instant
+
+    def monotonic(self) -> float:
+        """Return a constant monotonic reading.
+
+        Returns:
+            Zero, so this double never decides anything by elapsed time.
+
+        """
+        return 0.0
+
+    async def sleep(self, seconds: float) -> None:
+        """Record the delay, publish it, then park until this gate is opened.
+
+        Args:
+            seconds: The delay the caller asked for.
+
+        """
+        gate = asyncio.Event()
+        async with self._arrived:
+            self.sleeps.append(seconds)
+            self._gates.append(gate)
+            self._arrived.notify_all()
+        await gate.wait()
+
+    async def wait_for_wait(self, count: int) -> None:
+        """Return once the caller has asked for at least ``count`` delays.
+
+        Args:
+            count: The 1-based number of the wait the spec is waiting for.
+
+        """
+        async with self._arrived:
+            await self._arrived.wait_for(lambda: len(self.sleeps) >= count)
+
+    def release(self, count: int) -> None:
+        """Open the ``count``-th delay, so the caller resumes past it.
+
+        Args:
+            count: The 1-based number of the wait to open; it must have started.
+
+        """
+        self._gates[count - 1].set()
