@@ -19,6 +19,17 @@ so escaped the validator rule entirely. Inside a **test module**, a mapping
 written at the call site is caught whether it is an inline literal or a literal
 bound to a name first, and whether the validator receives it directly or through a
 module-local helper that returns it.
+
+The library rule is scoped to a mapping *destined for a validator*, not to every
+mapping a non-test module returns. A function that declares a name -> string
+lookup table (``dict[str, str]``, ``Mapping[str, str]``) is plumbing for the test
+environment — the import-alias index of a harness guard, the compose stack's
+credentials — and no contract document can be honestly typed that way, because
+every model in ``openpic_worker.contracts`` mixes an identifier, an int, a bool or
+a nested object into its fields (conventions §4 forbids an open ``dict[str, Any]``
+for the same reason). Everything else stays in scope: a ``dict``, a
+``dict[str, object]``, a ``dict[str, Any]`` and an unannotated mapping are all
+reported, so silence is never mistaken for cleanliness.
 """
 
 from __future__ import annotations
@@ -82,6 +93,13 @@ TEST_MODULE_PREFIX = "test_"
 #: The decorator that marks a pytest fixture, which injects the test environment
 #: and never a contract document.
 PYTEST_FIXTURE = "fixture"
+
+#: The spellings a mapping annotation can start with, bare or subscripted.
+MAPPING_ANNOTATIONS = frozenset({"dict", "Dict", "Mapping", "MutableMapping"})
+
+#: The one value type a lookup table declares. A name -> string table carries no
+#: typed contract field, so it is not a document a validator reads.
+STRING_TYPE = "str"
 
 
 def _modules(root: Path) -> tuple[Path, ...]:
@@ -331,15 +349,69 @@ def _is_pytest_fixture_reference(decorator: ast.expr) -> bool:
     return isinstance(target, ast.Name) and target.id == PYTEST_FIXTURE
 
 
+def _annotation_name(node: ast.expr | None) -> str | None:
+    """Return the plain name an annotation node spells.
+
+    Args:
+        node: One element of a subscript annotation.
+
+    Returns:
+        ``str`` for ``str`` and for ``builtins.str``, or ``None`` for another shape.
+
+    """
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
+
+
+def _is_a_string_table(function: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Return whether a function declares a name -> string lookup table.
+
+    The declaration is what is judged, not the body: a lookup table is plumbing the
+    test environment reads, and its two type arguments say so. A function with no
+    annotation, a bare ``dict`` or any other value type stays in scope, so the guard
+    errs towards reporting rather than towards silence.
+
+    Args:
+        function: The function to judge.
+
+    Returns:
+        ``True`` for ``dict[str, str]``, ``Mapping[str, str]`` and their
+        ``Dict``/``MutableMapping`` spellings.
+
+    """
+    annotation = function.returns
+    if not isinstance(annotation, ast.Subscript):
+        return False
+    container = annotation.value
+    if isinstance(container, ast.Attribute):
+        name = container.attr
+    else:
+        name = getattr(container, "id", None)
+    if name not in MAPPING_ANNOTATIONS:
+        return False
+    arguments = annotation.slice
+    if not isinstance(arguments, ast.Tuple) or len(arguments.elts) != 2:
+        return False
+    key, value = (_annotation_name(element) for element in arguments.elts)
+    return key == STRING_TYPE and value == STRING_TYPE
+
+
 def _fixture_library_violations(path: Path) -> list[str]:
     """Return every builder in a library module that constructs its own mapping.
+
+    A mapping destined for a validator is reported wherever it is written; a
+    declared name -> string lookup table is not, because it is the test
+    environment's own plumbing and no contract document is typed that way.
 
     Args:
         path: One module that is neither a test module nor in ``tests/factories``.
 
     Returns:
         ``<path>:<line> <reason>`` for each violation, empty when the module only
-        projects mappings from a factory.
+        projects mappings from a factory and holds no contract document.
 
     """
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -349,6 +421,7 @@ def _fixture_library_violations(path: Path) -> list[str]:
         "project it from a tests/factories builder instead"
         for function in _definitions(tree)
         if not _is_pytest_fixture(function)
+        and not _is_a_string_table(function)
         and _returns_a_mapping(function)
         and not _calls_a_factory(function, names, modules)
     ]
@@ -753,6 +826,70 @@ SEEDED_SOURCES: tuple[tuple[str, str], ...] = (
     ("fixed-identifier", "import uuid\n\nIDENTIFIER = uuid.UUID(int=7)\n"),
 )
 
+#: The library-module shapes the rule must tell apart, with the number of
+#: violations each must produce. The first two rows are the test environment's own
+#: plumbing; the rest are contract documents, and a mapping with no annotation
+#: counts as one.
+LIBRARY_MAPPING_SHAPES: tuple[tuple[str, str, int], ...] = (
+    (
+        "string-lookup-table",
+        "def aliases(module: object) -> dict[str, str]:\n"
+        "    table: dict[str, str] = {}\n"
+        "    return table\n",
+        0,
+    ),
+    (
+        "mapping-lookup-table",
+        "from collections.abc import Mapping\n"
+        "\n"
+        "\n"
+        "def credentials(environ: Mapping[str, str]) -> Mapping[str, str]:\n"
+        '    return {"queue_rest_token": environ["QUEUE_REST_TOKEN"]}\n',
+        0,
+    ),
+    (
+        "object-valued-document",
+        'def envelope_fields(**overrides: object) -> dict[str, object]:\n    return {"v": 1}\n',
+        1,
+    ),
+    (
+        "any-valued-document",
+        'from typing import Any\n\n\ndef fields() -> dict[str, Any]:\n    return {"v": 1}\n',
+        1,
+    ),
+    (
+        "unannotated-document",
+        'def fields():\n    return {"v": 1}\n',
+        1,
+    ),
+    (
+        "bare-dict-document",
+        'def fields() -> dict:\n    return {"v": 1}\n',
+        1,
+    ),
+    (
+        "factory-projection",
+        "from factories import build_queue_envelope\n"
+        "\n"
+        "\n"
+        "def envelope_fields(**overrides: object) -> dict[str, object]:\n"
+        "    built = build_queue_envelope()\n"
+        '    document = {"v": built.v}\n'
+        "    return document\n",
+        0,
+    ),
+    (
+        "pytest-fixture-table",
+        "import pytest\n"
+        "\n"
+        "\n"
+        "@pytest.fixture\n"
+        "def credentials() -> dict[str, object]:\n"
+        '    return {"queue_rest_token": "token"}\n',
+        0,
+    ),
+)
+
 
 class TestNoHandWrittenFixtureDict:
     """U5 — a module that touches the boundaries feeds every validator from the factories.
@@ -824,7 +961,9 @@ class TestNoFixtureLibraryOutsideTheFactoriesPackage:
     returns a mapping must project it from a ``tests/factories`` builder.
 
     A pytest fixture is exempt: it injects the test environment and never a
-    contract document, so it has no factory to delegate to.
+    contract document, so it has no factory to delegate to. A declared name ->
+    string lookup table is exempt for the same reason, and only that shape: the
+    rows below pin every mapping a validator could read as reported.
     """
 
     def test_no_library_module_builds_a_fixture_mapping_of_its_own(self) -> None:
@@ -840,6 +979,24 @@ class TestNoFixtureLibraryOutsideTheFactoriesPackage:
         assert violations == [], (
             "tests/factories is the only fixture library; these modules construct a mapping "
             f"themselves instead of projecting it from a factory: {violations}"
+        )
+
+    @pytest.mark.parametrize(
+        ("shape", "source", "expected"),
+        LIBRARY_MAPPING_SHAPES,
+        ids=[shape for shape, _, _ in LIBRARY_MAPPING_SHAPES],
+    )
+    def test_the_rule_reports_a_mapping_destined_for_a_validator(
+        self, tmp_path: Path, shape: str, source: str, expected: int
+    ) -> None:
+        """A lookup table is plumbing; every contract-shaped mapping is reported."""
+        path = tmp_path / f"{shape}.py"
+        path.write_text(source, encoding="utf-8")
+
+        violations = _fixture_library_violations(path)
+
+        assert len(violations) == expected, (
+            f"{shape}: expected {expected} violation(s), got {violations}"
         )
 
 
