@@ -807,7 +807,7 @@ class _Repository:
             },
             "$or": [
                 {"processing.leaseExpiresAt": None},
-                {"processing.leaseExpiresAt": {"$lte": now}},
+                {"processing.leaseExpiresAt": {"$lt": now}},
             ],
         }
         document = await self._handle.find_one_and_update(collection, criteria, update)
