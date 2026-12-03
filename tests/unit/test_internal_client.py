@@ -101,7 +101,11 @@ from openpic_worker.contracts.derivative import DerivativeCompleteRequest
 from openpic_worker.contracts.errors import ErrorCode
 from openpic_worker.contracts.heartbeat import HeartbeatRequest, HeartbeatResponse
 from openpic_worker.contracts.report import ReportRequest, ReportResponse
-from openpic_worker.ports.internal_api import InternalApiError, UpstreamContractError
+from openpic_worker.ports.internal_api import (
+    FieldError,
+    InternalApiError,
+    UpstreamContractError,
+)
 from openpic_worker.runtime.clock import fixed_clock
 from openpic_worker.runtime.errors import Classified, ClassifiedError, to_taxonomy
 from openpic_worker.runtime.random import seeded_random
@@ -691,6 +695,49 @@ class TestFailureClassification:
         )
         assert SERVER_MESSAGE not in repr(failure), (
             f"the 422 repr carries the server's per-field prose: {failure!r}"
+        )
+
+    async def test_a_422_field_entry_keeps_the_path_and_drops_the_server_prose(self) -> None:
+        """A field detail is a path, so serialising it must not carry the server's prose.
+
+        The failure's message and repr are already pinned above, but a caller that
+        serialises ``failure.fields`` would still put server prose into a log if the
+        field entry retained it (conventions §6.5). The answer therefore puts both
+        markers in each field's ``message``, and the field must keep only its path.
+        """
+        control = FakeControlPlane()
+        control.answer(
+            httpx.Response(
+                422,
+                json=_error_body(
+                    "validation_failed",
+                    fields=(
+                        ("items.0.id", "invalid_object_id", SERVER_PROSE),
+                        ("items.1.kind", "invalid_enum", SERVER_PROSE),
+                    ),
+                ),
+            )
+        )
+        logger, _sink = api_logger()
+        api = internal_api(httpx.MockTransport(control), logger=logger)
+
+        with pytest.raises(InternalApiError) as raised:
+            await api.post_signed("report", _report_body())
+        await api.aclose()
+
+        rendered = [field.model_dump() for field in raised.value.fields]
+        assert rendered == [
+            {"path": "items.0.id"},
+            {"path": "items.1.kind"},
+        ], f"a serialised field entry carries more than its path: {rendered!r}"
+        assert SERVER_MESSAGE not in json.dumps(rendered), (
+            f"a serialised field entry carries the server's prose: {rendered!r}"
+        )
+        assert RESPONSE_MARKER not in json.dumps(rendered), (
+            f"a serialised field entry carries the answer body: {rendered!r}"
+        )
+        assert set(FieldError.model_fields) == {"path"}, (
+            f"FieldError declares more than the field path: {sorted(FieldError.model_fields)}"
         )
 
     async def test_a_401_logs_the_code_and_not_the_server_message(self) -> None:
