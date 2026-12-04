@@ -27,7 +27,7 @@ import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
@@ -320,7 +320,7 @@ def _session_keys(harness: EngineHarness) -> tuple[str, ...]:
         The four model keys.
 
     """
-    return tuple(getattr(harness.model_set, name) for name in SESSION_KEYS)
+    return cast("tuple[str, ...]", tuple(getattr(harness.model_set, name) for name in SESSION_KEYS))
 
 
 def _image(side: int = IMAGE_SIDE) -> bytes:
@@ -617,13 +617,15 @@ class TestDetect:
         detections = harness.engine.detect(_image())
 
         assert len(detections) == 2, f"two anchors above the floor are two faces, got {detections}"
-        assert sorted(
+        actual = sorted(
             (detection.box.x, detection.box.y, detection.box.width, detection.box.height)
             for detection in detections
-        ) == pytest.approx([(80.0, 160.0, 80.0, 80.0), (320.0, 240.0, 40.0, 40.0)], abs=1.0), (
-            "the boxes must map back to source pixels: "
-            f"{[(d.box.x, d.box.y, d.box.width, d.box.height) for d in detections]}"
         )
+        expected = [(80.0, 160.0, 80.0, 80.0), (320.0, 240.0, 40.0, 40.0)]
+        for got, want in zip(actual, expected, strict=True):
+            assert got == pytest.approx(want, abs=1.0), (
+                f"the boxes must map back to source pixels: got {actual}, want {expected}"
+            )
         assert sorted(detection.score for detection in detections) == pytest.approx([0.6, 0.9]), (
             f"every score must be the model's, got {[d.score for d in detections]}"
         )
@@ -713,10 +715,10 @@ class TestEmbed:
 
         vectors = [harness.engine.embed(_image(), detection).vector for detection in detections]
 
-        assert [list(vector) for vector in vectors] == pytest.approx(
-            [_expectation(index, harness.model_set.dimensions) for index in range(3)],
-            rel=VECTOR_TOLERANCE,
-        ), "each face must receive the row its own crop produced"
+        assert [list(vector) for vector in vectors] == [
+            pytest.approx(_expectation(index, harness.model_set.dimensions), rel=VECTOR_TOLERANCE)
+            for index in range(3)
+        ], "each face must receive the row its own crop produced"
 
 
 class TestClose:
@@ -880,7 +882,7 @@ def _probe(tmp_path: Path, source: str, *, argument: Path | None = None) -> list
     assert result.returncode == 0, (
         f"the probe failed with {result.returncode}:\n{result.stderr}\n{result.stdout}"
     )
-    return json.loads(result.stdout)
+    return cast("list[str]", json.loads(result.stdout))
 
 
 def _checkout() -> Path:
