@@ -1,4 +1,4 @@
-# ADR-0016 — The face stage orders by geometry, encodes the vector as BSON subtype 9, and batches one embedding call per image
+# ADR-0018 — The face stage orders by geometry, encodes the vector as BSON subtype 9, and batches one embedding call per image at the pipeline seam
 
 | Field | Value |
 | ----- | ----- |
@@ -6,7 +6,7 @@
 | Date | 2026-12-04 |
 | Ticket | OP-169 |
 | Deciders | openpic-worker-testcase-writer (OP-169 RED), operator routing note on t_5abfe3e0 |
-| Supersedes | ADR-0015's embedding clause only (the load-once decision stands) |
+| Supersedes | — (an addition: ADR-0015's per-face `embed` clause stays true) |
 
 ## Context
 
@@ -37,7 +37,9 @@ Three forces meet here.
    all crops batched: a five-face image produces one call, not five". The OP-168
    follow-up (t_5abfe3e0) pins the port surface as `load`, `detect`,
    `embed(image, detection)`, `close` (ADR-0017) and its engine card is written
-   against that surface, so this record may not reopen the port.
+   against that surface, so this record may not reopen the port. It resolves the
+   disagreement by adding a **pipeline-level** batched seam, so ADR-0015 stays
+   true as written and nothing in it is superseded.
 
 The decoder question is settled outside this record: the runtime will carry
 `Pillow` and `numpy` as runtime dependencies and `onnxruntime`/`onnxruntime-gpu`
@@ -94,9 +96,12 @@ and async `embed_batch`) is what `detect_and_embed` drives; `EngineHost`
 implements it with one off-loop call that fans out to the port's per-face
 `embed`. `InferencePort` keeps `embed(image, detection)` exactly as ADR-0017
 delivers it, so no adapter changes and no engine card has to invent a method.
-**This supersedes ADR-0015's embedding clause only** — ADR-0015's load-once
-decision, the model-set resolution and the one-process-per-GPU rule stand, and
-its record is otherwise unchanged. The measured spec is
+**This adds a seam; it supersedes nothing in ADR-0015.** ADR-0015's sentence —
+"embedding is one call per face, because the port's pinned signature takes one
+detection" — stays true, because the host's batch fans out to exactly those
+per-face port calls; what is new is that the *pipeline* asks the engine once
+instead of once per face. The load-once decision, the model-set resolution and
+the one-process-per-GPU rule are untouched. The measured spec is
 `TestTheSingleEmbeddingCall` (five faces, one `embed_batch` call, zero per-face
 calls).
 

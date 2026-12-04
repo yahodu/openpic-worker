@@ -20,7 +20,7 @@ The module under test is `openpic_worker.media.guards` and
   breached cap (`bytes` or `pixels`).
 - `MediaLimits(max_bytes, max_pixels)` refuses a non-positive cap, so "no limit"
   cannot be spelled `0`. `DEFAULT_MEDIA_LIMITS.max_bytes` is the contract's
-  `maxFileBytes`; the pixel cap is a security constant (ADR-0016).
+  `maxFileBytes`; the pixel cap is a security constant (ADR-0018).
 - `strip_exif(raw) -> bytes` removes the JPEG `APP1` Exif segment and the PNG
   ancillary metadata chunks **without decoding the pixels**, so the working copy
   cannot carry GPS or camera fields into a derivative or an engine.
@@ -269,9 +269,9 @@ class TestTheMediaLimits:
         assert DEFAULT_MEDIA_LIMITS.max_bytes == CONTRACT_MAX_FILE_BYTES
 
     def test_the_default_pixel_cap_is_below_a_hundred_and_forty_megapixels(self) -> None:
-        """A 12000x12000 header must be refused by default (ADR-0016)."""
+        """A 12000x12000 header must be refused by default (ADR-0018)."""
         assert DEFAULT_MEDIA_LIMITS.max_pixels < 144_000_000, (
-            "the decoded-pixel cap must refuse a 12000x12000 header (ADR-0016), got "
+            "the decoded-pixel cap must refuse a 12000x12000 header (ADR-0018), got "
             f"{DEFAULT_MEDIA_LIMITS.max_pixels}"
         )
 

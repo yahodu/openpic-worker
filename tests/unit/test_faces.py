@@ -8,7 +8,7 @@ and the index) and `docs/CONVENTIONS.md` §9 (untrusted media), §8.1 (the taxon
 §6.2 (per-stage timings are ``debug``, per-face geometry is ``trace`` and off in
 production) and §6.5 (a face embedding is biometric data and never reaches a log
 line), plus ADR-0014 (an unmeasured value is absent, never a default) and
-ADR-0016 (the ordering, the encoding and the guard order this file pins).
+ADR-0018 (the ordering, the encoding and the guard order this file pins).
 
 The module under test is ``openpic_worker.pipeline.faces``; the value it returns
 and the encoder live in ``openpic_worker.contracts.faces``. Their contract:
@@ -18,7 +18,7 @@ and the encoder live in ``openpic_worker.contracts.faces``. Their contract:
   process engine and exposes two coroutines — ``detect(image) ->
   tuple[FaceDetection, ...]`` and ``embed_batch(image, detections) ->
   tuple[FaceEmbedding, ...]`` — so one image costs one detection call and **one**
-  embedding call, whatever the face count (ADR-0016 fixes the count).
+  embedding call, whatever the face count (ADR-0018 fixes the count).
 - It decodes the raw bytes through ``openpic_worker.media.decode`` first, so no
   inference is spent on a crafted payload, and it passes the **stripped** working
   copy to the engine (conventions §9).
