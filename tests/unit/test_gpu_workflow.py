@@ -36,6 +36,14 @@ An action whose ``uses:`` names a tag is the pin spec's failure, never the share
 spec's: the second spec compares only refs that are already 40-hex, so a mutation reddens
 exactly one spec. The same split holds for the two constants the scripts define —
 ``MODEL_KEYS`` belongs to the cache-key spec and ``EXPECTED_TESTS`` to the count spec.
+
+The header that opens a ``run:`` body is read by its grammar, not by a list: ``|`` or
+``>`` followed by a legal chomping indicator and a legal indentation indicator, in
+either order, is a block scalar, and a header-shaped value YAML does not allow is
+*reported* rather than run as a shell. ``steps:`` and ``jobs:`` are matched as keys, so
+their quoting, the space before the colon and a trailing comment never hide the block
+they name — and a ``steps:`` line inside a shell body is body text, because the block is
+already open.
 """
 
 from __future__ import annotations
@@ -110,8 +118,10 @@ _KEY_VALUE = re.compile(
     r"""^(?P<quote>["']?)(?P<key>[\w.-]+)(?P=quote)[ \t]*:[ \t]*(?P<value>.*)$"""
 )
 
-#: The block-scalar indicators a ``run:`` body may open with.
-_RUN_BLOCK_SCALARS = frozenset({"|", "|-", ">", ">-"})
+#: A block-scalar header: ``|`` or ``>``, then an optional chomping indicator and an
+#: optional indentation indicator, in either order. YAML states the grammar, not a list,
+#: so ``|2``, ``|+2``, ``>2-`` and ``|9`` all open the body.
+_BLOCK_SCALAR_HEADER = re.compile(r"[|>][+-]?[1-9]?[+-]?")
 
 #: A heredoc opener in a shell script: the tag alone, never a variable.
 _HEREDOC_OPEN = re.compile(r"<<'(?P<tag>[A-Za-z_][A-Za-z0-9_]*)'")
@@ -192,10 +202,28 @@ class _StepReader:
         self._read_body(content, indent)
 
     def _open_block(self, content: str, indent: int) -> None:
-        """Start reading a ``steps:`` block."""
-        if content == "steps:":
-            self.block = indent
-            self.item = None
+        """Start reading a ``steps:`` block, however its key is spelled.
+
+        A key is the same key quoted or padded, so the block opens on the normalised
+        name rather than on one spelling of the line.
+
+        Raises:
+            WorkflowShapeError: When the ``steps:`` key carries an inline value. A
+                line reader cannot see the steps of a flow sequence, so the file would
+                read as zero steps and every spec over them would judge nothing.
+
+        """
+        pair = _key_value(content)
+        if pair is None or pair[0] != "steps":
+            return
+        if pair[1] and not pair[1].startswith("#"):
+            message = (
+                f"line {self.number}: `steps:` carries the inline value {pair[1]!r}, "
+                "which a line reader cannot read as a block of steps"
+            )
+            raise WorkflowShapeError(message)
+        self.block = indent
+        self.item = None
 
     def _open_step(self, line: str, indent: int) -> bool:
         """Open a step for any list item at the block's list indentation.
@@ -279,9 +307,11 @@ class _StepReader:
         """Start collecting a ``run:`` body, inline or as a block scalar.
 
         Raises:
-            WorkflowShapeError: When the step already declared a ``run:`` key. The
-                first body is the shell the specs judge, and a later key would
-                replace it silently.
+            WorkflowShapeError: When the step already declared a ``run:`` key, or when
+                the value is header-shaped without being a header YAML allows. The
+                first body is the shell the specs judge, and a later key would replace
+                it silently; a header the reader cannot read would leave the real shell
+                unread, so it is reported rather than taken for the shell text.
 
         """
         if self.run_seen:
@@ -291,8 +321,16 @@ class _StepReader:
             )
             raise WorkflowShapeError(message)
         self.run_seen = True
-        if value in _RUN_BLOCK_SCALARS:
+        if _BLOCK_SCALAR_HEADER.fullmatch(value) is not None:
             self.floor = indent
+        elif value.startswith(("|", ">")):
+            message = (
+                f"line {self.number}: `run: {value}` is not a block-scalar header YAML "
+                "allows — `|` or `>`, then an optional chomping indicator and an optional "
+                "indentation indicator, in either order — so the body it opens cannot be "
+                "read and is never run as the shell"
+            )
+            raise WorkflowShapeError(message)
         else:
             self.body = [value]
 
@@ -325,6 +363,9 @@ def _read(repo_root: Path, relative: Path) -> str:
 def _block(text: str, key: str) -> list[str]:
     """Return one column-0 block's lines, dedented, without the key line itself.
 
+    The key is matched through the same normalisation every other key uses, so a
+    quoted key, a padded colon and a trailing comment all open the block they name.
+
     Args:
         text: The document to read.
         key: The block's key, as written at column 0.
@@ -333,9 +374,28 @@ def _block(text: str, key: str) -> list[str]:
         The block's lines with their common indentation removed, or an empty list when
         the document declares no such block.
 
+    Raises:
+        WorkflowShapeError: When the key carries an inline value. A line reader cannot
+            read a flow mapping or sequence as a block, so the entries would silently
+            read as none.
+
     """
     lines = text.splitlines()
-    start = next((index for index, line in enumerate(lines) if line.rstrip() == f"{key}:"), None)
+    start: int | None = None
+    for index, line in enumerate(lines):
+        if line.startswith(" "):
+            continue
+        pair = _key_value(line.strip())
+        if pair is None or pair[0] != key:
+            continue
+        if pair[1] and not pair[1].startswith("#"):
+            message = (
+                f"line {index + 1}: `{key}:` carries the inline value {pair[1]!r}, which a "
+                "line reader cannot read as a block"
+            )
+            raise WorkflowShapeError(message)
+        start = index
+        break
     if start is None:
         return []
     body: list[str] = []
@@ -1442,3 +1502,315 @@ def test_the_required_check_list_never_names_the_gpu_lane(repo_root: Path) -> No
         "it, so requiring it would block every pull request (ADR-0016, conventions §10.1); "
         f"it names {named}"
     )
+
+
+# --- Block-scalar headers and block keys ---------------------------------------
+#
+# The reader's grammar, pinned from the outside. YAML does not enumerate the headers
+# that open a block scalar: `[|>]`, then an optional chomping indicator and an optional
+# indentation indicator, in either order. A `run:` whose header the reader does not
+# recognise is read as the shell text `"|2"`, so the real command is never judged and the
+# step passes every spec that reads it. The block key has the same hole: `steps :` and
+# `"steps":` are `steps:`, and a reader that requires the bare spelling reads the job as
+# zero steps, so the six specs that read those steps fail for an unrelated reason.
+
+#: Every legal block-scalar header a ``run:`` key may carry, with its own label.
+_BLOCK_SCALAR_HEADERS: tuple[tuple[str, str], ...] = (
+    ("literal", "|"),
+    ("literal-strip", "|-"),
+    ("literal-keep", "|+"),
+    ("folded", ">"),
+    ("folded-strip", ">-"),
+    ("folded-keep", ">+"),
+    ("literal-indent-2", "|2"),
+    ("literal-indent-2-strip", "|2-"),
+    ("literal-keep-indent-2", "|+2"),
+    ("folded-indent-2-strip", ">2-"),
+    ("literal-indent-9", "|9"),
+    # Beyond the card's list on purpose: `[|>][+-]?[1-9]?[+-]?` is the whole grammar,
+    # so these two rows pass only if the reader normalises the header instead of
+    # enumerating the rows above.
+    ("literal-keep-indent-3", "|3+"),
+    ("folded-indent-9-strip", ">9-"),
+)
+
+#: Header-shaped ``run:`` values YAML does not allow: they are reported, never run.
+#: Each one is outside ``[|>][+-]?[1-9]?[+-]?``, so a reader that normalises the header
+#: by that grammar cannot accept it.
+_UNREADABLE_BLOCK_SCALAR_HEADERS: tuple[tuple[str, str], ...] = (
+    ("zero-indent", "|0"),
+    ("two-digit-indent", "|10"),
+    ("trailing-text", ">2x"),
+)
+
+#: The spellings a block key may take; ``{}`` marks the key's own name and ``bare`` is
+#: the spelling the shipped file uses.
+_BLOCK_KEY_SPELLINGS: tuple[tuple[str, str], ...] = (
+    ("bare", "{}:"),
+    ("padded-colon", "{} :"),
+    ("double-quoted", '"{}":'),
+    ("single-quoted", "'{}':"),
+    ("commented", "{}:  # the block"),
+)
+
+#: A shell body that spells ``steps:``; the block is already open, so it is body text.
+_STEPS_KEY_IN_A_BODY_DOCUMENT = """\
+jobs:
+  gpu:
+    runs-on: [self-hosted, gpu]
+    steps:
+      - name: Sync the GPU runtime
+        run: |
+          cat > snippet.yml <<'PY'
+          steps:
+            - name: not a step
+            - run: uv run python -m pytest -m gpu -q
+          PY
+          .venv/bin/python snippet.yml
+      - run: .venv/bin/python -m pytest -m gpu -q
+"""
+
+#: A nested block sequence inside a step: the reader refuses it rather than guess.
+_NESTED_SEQUENCE_DOCUMENT = """\
+jobs:
+  gpu:
+    runs-on: [self-hosted, gpu]
+    steps:
+      - name: Later
+        with:
+          args:
+            - value
+"""
+
+
+def _block_scalar_item(header: str, command: str) -> str:
+    """Return one unnamed step whose ``run:`` value is a block-scalar header.
+
+    Args:
+        header: The block-scalar header, ``|``- or ``>``-shaped.
+        command: The shell body the header opens.
+
+    Returns:
+        The step's lines, dash and indentation included.
+
+    """
+    return f"      - run: {header}\n          {command}\n"
+
+
+def _workflow_with_a_spelled_steps_key(spelling: str) -> str:
+    """Return a one-job workflow whose ``steps:`` key is written one legal way.
+
+    Args:
+        spelling: The key's template, ``{}`` marking the key's name.
+
+    Returns:
+        The workflow document, ending with the second step.
+
+    """
+    return (
+        "jobs:\n"
+        "  gpu:\n"
+        "    runs-on: [self-hosted, gpu]\n"
+        f"    {spelling.format('steps')}\n"
+        "      - name: Sync the GPU runtime\n"
+        "        run: uv sync --frozen --extra inference-gpu\n"
+        "      - run: .venv/bin/python -m pytest -m gpu -q\n"
+    )
+
+
+def _workflow_with_a_spelled_jobs_key(spelling: str) -> str:
+    """Return a one-job workflow whose ``jobs:`` key is written one legal way.
+
+    Args:
+        spelling: The key's template, ``{}`` marking the key's name.
+
+    Returns:
+        The workflow document, holding the one shipped job.
+
+    """
+    return (
+        f"{spelling.format('jobs')}\n"
+        "  gpu:\n"
+        "    runs-on: [self-hosted, gpu]\n"
+        "    steps:\n"
+        "      - run: .venv/bin/python -m pytest -m gpu -q\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "header",
+    [pytest.param(header, id=identifier) for identifier, header in _BLOCK_SCALAR_HEADERS],
+)
+def test_the_step_reader_reads_a_uv_run_body_under_every_block_scalar_header(header: str) -> None:
+    """A ``|2`` or ``>2-`` header still opens the body that holds the real shell.
+
+    The owning semantic spec is ``test_no_step_after_the_sync_re_resolves_the_environment``:
+    a reader that takes the header for the shell leaves that spec green on a step that
+    re-resolves the environment with ``uv run``.
+
+    Args:
+        header: The block-scalar header the step's ``run:`` carries.
+
+    """
+    command = "uv run python -m pytest -m gpu -q"
+    observed = [
+        (step.name, step.run)
+        for step in _steps(_workflow_after_the_sync(_block_scalar_item(header, command)))
+    ]
+
+    assert observed == [
+        ("Sync the GPU runtime", "uv sync --frozen --extra inference-gpu"),
+        ("", command),
+    ], (
+        f"`run: {header}` is a legal block-scalar header, so the command below it is the "
+        "step's own shell; a reader that does not recognise the header reads the header "
+        "text as the shell and certifies a step it never judged, leaving "
+        "test_no_step_after_the_sync_re_resolves_the_environment green on a `uv run` step; "
+        f"the reader saw {observed}"
+    )
+
+
+@pytest.mark.parametrize(
+    "header",
+    [pytest.param(header, id=identifier) for identifier, header in _BLOCK_SCALAR_HEADERS],
+)
+def test_the_step_reader_reads_an_all_extras_sync_under_every_block_scalar_header(
+    header: str,
+) -> None:
+    """The same headers must expose ``uv sync --all-extras`` to the sync spec.
+
+    The owning semantic spec is ``test_no_step_syncs_every_extra``: a header read as the
+    shell keeps an ``--all-extras`` sync out of its scan.
+
+    Args:
+        header: The block-scalar header the step's ``run:`` carries.
+
+    """
+    command = "uv sync --all-extras"
+    observed = [
+        (step.name, step.run)
+        for step in _steps(_workflow_after_the_sync(_block_scalar_item(header, command)))
+    ]
+
+    assert observed == [
+        ("Sync the GPU runtime", "uv sync --frozen --extra inference-gpu"),
+        ("", command),
+    ], (
+        f"`run: {header}` is a legal block-scalar header, so the sync below it is the step's "
+        "own shell; a reader that does not recognise the header never shows that shell to "
+        "test_no_step_syncs_every_extra, so a CPU wheel installed beside the CUDA one would "
+        f"pass the guard; the reader saw {observed}"
+    )
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        pytest.param(header, id=identifier)
+        for identifier, header in _UNREADABLE_BLOCK_SCALAR_HEADERS
+    ],
+)
+def test_the_step_reader_reports_a_run_header_that_is_not_a_block_scalar(header: str) -> None:
+    """A header-shaped value YAML forbids is reported with its line, never run as a shell.
+
+    Args:
+        header: A ``|``- or ``>``-shaped value that is not a legal header.
+
+    """
+    command = "uv run python -m pytest -m gpu -q"
+
+    with pytest.raises(WorkflowShapeError) as raised:
+        _steps(_workflow_after_the_sync(_block_scalar_item(header, command)))
+
+    message = str(raised.value)
+    assert re.search(rf"line 7\b.*{re.escape(header)}", message), (
+        f"`run: {header}` is not a block-scalar header YAML allows, so the step's shell "
+        "cannot be read at all; the reader must report the line it could not read — name "
+        f"line 7 and quote the header — instead of taking it for the shell, and it said "
+        f"{message!r}"
+    )
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [pytest.param(template, id=identifier) for identifier, template in _BLOCK_KEY_SPELLINGS],
+)
+def test_the_step_reader_opens_a_steps_block_in_every_legal_key_spelling(spelling: str) -> None:
+    """A quoted, padded or commented ``steps:`` key still opens the list it names.
+
+    Args:
+        spelling: The key's template, ``{}`` marking the key's name.
+
+    """
+    observed = [
+        (step.name, step.run) for step in _steps(_workflow_with_a_spelled_steps_key(spelling))
+    ]
+
+    assert observed == [
+        ("Sync the GPU runtime", "uv sync --frozen --extra inference-gpu"),
+        ("", ".venv/bin/python -m pytest -m gpu -q"),
+    ], (
+        "`steps:` may be quoted, carry a space before its colon or a trailing comment, and "
+        "every spelling is the same block; a reader that requires the bare spelling reads the "
+        "job as zero steps, so six specs fail for an unrelated reason — the sync count, the "
+        "`uv run` scan, the junit step, both embedded scripts, the preflight keys and the "
+        f"junit count; the reader saw {observed}"
+    )
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [pytest.param(template, id=identifier) for identifier, template in _BLOCK_KEY_SPELLINGS],
+)
+def test_the_job_reader_opens_a_jobs_block_in_every_legal_key_spelling(spelling: str) -> None:
+    """A quoted, padded or commented ``jobs:`` key still opens the block it names.
+
+    Args:
+        spelling: The key's template, ``{}`` marking the key's name.
+
+    """
+    observed = [
+        (job, _mapping(lines).get("runs-on", ""))
+        for job, lines in _jobs(_workflow_with_a_spelled_jobs_key(spelling)).items()
+    ]
+
+    assert observed == [("gpu", "[self-hosted, gpu]")], (
+        "`jobs:` may be quoted, carry a space before its colon or a trailing comment, and "
+        "every spelling is the same block; a reader that requires the bare spelling reads the "
+        "file as zero jobs, so test_the_workflow_declares_exactly_one_job and every runner "
+        f"pin judge an empty set; the reader saw {observed}"
+    )
+
+
+def test_a_steps_key_inside_a_shell_body_does_not_open_the_block() -> None:
+    """Body text that spells ``steps:`` is the step's shell, never a second block."""
+    observed = [(step.name, step.run) for step in _steps(_STEPS_KEY_IN_A_BODY_DOCUMENT)]
+
+    assert observed == [
+        (
+            "Sync the GPU runtime",
+            "cat > snippet.yml <<'PY'\n"
+            "steps:\n"
+            "  - name: not a step\n"
+            "  - run: uv run python -m pytest -m gpu -q\n"
+            "PY\n"
+            ".venv/bin/python snippet.yml",
+        ),
+        ("", ".venv/bin/python -m pytest -m gpu -q"),
+    ], (
+        "a `steps:` line inside an open `run:` body is the shell's own text, because the block "
+        "opened at the first `steps:` key; a reader that re-opens the block on the body line "
+        "loses the step that wrote it and the step that follows; the reader saw " + repr(observed)
+    )
+
+
+def test_the_step_reader_refuses_a_nested_sequence_inside_a_step() -> None:
+    """A step holding a nested block sequence is reported, not guessed at.
+
+    This is the fail-closed bargain of the reader, pinned so a later change to it is a
+    visible decision: YAML allows ``with:`` -> ``args:`` -> ``- value`` inside a step,
+    and a line reader cannot tell that dash from a step opener, so it refuses the item
+    and names both indents instead of dropping it.
+    """
+    with pytest.raises(WorkflowShapeError, match=r"indented 12 spaces, not the list's own 6"):
+        _steps(_NESTED_SEQUENCE_DOCUMENT)
