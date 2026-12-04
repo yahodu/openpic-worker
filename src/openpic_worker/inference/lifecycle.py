@@ -20,7 +20,7 @@ import asyncio
 import time
 from typing import TYPE_CHECKING
 
-from openpic_worker.inference.registry import ModelSetIncomplete
+from openpic_worker.inference.registry import REQUIRED_ROLES, ModelSetIncomplete
 from openpic_worker.ports.inference import ModelLoadFailed
 
 if TYPE_CHECKING:
@@ -181,11 +181,36 @@ class EngineHost:
         self._loaded = True
         self._logger.info(
             MODEL_LOADED_EVENT,
+            spaceKey=model_set.space_key,
+            executionProviders=list(self._engine.requested_providers),
+            packs=_packs_of(model_set),
             models=_model_keys_of(model_set),
             device=self._engine.device.value,
             dimensions=model_set.dimensions,
             duration_ms=round((time.perf_counter() - started) * 1000),
         )
+
+
+def _packs_of(model_set: ModelSet) -> dict[str, dict[str, str | None]]:
+    """Return each role's own pack provenance, for the lifecycle line.
+
+    A role with no source cannot load (``select_profile`` refuses it), so only the
+    roles that name one appear (ADR-0017 §3, ADR-0023 D3).
+
+    Args:
+        model_set: The set that was loaded.
+
+    Returns:
+        The ``ModelRole.value`` to ``{repo, revision}`` mapping.
+
+    """
+    packs: dict[str, dict[str, str | None]] = {}
+    for role in REQUIRED_ROLES:
+        source = model_set.sources.get(role)
+        if source is None:
+            continue
+        packs[role.value] = {"repo": source.repo, "revision": source.revision}
+    return packs
 
 
 def _model_keys_of(model_set: ModelSet) -> dict[str, str]:

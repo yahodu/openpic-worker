@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 from openpic_worker import __version__
+from openpic_worker.contracts.inference import Device
 from openpic_worker.ports.compute import CONTAINER_USER, ENTRYPOINT, ComputeMount, ComputePlan
 
 if TYPE_CHECKING:
@@ -20,7 +21,7 @@ if TYPE_CHECKING:
 __all__ = ["resolve_plan"]
 
 
-def resolve_plan(settings: Settings, provider: str) -> ComputePlan:
+def resolve_plan(settings: Settings, provider: str, *, device: Device | None = None) -> ComputePlan:
     """Return the validated plan one provider renders from one configuration.
 
     The function imports no vendor SDK and opens no socket, so the caller may
@@ -28,9 +29,14 @@ def resolve_plan(settings: Settings, provider: str) -> ComputePlan:
     provider grace and the worker's own shutdown drain, so a provider kill can
     never precede the SIGTERM drain even when the provider knob is too low.
 
+    The plan's ``gpu`` follows the device the engine selected: a CPU host carries
+    ``"cpu"`` rather than the accelerator class it does not have (ADR-0021 item 5).
+    With no ``device`` argument the configured ``COMPUTE_GPU`` decides.
+
     Args:
         settings: The validated environment.
         provider: The runtime name ``COMPUTE_PROVIDER`` selected.
+        device: The device the engine selected, or ``None`` to read ``COMPUTE_GPU``.
 
     Returns:
         The plan for that provider and configuration.
@@ -39,10 +45,11 @@ def resolve_plan(settings: Settings, provider: str) -> ComputePlan:
         ValidationError: When the resolved values break the plan contract.
 
     """
+    selected = device if device is not None else _configured_device(settings)
     return ComputePlan(
         provider=cast("Providers", provider),
         image=f"{settings.compute_image_repository}:{__version__}",
-        gpu=settings.compute_gpu_class,
+        gpu=settings.compute_gpu_class if selected is Device.cuda else Device.cpu.value,
         mounts=(
             ComputeMount(path=settings.model_cache_dir, read_only=False),
             ComputeMount(path=settings.spool_dir, read_only=False),
@@ -57,3 +64,16 @@ def resolve_plan(settings: Settings, provider: str) -> ComputePlan:
         user=CONTAINER_USER,
         root_filesystem_read_only=True,
     )
+
+
+def _configured_device(settings: Settings) -> Device:
+    """Return the device ``COMPUTE_GPU`` asks for when the engine supplied none.
+
+    Args:
+        settings: The validated environment.
+
+    Returns:
+        ``Device.cuda`` when the knob asks for the accelerator, otherwise the CPU.
+
+    """
+    return Device.cuda if settings.compute_gpu else Device.cpu

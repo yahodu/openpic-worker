@@ -243,3 +243,53 @@ def test_the_compose_shutdown_budget_covers_the_worker_drain(
         f"got {definition.get('stop_grace_period')!r} against "
         f"{settings.shutdown_grace_seconds}s"
     )
+
+
+#: Every provider whose plan must describe the same hardened container.
+PROVIDERS = ("local", "modal", "vastai")
+
+
+def test_every_provider_renders_the_one_hardened_container(
+    repo_root: Path, settings: Settings
+) -> None:
+    """U-I1 — a second provider deploys the same uid, root filesystem and mounts.
+
+    The compose service is the local provider's container, so comparing *every*
+    provider's plan with it is what makes "the swap touches nothing else" measurable:
+    a Vast.ai plan that ran as root, wrote its root filesystem or mounted a third
+    path reddens here, in the layer that owns the container contract.
+    """
+    definition = _worker_service(_resolve_compose(repo_root))
+    mounts = _mount_targets(definition)
+
+    for provider_name in PROVIDERS:
+        plan = resolve_plan(settings, provider_name)
+
+        assert plan.user == definition.get("user") == CONTAINER_USER, (
+            f"{provider_name}: the container uid and the plan uid must be one non-root "
+            f"user, got {definition.get('user')!r} and {plan.user!r}"
+        )
+        assert plan.root_filesystem_read_only is True, (
+            f"{provider_name}: the root filesystem must stay read-only (conventions §9)"
+        )
+        assert definition.get("read_only") is True
+        assert {str(mount.path) for mount in plan.mounts} == mounts, (
+            f"{provider_name}: the plan's mounts must be the container's two writable "
+            f"paths, got {[str(mount.path) for mount in plan.mounts]} and {sorted(mounts)}"
+        )
+
+
+def test_every_provider_grace_admits_at_least_one_heartbeat(settings: Settings) -> None:
+    """U-I1 — the provider does not kill the task before it can report in once.
+
+    The heartbeat is what tells the control plane the worker is alive; a grace budget
+    shorter than one heartbeat interval lets a scheduled provider kill a healthy
+    instance that had no chance to say so.
+    """
+    for provider_name in PROVIDERS:
+        plan = resolve_plan(settings, provider_name)
+
+        assert plan.grace_seconds >= settings.heartbeat_seconds, (
+            f"{provider_name}: a grace of {plan.grace_seconds}s cannot cover the "
+            f"{settings.heartbeat_seconds}s heartbeat interval"
+        )

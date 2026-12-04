@@ -50,10 +50,11 @@ class DeviceProbe(Protocol):
 
 @runtime_checkable
 class InferencePort(Protocol):
-    """The engine surface: load once, detect, embed, close, and report its two facts."""
+    """The engine surface: load once, detect, embed, close, and report its three facts."""
 
     device: Device
     model_keys: ModelKeys
+    requested_providers: tuple[str, ...]
 
     async def load(self, model_set: ModelSet, *, cache: ModelCache) -> None:
         """Load the models this process serves, fetching each through the cache.

@@ -61,6 +61,7 @@ _INTEGER_BOUNDS: dict[str, tuple[int, int]] = {
     "COMPUTE_TIMEOUT_SECONDS": (1, 86_400),
     "COMPUTE_RETRIES": (0, 10),
     "COMPUTE_GRACE_SECONDS": (1, 3600),
+    "COMPUTE_DISK_GB": (1, 10_000),
     "INCREMENTAL_LOOKBACK_SECONDS": (0, 86_400),
     "THUMBNAIL_LONG_EDGE": (64, 4096),
     "THUMBNAIL_START_QUALITY": (1, 100),
@@ -193,6 +194,9 @@ class Settings(BaseModel):
     compute_timeout_seconds: Annotated[int, _range("COMPUTE_TIMEOUT_SECONDS")] = 1800
     compute_retries: Annotated[int, _range("COMPUTE_RETRIES")] = 2
     compute_grace_seconds: Annotated[int, _range("COMPUTE_GRACE_SECONDS")] = 120
+    # The Vast.ai instance size and the ports an operator publishes (ADR-0021).
+    compute_disk_gb: Annotated[int, _range("COMPUTE_DISK_GB")] = 60
+    compute_ports: tuple[int, ...] = ()
     model_cache_dir: Path = Path("/var/lib/openpic/model-cache")
     inference_backend: Literal["onnxruntime", "fake"] = "onnxruntime"
 
@@ -226,6 +230,34 @@ class Settings(BaseModel):
         if not text or any(_HOST_PATTERN.fullmatch(host) is None for host in hosts):
             raise ValueError(_HOST_ENTRY_REASON)
         return hosts
+
+    @field_validator("compute_ports", mode="before")
+    @classmethod
+    def _split_ports(cls, value: object) -> object:
+        """Split the comma-separated port list and refuse a port the OS cannot bind.
+
+        Args:
+            value: The raw environment value, or an already-parsed tuple.
+
+        Returns:
+            The parsed ports when the raw value is a string, otherwise the value.
+
+        Raises:
+            ValueError: When an entry is not an integer in the TCP port range.
+
+        """
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        if not text:
+            return ()
+        try:
+            ports = tuple(int(part.strip()) for part in text.split(",") if part.strip())
+        except ValueError:
+            raise ValueError(_PORT_REASON) from None
+        if any(not _PORT_BOUNDS[0] <= port <= _PORT_BOUNDS[1] for port in ports):
+            raise ValueError(_PORT_REASON)
+        return ports
 
     @field_validator("internal_api_base_url")
     @classmethod

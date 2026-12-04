@@ -29,8 +29,11 @@ here, landing in the same pull request as the record.
 | `ADR-0018` | The face stage orders by geometry, encodes the vector as BSON subtype 9, and batches one embedding call per image at the pipeline seam | Accepted | 2026-12-04 |
 | `ADR-0019` | The compute provider is a port with a pure plan, and COMPUTE_PROVIDER selects the runtime | Accepted | 2026-12-04 |
 | `ADR-0020` | TIFF and AVIF join the supported set, stripped byte-level, and only HEIC/HEIF stay refused | Accepted | 2026-12-04 |
+| `ADR-0021` | The provider swap is proved by one conformance suite, and a provider failure maps into the existing taxonomy | Accepted | 2026-12-04 |
+| `ADR-0022` | EXIF orientation is applied to the stripped working copy before the engine sees it | Accepted | 2026-12-04 |
+| `ADR-0023` | A degenerate aspect ratio is a terminal media refusal, and the load line names the pack it serves | Accepted | 2026-12-04 |
 
-**Next free: 0021** — informational only. Never derive a number from this cell;
+**Next free: 0024** — informational only. Never derive a number from this cell;
 see *Allocation* below.
 
 ## Reserved numbers

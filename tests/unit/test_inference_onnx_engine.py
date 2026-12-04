@@ -19,6 +19,18 @@ Two findings of the PR #235 review are pinned here: ``load`` built its four sess
 inline on the event loop (H1), and ``close`` released a session before it joined the one
 executor (M3). The same double measures both — the factory records the thread it ran on
 and can hold one build, or one ``run``, on an event.
+
+Two findings of the PR #261 review are pinned here too: a successful reload dropped the
+four sessions it replaced without closing any of them (F1), and the vendor factory's own
+resolution ran off the loop with no spec observing it (F2). ``RecordingSessionFactory``
+therefore also counts the closes of the sessions it built and can be told to fail after a
+first successful load, which is what separates the two halves of a reload.
+
+The execution-mode word is pinned last (card ``t_e948ac9e``): ``_execution_mode`` is pure
+and refuses a word the adapter does not name, and ``_vendor_factory`` maps the word to the
+vendor constant by name. ``FakeOnnxRuntime`` doubles the lazily imported module, so both
+claims are measured on a host that installed no extra — a typo can no longer select
+``ORT_PARALLEL`` and drop ADR-0017 §7's single-threading unnoticed.
 """
 
 from __future__ import annotations
@@ -38,12 +50,14 @@ from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
+from factories.inference import PROMOTED_SUFFIX, SPACE_B
 from fakes.inference_engine import CountingDownloader
 from fakes.inference_onnx import (
     INPUT_NAME,
     RUN_EXITED,
     SESSION_CLOSED,
     DetectionBox,
+    FakeOnnxRuntime,
     GatedSessionFactory,
     RecordingSessionFactory,
     RunGate,
@@ -51,7 +65,11 @@ from fakes.inference_onnx import (
     scrfd_outputs,
 )
 from fixtures.inference_contract import build_model_set, solid_image_png
-from openpic_worker.adapters.inference.onnx import OnnxInferenceEngine
+from openpic_worker.adapters.inference.onnx import (
+    OnnxInferenceEngine,
+    _execution_mode,
+    _vendor_factory,
+)
 from openpic_worker.contracts.inference import Device
 from openpic_worker.contracts.work_items import FaceModelRole, ModelKeys
 from openpic_worker.inference.model_cache import ModelCache
@@ -96,6 +114,10 @@ UNCAPPED = 128
 #: The face cap the cap spec would enforce, below the number of boxes that spec feeds.
 #: Kept as one value so a reader sees it is not the engine's own default.
 CAPPED_FACES = 2
+
+#: The width the promoted set declares: its own, so a vector the engine serves names the
+#: set that produced it (schema §17.2, ``dimensions``).
+PROMOTED_DIMENSIONS = 768
 
 #: The side of every synthetic frame: the detector profile's own input side, so a decoded
 #: box is already in source pixels (the profiles spec pins that size).
@@ -318,12 +340,33 @@ def _plans(model_set: ModelSet, boxes: Sequence[DetectionBox]) -> dict[str, Sess
     }
 
 
+def _current_and_promoted() -> tuple[ModelSet, ModelSet]:
+    """Return the set a process serves and the set a promotion moves it to.
+
+    The promoted set carries its own space key, its own suffix and its own width, so a
+    vector the engine serves after the reload names the set that produced it.
+
+    Returns:
+        The current set and the promoted one.
+
+    """
+    return (
+        build_model_set(),
+        build_model_set(
+            space_key=SPACE_B,
+            suffix=PROMOTED_SUFFIX,
+            dimensions=PROMOTED_DIMENSIONS,
+        ),
+    )
+
+
 def _harness(
     tmp_path: Path,
     *,
     device: Device = Device.cpu,
     boxes: Sequence[DetectionBox] = (),
     model_set: ModelSet | None = None,
+    reload_sets: Sequence[ModelSet] = (),
     factory_failure: BaseException | None = None,
     max_faces: int = UNCAPPED,
     delay_seconds: float = 0.0,
@@ -336,6 +379,8 @@ def _harness(
         device: The device the engine reports and configures for.
         boxes: The anchors the detector's result carries.
         model_set: The set to load; the shipped one when omitted.
+        reload_sets: The sets a later load in this spec will load, so the factory is
+            scripted for each of them too.
         factory_failure: The failure the factory raises instead of building a session.
         max_faces: The face cap the engine applies.
         delay_seconds: How long one session build blocks its thread.
@@ -347,7 +392,9 @@ def _harness(
 
     """
     resolved = model_set if model_set is not None else build_model_set()
-    plans = _plans(resolved, boxes)
+    plans: dict[str, SessionPlan] = {}
+    for served in (resolved, *reload_sets):
+        plans.update(_plans(served, boxes))
     factory: RecordingSessionFactory
     if gate is None:
         factory = RecordingSessionFactory(
@@ -367,8 +414,21 @@ def _harness(
     )
 
 
+def _keys_of(model_set: ModelSet) -> tuple[str, ...]:
+    """Return the four model keys of a set, in the order a load must create them.
+
+    Args:
+        model_set: The set to read.
+
+    Returns:
+        The four model keys.
+
+    """
+    return cast("tuple[str, ...]", tuple(getattr(model_set, name) for name in SESSION_KEYS))
+
+
 def _session_keys(harness: EngineHarness) -> tuple[str, ...]:
-    """Return the four model keys in the order a load must create them.
+    """Return the four model keys the harness's set is served by.
 
     Args:
         harness: The harness to read.
@@ -377,7 +437,7 @@ def _session_keys(harness: EngineHarness) -> tuple[str, ...]:
         The four model keys.
 
     """
-    return cast("tuple[str, ...]", tuple(getattr(harness.model_set, name) for name in SESSION_KEYS))
+    return _keys_of(harness.model_set)
 
 
 def _image(side: int = IMAGE_SIDE) -> bytes:
@@ -713,6 +773,63 @@ class TestTheLoadOffTheLoop:
         )
 
 
+class TestTheVendorFactory:
+    """F2 — resolving the vendor factory is blocking work, so it runs on the executor.
+
+    ``load`` imports ``onnxruntime`` through ``_vendor_factory`` on first use (ADR-0017
+    §8), which is the one blocking call no other spec reaches: they all inject a session
+    factory. This one replaces the module's own resolver with a recorder and reads the
+    thread it ran on, so no vendor runtime and no network are touched.
+    """
+
+    async def test_load_resolves_the_vendor_factory_off_the_event_loop_thread(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A vendor import on the loop stalls the heartbeat for the length of the import.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+            monkeypatch: The seam that replaces the module's own resolver.
+
+        """
+        model_set = build_model_set()
+        factory = RecordingSessionFactory(plans=_plans(model_set, ()))
+        threads: list[int] = []
+
+        def recorded_factory() -> RecordingSessionFactory:
+            """Record the thread the adapter resolves the vendor factory on.
+
+            Returns:
+                The scripted factory the adapter builds its four sessions with.
+
+            """
+            threads.append(threading.get_ident())
+            return factory
+
+        monkeypatch.setattr(
+            "openpic_worker.adapters.inference.onnx._vendor_factory", recorded_factory
+        )
+        cache = ModelCache(cache_dir=tmp_path / "model-cache", downloader=CountingDownloader())
+        engine = OnnxInferenceEngine(device=Device.cpu)
+
+        await engine.load(model_set, cache=cache)
+
+        built = [call.model_key for call in factory.calls]
+        assert built == list(_keys_of(model_set)), (
+            "load without an injected factory must build its four sessions through the "
+            f"resolved vendor factory, in role order; got {built}"
+        )
+        assert len(threads) == 1, (
+            f"load must resolve the vendor factory once, got {len(threads)} resolutions"
+        )
+        loop_thread = threading.get_ident()
+        assert threads[0] != loop_thread, (
+            "resolving the vendor factory imports the runtime, which is blocking work: it "
+            "must run on the engine's executor, never on the event loop's thread "
+            f"(ADR-0015, conventions §8); it ran on {threads[0]}, the loop is {loop_thread}"
+        )
+
+
 class TestTheSessionOptions:
     """U8 — the options and the provider order ADR-0017 §7 pins."""
 
@@ -1032,6 +1149,140 @@ class TestClose:
         )
 
 
+class TestTheReload:
+    """F1 — a successful reload closes what it replaces; a failed one closes nothing.
+
+    ADR-0015 makes a promotion "the one other load in a process" and pins that a failed
+    reload keeps serving the previous set. ``load`` builds the new sessions into a local
+    dict, so the sessions it replaces are reachable only through the factory that built
+    them: the same factory proves the pair — released on success, untouched on failure —
+    and the promoted set's own space and width prove which set serves afterwards.
+    """
+
+    async def test_a_successful_reload_closes_the_sessions_it_replaces(
+        self, tmp_path: Path
+    ) -> None:
+        """A session left open holds its threads and its mappings for the process's life.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        current, promoted = _current_and_promoted()
+        harness = _harness(tmp_path, model_set=current, reload_sets=(promoted,))
+        await _loaded(harness)
+        replaced = [harness.factory.session(key) for key in _session_keys(harness)]
+
+        await harness.engine.load(promoted, cache=harness.cache)
+
+        closed = [session.closes for session in replaced]
+        assert closed == [1, 1, 1, 1], (
+            "a successful reload must release each of the four sessions it replaces "
+            f"exactly once, got {closed}"
+        )
+
+    async def test_a_successful_reload_serves_the_promoted_set(self, tmp_path: Path) -> None:
+        """Releasing the replaced set must not leave the engine on the old one.
+
+        The promoted set carries its own space and width, so a vector the engine serves
+        after the reload proves which sessions ran it.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        current, promoted = _current_and_promoted()
+        harness = _harness(
+            tmp_path,
+            boxes=(_box(10, 20, 0.9),),
+            model_set=current,
+            reload_sets=(promoted,),
+        )
+        await _loaded(harness)
+
+        await harness.engine.load(promoted, cache=harness.cache)
+        detections = harness.engine.detect(_image())
+        embedding = harness.engine.embed(_image(), detections[0])
+
+        assert embedding.space_key == promoted.space_key, (
+            "after a successful reload the engine must serve the promoted set "
+            f"{promoted.space_key!r}, got {embedding.space_key!r}"
+        )
+        assert len(embedding.vector) == promoted.dimensions, (
+            f"the promoted set is {promoted.dimensions} wide, so its vector must be; "
+            f"got {len(embedding.vector)}"
+        )
+
+    async def test_a_third_load_does_not_close_a_replaced_session_twice(
+        self, tmp_path: Path
+    ) -> None:
+        """A close of a close is a vendor double free, not a second release.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        current, promoted = _current_and_promoted()
+        harness = _harness(tmp_path, model_set=current, reload_sets=(promoted,))
+        await _loaded(harness)
+        first = [harness.factory.session(key) for key in _session_keys(harness)]
+
+        await harness.engine.load(promoted, cache=harness.cache)
+        second = [harness.factory.session(key) for key in _keys_of(promoted)]
+        await harness.engine.load(promoted, cache=harness.cache)
+
+        first_closes = [session.closes for session in first]
+        second_closes = [session.closes for session in second]
+        assert first_closes == [1, 1, 1, 1], (
+            "a third load must not close the sessions the second load already released "
+            f"exactly once, got {first_closes}"
+        )
+        assert second_closes == [1, 1, 1, 1], (
+            "the sessions the second load built must be released exactly once by the "
+            f"third load, got {second_closes}"
+        )
+
+    async def test_a_failed_reload_keeps_the_previous_sessions_open_and_serving(
+        self, tmp_path: Path
+    ) -> None:
+        """Closing the old set before the new one exists would drop a serving engine.
+
+        ADR-0015 Consequences: a failed reload keeps serving the previous set.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        current, promoted = _current_and_promoted()
+        harness = _harness(
+            tmp_path,
+            boxes=(_box(10, 20, 0.9),),
+            model_set=current,
+            reload_sets=(promoted,),
+        )
+        await _loaded(harness)
+        previous = [harness.factory.session(key) for key in _session_keys(harness)]
+        detections = harness.engine.detect(_image())
+        harness.factory.fail(RuntimeError("the promoted session could not be initialised"))
+
+        with pytest.raises(ModelLoadFailed):
+            await harness.engine.load(promoted, cache=harness.cache)
+
+        opened = [session.closes for session in previous]
+        assert opened == [0, 0, 0, 0], (
+            "a failed reload must leave the four sessions it was replacing open, so the "
+            f"process keeps serving the previous set; got {opened}"
+        )
+        embedding = harness.engine.embed(_image(), detections[0])
+        assert embedding.space_key == current.space_key, (
+            "a failed reload must keep serving the previous set, so the embedding must "
+            f"name {current.space_key!r}, got {embedding.space_key!r}"
+        )
+        assert embedding.vector == pytest.approx(
+            _expectation(0, current.dimensions), rel=VECTOR_TOLERANCE
+        ), "a failed reload must keep serving the previous set's vector"
+
+
 class TestTheExecutor:
     """U13 — one executor, built with the engine, and the work runs on its one thread."""
 
@@ -1102,6 +1353,166 @@ class TestTheLazyImport:
         assert modules == [], (
             "build_engine with INFERENCE_BACKEND=fake must not import the vendor runtime, "
             f"but these modules were loaded: {modules}"
+        )
+
+
+class TestTheExecutionModeWord:
+    """ADR-0017 §7 — the adapter's two words pass, any other word is refused.
+
+    ``_execution_mode`` is pure and imports no runtime, so the refusal is measurable on a
+    host that installed no extra (ADR-0016). The defect this class exists to catch is the
+    silent fall-through: before the helper existed, every word but ``"sequential"`` mapped
+    to ``ORT_PARALLEL``, which drops §7's single-threading with no error anywhere.
+    """
+
+    @pytest.mark.parametrize("word", ["sequential", "parallel"], ids=["sequential", "parallel"])
+    def test_the_adapter_own_words_pass_through_unchanged(self, word: str) -> None:
+        """A word the adapter names comes back as it was given.
+
+        Args:
+            word: One of the two words the adapter names.
+
+        """
+        assert _execution_mode(word) == word, (
+            f"the adapter names {word!r}, so the helper must return it unchanged"
+        )
+
+    @pytest.mark.parametrize(
+        "word",
+        ["sequental", "", "Sequential", "sequential "],
+        ids=["misspelt", "empty", "capitalised", "trailing-space"],
+    )
+    def test_a_word_the_adapter_does_not_name_is_refused(self, word: str) -> None:
+        """Every other word is a caller defect, so it must not reach the vendor mapping.
+
+        Args:
+            word: A word the adapter does not name.
+
+        """
+        with pytest.raises(ValueError) as refusal:
+            _execution_mode(word)
+
+        message = str(refusal.value)
+        assert repr(word) in message, f"the refusal must name the word it rejected; got {message!r}"
+        assert "sequential" in message, (
+            f"the refusal must name the accepted word 'sequential'; got {message!r}"
+        )
+        assert "parallel" in message, (
+            f"the refusal must name the accepted word 'parallel'; got {message!r}"
+        )
+
+    @pytest.mark.parametrize("word", ["sequental", ""], ids=["misspelt", "empty"])
+    def test_the_refusal_is_not_a_retried_taxonomy_failure(self, word: str) -> None:
+        """A caller's typo is a code defect, so it must not carry a retryable verdict.
+
+        ``ModelLoadFailed`` is retryable (§8.1), which would loop the queue on a word that
+        can never become valid; the refusal must stay outside the taxonomy.
+
+        Args:
+            word: A word the adapter does not name.
+
+        """
+        with pytest.raises(ValueError) as refusal:
+            _execution_mode(word)
+
+        assert not getattr(refusal.value, "retryable", False), (
+            "an unknown execution-mode word is a caller defect, not infrastructure, so the "
+            f"refusal must not be retried; got {refusal.value!r}"
+        )
+        assert not isinstance(refusal.value, ModelLoadFailed), (
+            "the load-time failure is retryable infrastructure and must not stand for a "
+            f"caller's typo; got {refusal.value!r}"
+        )
+
+
+class TestTheVendorExecutionModeMapping:
+    """ADR-0017 §7 — the factory asks the runtime for the constant the word names.
+
+    ``_vendor_factory`` is the helper's only production caller and imports the vendor
+    lazily (ADR-0017 §8), so the module's ``importlib`` is replaced with
+    ``FakeOnnxRuntime``: each named word must select its own constant, and an unknown word
+    must refuse before ``InferenceSession`` is constructed at all.
+    """
+
+    @pytest.fixture()
+    def vendor_runtime(self, monkeypatch: pytest.MonkeyPatch) -> FakeOnnxRuntime:
+        """Install the runtime double the factory's lazy import returns.
+
+        Args:
+            monkeypatch: The seam that replaces the module's own ``importlib``.
+
+        Returns:
+            The double every spec in this class reads.
+
+        """
+        runtime = FakeOnnxRuntime()
+        monkeypatch.setattr("openpic_worker.adapters.inference.onnx.importlib", runtime)
+        return runtime
+
+    @pytest.mark.parametrize(
+        ("word", "constant"),
+        [("sequential", "ORT_SEQUENTIAL"), ("parallel", "ORT_PARALLEL")],
+        ids=["sequential", "parallel"],
+    )
+    def test_the_word_selects_the_vendor_constant_by_name(
+        self, tmp_path: Path, vendor_runtime: FakeOnnxRuntime, word: str, constant: str
+    ) -> None:
+        """One constant per word, so neither can be hardcoded for both.
+
+        Args:
+            tmp_path: The directory the model file is named in.
+            vendor_runtime: The runtime double and its recorded constructions.
+            word: The adapter word the factory is asked to map.
+            constant: The ``ExecutionMode`` name that word must select.
+
+        """
+        factory = _vendor_factory()
+
+        factory(
+            tmp_path / "detection.onnx",
+            providers=("CPUExecutionProvider",),
+            execution_mode=word,
+            intra_op_num_threads=1,
+            inter_op_num_threads=1,
+        )
+
+        assert vendor_runtime.imported == ["onnxruntime"], (
+            f"the factory must import the vendor module once, got {vendor_runtime.imported}"
+        )
+        selected = [call.options.execution_mode for call in vendor_runtime.sessions]
+        assert selected == [getattr(vendor_runtime.ExecutionMode, constant)], (
+            f"the word {word!r} must select {constant}, got {selected}"
+        )
+
+    @pytest.mark.parametrize("word", ["sequental", ""], ids=["misspelt", "empty"])
+    def test_an_unknown_word_refuses_before_a_session_is_constructed(
+        self, tmp_path: Path, vendor_runtime: FakeOnnxRuntime, word: str
+    ) -> None:
+        """The defect this pin exists for: an unknown word opened a parallel session.
+
+        Args:
+            tmp_path: The directory the model file is named in.
+            vendor_runtime: The runtime double and its recorded constructions.
+            word: A word the adapter does not name.
+
+        """
+        factory = _vendor_factory()
+
+        with pytest.raises(ValueError) as refusal:
+            factory(
+                tmp_path / "detection.onnx",
+                providers=("CPUExecutionProvider",),
+                execution_mode=word,
+                intra_op_num_threads=1,
+                inter_op_num_threads=1,
+            )
+
+        assert vendor_runtime.sessions == [], (
+            "an unknown execution-mode word must refuse before the vendor session is "
+            f"constructed; got {vendor_runtime.sessions}"
+        )
+        assert repr(word) in str(refusal.value), (
+            f"the refusal must name the word it rejected, got {str(refusal.value)!r}"
         )
 
 

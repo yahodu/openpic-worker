@@ -140,6 +140,41 @@ allow-listed" stays distinguishable from "allow-listed but unstrippable".
 D6's sentence is read as scoped to a payload the caps admit. Nothing in D6 is
 retracted, and no other decision above changes.
 
+### Correction 2026-12-04 — the container sniff runs first; the byte cap decides inside the allow-list
+
+The Amendment above misstates the mechanism of one clause. `sniff_magic` runs
+first in `decode_image` and **is** the container question: a payload whose magic
+names no allow-listed container answers `unsupported_format` with `format=None`
+whatever its size, because the byte cap is never reached. The byte cap therefore
+classifies an **allow-listed** payload **before any parse** of it — not "before
+any container question" — and that clause is corrected. The Amendment's
+observable claim is unchanged.
+
+Inside the allow-list the byte cap runs before the unstrippable-container
+refusal. A HEIC/HEIF payload **over** the cap answers `corrupt_image` — the cap
+breach — carries `format=heic`/`heif`, and emits no `media.validation_gap` line.
+A HEIC/HEIF payload **within** the caps answers `unsupported_format`, carries the
+container the sniff identified, and logs one `warn media.validation_gap` line.
+
+ADR-0018 D3/D4 stand unchanged: "the byte cap **before any parse**" is accurate
+as written, because a magic sniff is not a parse.
+
+The guard order measured in `src/openpic_worker/media/decode.py::decode_image`
+is `sniff_magic` → `enforce_limits(raw, 0, …)` → `_UNSTRIPPABLE_FORMATS` refusal
+→ measure → pixel cap → strip → decode. Four probes ran against the merged tree,
+the two unrecognised rows and the over-cap HEIC row with `max_bytes = 1` and the
+in-cap HEIC row with a 1024-byte cap, all at `max_pixels = 50_000_000`:
+
+| payload | size | answer | `format` |
+| --- | --- | --- | --- |
+| unrecognised magic | 4 B | `unsupported_format` — "the payload is not a container the upload allow-list names" | `None` |
+| unrecognised magic | 4096 B | `unsupported_format` — the same reason | `None` |
+| HEIC | 24 B, over the 1-byte cap | `corrupt_image` — "the payload is 24 bytes, over the 1-byte cap" | `heic` |
+| HEIC | 24 B, within the caps | `unsupported_format` — "the container is allow-listed but its metadata cannot be stripped" | `heic` |
+
+Nothing else in this record changes: D6's scoping sentence stands, the status
+stays `Accepted`, and no other line above is touched.
+
 ## Alternatives
 
 ### onnxruntime as a hard dependency
