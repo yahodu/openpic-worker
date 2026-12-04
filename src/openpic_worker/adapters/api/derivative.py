@@ -105,4 +105,9 @@ class DerivativeClient:
             content_hash=content_hash,
         )
         await self._client.post_signed(_ROUTE, request)
-        self._logger.info(_REPORTED_EVENT, assetId=asset_id, derivative=derivative.value)
+        self._logger.info(
+            _REPORTED_EVENT,
+            assetId=asset_id,
+            derivative=derivative.value,
+            bytes=byte_count,
+        )

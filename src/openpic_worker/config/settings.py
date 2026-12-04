@@ -70,6 +70,10 @@ _INTEGER_BOUNDS: dict[str, tuple[int, int]] = {
     "THUMBNAIL_MIN_QUALITY": (1, 100),
     "THUMBNAIL_QUALITY_STEP": (1, 50),
     "THUMBNAIL_TARGET_MAX_BYTES": (1024, 10_485_760),
+    "THUMBNAIL_PROCESSOR_VERSION": (1, 1000),
+    "WATERMARK_OPACITY": (1, 100),
+    "WATERMARK_SCALE": (1, 100),
+    "WATERMARK_VERSION": (1, 1000),
 }
 
 #: A matching decision in its environment spelling, mapped to the dotted key the
@@ -214,8 +218,15 @@ class Settings(BaseModel):
     thumbnail_min_quality: Annotated[int, _range("THUMBNAIL_MIN_QUALITY")] = 40
     thumbnail_quality_step: Annotated[int, _range("THUMBNAIL_QUALITY_STEP")] = 5
     thumbnail_target_max_bytes: Annotated[int, _range("THUMBNAIL_TARGET_MAX_BYTES")] = 71_680
+    thumbnail_processor_version: Annotated[int, _range("THUMBNAIL_PROCESSOR_VERSION")] = 1
     watermark_mode: Literal["event", "none"] = "event"
     watermark_asset_path: Path | None = None
+    watermark_anchor: Literal["bottom-right", "bottom-left", "top-right", "top-left", "center"] = (
+        "bottom-right"
+    )
+    watermark_opacity: Annotated[int, _range("WATERMARK_OPACITY")] = 50
+    watermark_scale: Annotated[int, _range("WATERMARK_SCALE")] = 20
+    watermark_version: Annotated[int, _range("WATERMARK_VERSION")] = 1
 
     @field_validator("storage_allowed_hosts", mode="before")
     @classmethod
