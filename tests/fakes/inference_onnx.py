@@ -143,6 +143,13 @@ class InferenceSessionDouble:
         #: §Decision puts the vendor adapter's work on the engine's one executor, and
         #: the thread a close ran on is the only way the outside world can observe it.
         self.close_threads: list[int] = []
+        #: What the ``watch_model_keys`` probe answered at each close attempt, in the
+        #: order they arrived. A reload spec arms it with the engine's public
+        #: ``model_keys``, which makes the promotion's ordering against the release
+        #: observable without a clock: the promoted pair must already be installed
+        #: when the first replaced session is released.
+        self.close_model_keys: list[object] = []
+        self._model_keys_probe: Callable[[], object] | None = None
         self._close_error: BaseException | None = None
         self._output_names = tuple(output_names)
         self._script = script
@@ -214,16 +221,33 @@ class InferenceSessionDouble:
 
         ``closes`` counts the releases that returned, so a spec can prove one release
         happened; ``close_threads`` records every attempt, so the thread is observable
-        even when the vendor release failed.
+        even when the vendor release failed; ``close_model_keys`` records what the armed
+        probe answered, so a reload spec can prove what the engine already served when
+        the release began.
 
         Raises:
             BaseException: The failure bound with ``fail_close``, unchanged.
 
         """
         self.close_threads.append(threading.get_ident())
+        if self._model_keys_probe is not None:
+            self.close_model_keys.append(self._model_keys_probe())
         if self._close_error is not None:
             raise self._close_error
         self.closes += 1
+
+    def watch_model_keys(self, probe: Callable[[], object]) -> None:
+        """Record what the probe answers at every later ``close``, before it releases.
+
+        A reload spec needs to know what the engine already served when the replaced set
+        was released: the promoted pair must be installed before the first close, or a
+        ``detect`` submitted during the release reads the sessions being closed.
+
+        Args:
+            probe: The callable that answers the state to record; called once per close.
+
+        """
+        self._model_keys_probe = probe
 
     def fail_close(self, error: BaseException) -> None:
         """Make every later ``close`` raise the given failure before it releases.
