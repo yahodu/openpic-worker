@@ -18,10 +18,19 @@ already covers. The two embedded scripts are the exception — they are Python, 
 dedented out of their heredocs and fed to ``ast.parse``, which is the only reader that
 can say a dispatch would fail before the runner installs anything.
 
-A step opens at any list item that introduces one — ``name``, ``run``, ``uses`` or ``id``
-— at whatever indentation the ``steps:`` block uses, so a step that declares no ``name:``
-still carries its shell into the specs. The job set is read the same way: every job the
-``jobs:`` block declares is visible, not only the first ``runs-on:`` in the file.
+Every list item inside the ``steps:`` block opens a step, whatever key it starts with —
+``name``, ``run``, ``uses``, ``id``, ``if`` or a key no spec reads — at whatever
+indentation the block uses, so a step that declares no ``name:`` still carries its shell
+into the specs, and an item the reader does not understand can never hand its ``run:``
+text to the step above it. A step's ``run:`` text is read once: a second ``run:`` key, a
+list item at an indentation the list does not use, a list item that is not a mapping and a
+job entry the reader cannot read are all *reported* as a :class:`WorkflowShapeError`
+rather than silently dropped, because a guard that skips a shape it does not recognise
+certifies the workflow it could not read. The spellings the reader normalises are the
+legal YAML ones — a quoted key and a space before the colon are the same key, and a flow
+mapping is a mapping — so the specifications never have to list them. The job set is read
+the same way: every key the ``jobs:`` block declares is a job, whatever its quoting, not
+only the first ``runs-on:`` in the file.
 
 An action whose ``uses:`` names a tag is the pin spec's failure, never the shared-pin
 spec's: the second spec compares only refs that are already 40-hex, so a mutation reddens
@@ -39,6 +48,7 @@ import sys
 import textwrap
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import cast
 
 import pytest
 from factories.inference import ATTRIBUTE_KEY, DETECTION_KEY, LANDMARK_KEY, RECOGNITION_KEY
@@ -92,11 +102,13 @@ _USES_LINE = re.compile(r"^\s*(?:-\s+)?uses:\s*(\S+)")
 #: A key at one indentation level, after the block has been dedented.
 _KEY_LINE = re.compile(r"^([\w.-]+):")
 
-#: A step opener: a list item naming the step's name, shell, action or id.
-_STEP_ITEM = re.compile(r"^(?P<indent> *)- (?P<key>name|run|uses|id):(?P<value>.*)$")
+#: A step item: a list dash at the block's list indentation, then the item's text.
+_STEP_ITEM = re.compile(r"^(?P<indent> *)-(?:[ \t]+(?P<rest>.*))?$")
 
-#: A ``run:`` key of the open step, on a line of its own.
-_RUN_KEY_LINE = re.compile(r"^(?P<indent> *)run:(?P<value>.*)$")
+#: A mapping entry: an optionally quoted key, optional spaces, a colon, then the value.
+_KEY_VALUE = re.compile(
+    r"""^(?P<quote>["']?)(?P<key>[\w.-]+)(?P=quote)[ \t]*:[ \t]*(?P<value>.*)$"""
+)
 
 #: The block-scalar indicators a ``run:`` body may open with.
 _RUN_BLOCK_SCALARS = frozenset({"|", "|-", ">", ">-"})
@@ -106,6 +118,16 @@ _HEREDOC_OPEN = re.compile(r"<<'(?P<tag>[A-Za-z_][A-Za-z0-9_]*)'")
 
 #: The pytest ``--collect-only -q`` summary line.
 _COLLECT_SUMMARY = re.compile(r"^(\d+)/(\d+) tests collected", re.MULTILINE)
+
+
+class WorkflowShapeError(ValueError):
+    """A workflow shape the reader cannot read, reported instead of dropped.
+
+    The guard reads one hand-written workflow as text, so a shape outside the
+    subset it understands is a workflow no spec can judge. Raising is the only
+    way such a shape reaches the pull request: silently skipping it would let the
+    guard certify a step or a job it never read.
+    """
 
 
 @dataclass(frozen=True)
@@ -118,7 +140,13 @@ class _Step:
 
 @dataclass
 class _StepReader:
-    """Read a workflow's steps, one list item and one shell body at a time."""
+    """Read a workflow's steps, one list item and one shell body at a time.
+
+    Every list item at the block's list indentation opens a step, whatever key it
+    starts with, so a `run:` line can never be attributed to the step above it. A
+    shape the reader cannot read raises :class:`WorkflowShapeError` instead of
+    disappearing from the list.
+    """
 
     steps: list[_Step] = field(default_factory=list)
     block: int | None = None
@@ -126,7 +154,9 @@ class _StepReader:
     name: str = ""
     body: list[str] = field(default_factory=list)
     opened: bool = False
+    run_seen: bool = False
     floor: int | None = None
+    number: int = 0
 
     def read(self, text: str) -> list[_Step]:
         """Return every step the document declares, in file order.
@@ -139,7 +169,8 @@ class _StepReader:
             none and ``run`` is empty for a step that runs no shell.
 
         """
-        for line in text.splitlines():
+        for number, line in enumerate(text.splitlines(), start=1):
+            self.number = number
             self._feed(line)
         self._close()
         return self.steps
@@ -150,8 +181,15 @@ class _StepReader:
         indent = _indentation(line)
         if self.block is None:
             self._open_block(content, indent)
-        elif not self._open_step(line, indent) and not self._end_block(content, indent):
-            self._read_body(line, content, indent)
+            return
+        if self.floor is not None:
+            if not content or indent > self.floor:
+                self.body.append(line)
+                return
+            self.floor = None
+        if self._open_step(line, indent) or self._end_block(content, indent):
+            return
+        self._read_body(content, indent)
 
     def _open_block(self, content: str, indent: int) -> None:
         """Start reading a ``steps:`` block."""
@@ -160,20 +198,64 @@ class _StepReader:
             self.item = None
 
     def _open_step(self, line: str, indent: int) -> bool:
-        """Open a step when the line is a list item that introduces one."""
+        """Open a step for any list item at the block's list indentation.
+
+        Args:
+            line: One line of the document.
+            indent: The line's indentation.
+
+        Returns:
+            Whether the line opened a step.
+
+        Raises:
+            WorkflowShapeError: When the item sits at an indentation the list does
+                not use, so the reader cannot attribute it.
+
+        """
         start = _STEP_ITEM.match(line)
-        if start is None or (self.item is not None and indent != self.item):
+        block = self.block
+        if start is None or block is None or indent < block:
             return False
+        if self.item is None:
+            self.item = indent
+        elif indent != self.item:
+            message = (
+                f"line {self.number}: a steps list item is indented {indent} spaces, not "
+                f"the list's own {self.item}, so the reader cannot attribute it"
+            )
+            raise WorkflowShapeError(message)
+        entries = self._entries(cast("str", start.group("rest") or "").strip())
         self._close()
-        self.item = indent
         self.opened = True
-        key = start.group("key")
-        value = start.group("value").strip()
-        if key == "name":
-            self.name = value
-        elif key == "run":
-            self._start_run(value, indent)
+        self.name = entries.pop("name", "")
+        if "run" in entries:
+            self._start_run(entries.pop("run"), indent)
         return True
+
+    def _entries(self, rest: str) -> dict[str, str]:
+        """Return the entries one list item declares.
+
+        Args:
+            rest: The item's text after its dash.
+
+        Returns:
+            The item's ``key: value`` entries, with quoted keys unquoted.
+
+        Raises:
+            WorkflowShapeError: When the item is not a mapping the reader can read.
+
+        """
+        if not rest:
+            message = f"line {self.number}: a steps list item declares nothing"
+            raise WorkflowShapeError(message)
+        flow = _flow_entries(rest, self.number)
+        if flow is not None:
+            return flow
+        pair = _key_value(rest)
+        if pair is None:
+            message = f"line {self.number}: a steps list item is not a key: value mapping: {rest!r}"
+            raise WorkflowShapeError(message)
+        return {pair[0]: pair[1]}
 
     def _end_block(self, content: str, indent: int) -> bool:
         """Stop reading the block when a key at or above its indentation ends it."""
@@ -185,21 +267,30 @@ class _StepReader:
         self.item = None
         return True
 
-    def _read_body(self, line: str, content: str, indent: int) -> None:
-        """Append a block-scalar body line, or read the open step's ``run:`` key."""
-        if self.floor is not None:
-            if not content or indent > self.floor:
-                self.body.append(line)
-                return
-            self.floor = None
-        if not self.opened or self.item is None:
+    def _read_body(self, content: str, indent: int) -> None:
+        """Read the open step's ``run:`` key, at any depth deeper than the item."""
+        if not self.opened or self.item is None or indent <= self.item:
             return
-        run_key = _RUN_KEY_LINE.match(line)
-        if run_key is not None and indent > self.item:
-            self._start_run(run_key.group("value").strip(), indent)
+        pair = _key_value(content)
+        if pair is not None and pair[0] == "run":
+            self._start_run(pair[1], indent)
 
     def _start_run(self, value: str, indent: int) -> None:
-        """Start collecting a ``run:`` body, inline or as a block scalar."""
+        """Start collecting a ``run:`` body, inline or as a block scalar.
+
+        Raises:
+            WorkflowShapeError: When the step already declared a ``run:`` key. The
+                first body is the shell the specs judge, and a later key would
+                replace it silently.
+
+        """
+        if self.run_seen:
+            message = (
+                f"line {self.number}: a step declares `run:` twice; the body already read "
+                "is never replaced"
+            )
+            raise WorkflowShapeError(message)
+        self.run_seen = True
         if value in _RUN_BLOCK_SCALARS:
             self.floor = indent
         else:
@@ -213,6 +304,7 @@ class _StepReader:
         self.opened = False
         self.name = ""
         self.body = []
+        self.run_seen = False
         self.floor = None
 
 
@@ -372,6 +464,92 @@ def _pinned_by_action(text: str) -> dict[str, str]:
     return pinned
 
 
+def _key_value(content: str) -> tuple[str, str] | None:
+    """Return ``(key, value)`` when one line is a mapping entry.
+
+    A key may be quoted (``"run"``, ``'run'``) and may carry spaces before its
+    colon; both spellings are the same key in YAML, so the reader normalises them
+    instead of listing them.
+
+    Args:
+        content: One line of the document, stripped of its indentation.
+
+    Returns:
+        The key without its quotes and the stripped inline value, or ``None`` when
+        the line is not a mapping entry.
+
+    """
+    match = _KEY_VALUE.match(content)
+    if match is None:
+        return None
+    return cast("str", match.group("key")), cast("str", match.group("value")).strip()
+
+
+def _split_flow_items(body: str) -> list[str]:
+    """Return the entries of a flow mapping, split at its own commas.
+
+    Args:
+        body: The text between a flow mapping's braces.
+
+    Returns:
+        One entry per comma at the mapping's own depth; a comma inside a quoted
+        value or a nested bracket does not split.
+
+    """
+    items: list[str] = []
+    current: list[str] = []
+    quote = ""
+    depth = 0
+    for character in body:
+        if quote:
+            current.append(character)
+            if character == quote:
+                quote = ""
+            continue
+        if character in "\"'":
+            quote = character
+        elif character in "[{":
+            depth += 1
+        elif character in "]}":
+            depth -= 1
+        elif character == "," and depth == 0:
+            items.append("".join(current))
+            current = []
+            continue
+        current.append(character)
+    items.append("".join(current))
+    return [item.strip() for item in items if item.strip()]
+
+
+def _flow_entries(content: str, number: int) -> dict[str, str] | None:
+    """Return one flow mapping's entries, or ``None`` when it is not one.
+
+    Args:
+        content: One list item's text, after its dash.
+        number: The line number, quoted in the error a malformed entry raises.
+
+    Returns:
+        The mapping's entries, or ``None`` when the text is not enclosed in braces.
+
+    Raises:
+        WorkflowShapeError: When an entry is not a ``key: value`` pair.
+
+    """
+    if not (content.startswith("{") and content.endswith("}")):
+        return None
+    entries: dict[str, str] = {}
+    for part in _split_flow_items(content[1:-1]):
+        pair = _key_value(part)
+        if pair is None:
+            message = f"line {number}: a flow mapping entry is not a key: value pair: {part!r}"
+            raise WorkflowShapeError(message)
+        if pair[0] in entries:
+            message = f"line {number}: a flow mapping declares `{pair[0]}:` twice"
+            raise WorkflowShapeError(message)
+        entries[pair[0]] = pair[1]
+    return entries
+
+
 def _indentation(line: str) -> int:
     """Return how many spaces one line is indented by.
 
@@ -388,11 +566,12 @@ def _indentation(line: str) -> int:
 def _steps(text: str) -> list[_Step]:
     """Return every step of the workflow, with its ``run:`` body dedented.
 
-    A step opens at any list item that introduces one — ``name``, ``run``, ``uses``
-    or ``id`` — at the indentation of the ``steps:`` block's own list, so a step
-    that declares no ``name:`` is still a step and its shell is still read. Its
-    ``run:`` body is every line deeper than the key that opens it, whatever that
-    depth is.
+    Every list item inside the ``steps:`` block opens a step, whatever key it
+    starts with — ``name``, ``run``, ``uses``, ``id`` or a key no spec reads — at
+    the indentation of the block's own list, so a step that declares no ``name:``
+    is still a step, its shell is still read and an item the reader does not
+    understand can never hand its ``run:`` text to the step above it. Its ``run:``
+    body is every line deeper than the key that opens it, whatever that depth is.
 
     Args:
         text: The workflow file.
@@ -401,12 +580,22 @@ def _steps(text: str) -> list[_Step]:
         The steps in file order; ``name`` is empty for a step that declares none
         and ``run`` is empty for a step that runs no shell.
 
+    Raises:
+        WorkflowShapeError: When the block holds a list item the reader cannot
+            attribute or read, or a step declares ``run:`` twice.
+
     """
     return _StepReader().read(text)
 
 
 def _jobs(text: str) -> dict[str, list[str]]:
     """Return every job the workflow declares, with its block dedented.
+
+    Every key at the ``jobs:`` block's own indentation is a job, whatever its
+    quoting or the space before its colon. An entry at that indentation the reader
+    cannot read as a bare ``name:`` with a block body — or a job whose body is
+    written inline, where a line reader cannot see its keys — is reported rather
+    than skipped.
 
     Args:
         text: The workflow file.
@@ -415,16 +604,26 @@ def _jobs(text: str) -> dict[str, list[str]]:
         One entry per job, keyed by the job's name, holding the job's own block
         lines with their indentation removed, so the job's keys sit at column 0.
 
+    Raises:
+        WorkflowShapeError: When a job entry is not a ``name:`` with a block body.
+
     """
     jobs: dict[str, list[str]] = {}
     name = ""
     body: list[str] = []
-    for line in _block(text, "jobs"):
-        match = _KEY_LINE.match(line)
-        if match is not None:
+    for number, line in enumerate(_block(text, "jobs"), start=1):
+        if line.strip() and not line.startswith(" "):
+            pair = _key_value(line.strip())
+            value = "" if pair is None else pair[1]
+            if pair is None or (value and not value.startswith("#")):
+                message = (
+                    f"jobs line {number}: a job entry must be a bare `name:` with a block "
+                    f"body, so its runner can be read; it reads {line.strip()!r}"
+                )
+                raise WorkflowShapeError(message)
             if name:
                 jobs[name] = textwrap.dedent("\n".join(body)).splitlines()
-            name = match.group(1)
+            name = pair[0]
             body = []
             continue
         body.append(line)
@@ -917,6 +1116,204 @@ def test_the_step_reader_sees_unnamed_steps_and_reads_their_bodies() -> None:
         "indentation, whatever that indentation is, and its `run:` body is every line "
         "deeper than the key that opens it; the reader saw " + repr(observed)
     )
+
+
+#: A step opener spelled the legal ways the plain ``- run:`` rule does not cover.
+_STEP_OPENER_TEMPLATES: tuple[tuple[str, str, str], ...] = (
+    ("padded-colon", "      - run : {command}\n", ""),
+    ("double-quoted-key", '      - "run": {command}\n', ""),
+    ("single-quoted-key", "      - 'run': {command}\n", ""),
+    ("flow-mapping", "      - {{run: {command}}}\n", ""),
+    ("flow-mapping-beside-name", "      - {{name: Later, run: {command}}}\n", "Later"),
+)
+
+#: The two shells an unread step would hide from the guard.
+_STEP_OPENER_COMMANDS = ("uv run python -m pytest -m gpu -q", "uv sync --all-extras")
+
+#: Keys that may legally open a step without being an opener the specs know.
+_ORPHAN_STEP_ITEMS: tuple[tuple[str, str], ...] = (
+    (
+        "if-first",
+        "      - if: always()\n        run: uv run python -m pytest -m gpu -q\n",
+    ),
+    (
+        "env-first",
+        "      - env:\n          PYTHONPATH: tests\n"
+        "        run: uv run python -m pytest -m gpu -q\n",
+    ),
+    (
+        "timeout-first",
+        "      - timeout-minutes: 5\n        run: uv run python -m pytest -m gpu -q\n",
+    ),
+)
+
+#: A step that declares two ``run:`` keys: the second must never replace the first.
+_DUPLICATE_RUN_DOCUMENT = """\
+jobs:
+  gpu:
+    runs-on: [self-hosted, gpu]
+    steps:
+      - name: Sync the GPU runtime
+        run: uv sync --frozen --extra inference-gpu
+        run: uv run python -m pytest -m gpu -q
+"""
+
+#: A step item the reader cannot attribute to the list it sits in.
+_UNREADABLE_STEP_ITEMS: tuple[tuple[str, str], ...] = (
+    ("bare-scalar", "      - uv sync --all-extras\n"),
+    ("misfit-indent", "        - run : uv run python -m pytest -m gpu -q\n"),
+    (
+        "duplicate-flow-run",
+        "      - {run: uv sync --all-extras, run: uv run python -m pytest -m gpu -q}\n",
+    ),
+)
+
+#: The spellings a job key may take; the bare row is the shipped file's own.
+_JOB_KEY_SPELLINGS: tuple[tuple[str, str], ...] = (
+    ("bare", "  cheap:\n    runs-on: ubuntu-latest\n"),
+    ("double-quoted", '  "cheap":\n    runs-on: ubuntu-latest\n'),
+    ("single-quoted", "  'cheap':\n    runs-on: ubuntu-latest\n"),
+    ("padded-colon", "  cheap :\n    runs-on: ubuntu-latest\n"),
+    ("commented-key", "  cheap:  # the cheap lane\n    runs-on: ubuntu-latest\n"),
+)
+
+#: Job entries the line reader cannot read; both are legal YAML.
+_UNREADABLE_JOB_ENTRIES: tuple[tuple[str, str], ...] = (
+    ("no-colon", "  cheap\n"),
+    ("inline-body", "  cheap: {runs-on: ubuntu-latest}\n"),
+)
+
+
+def _workflow_after_the_sync(item: str) -> str:
+    """Return a one-job workflow whose sync step is followed by one list item.
+
+    Args:
+        item: The item's lines, dash and indentation included.
+
+    Returns:
+        The workflow document, ending with the item.
+
+    """
+    return (
+        "jobs:\n"
+        "  gpu:\n"
+        "    runs-on: [self-hosted, gpu]\n"
+        "    steps:\n"
+        "      - name: Sync the GPU runtime\n"
+        "        run: uv sync --frozen --extra inference-gpu\n"
+    ) + item
+
+
+def _workflow_with_second_job(entry: str) -> str:
+    """Return a one-job workflow followed by one more job entry.
+
+    Args:
+        entry: The job's lines, key and indentation included.
+
+    Returns:
+        The workflow document, ending with the job.
+
+    """
+    return (
+        "jobs:\n"
+        "  gpu:\n"
+        "    runs-on: [self-hosted, gpu]\n"
+        "    steps:\n"
+        "      - run: .venv/bin/python -m pytest -m gpu -q\n"
+    ) + entry
+
+
+@pytest.mark.parametrize(
+    ("template", "command", "name"),
+    [
+        pytest.param(template, command, name, id=f"{identifier}-{index}")
+        for index, command in enumerate(_STEP_OPENER_COMMANDS)
+        for identifier, template, name in _STEP_OPENER_TEMPLATES
+    ],
+)
+def test_the_step_reader_reads_every_spelling_of_a_step_opener(
+    template: str, command: str, name: str
+) -> None:
+    """A quoted, padded or flow-mapping opener is the same step as the plain one.
+
+    The reader normalises the key rather than listing the spellings, so the two
+    shells an unnamed step could hide — a ``uv run`` that re-resolves the
+    environment and an ``--all-extras`` sync — are read from every spelling, and a
+    flow mapping that names its step beside its shell is split rather than read as
+    one entry.
+    """
+    observed = [
+        (step.name, step.run)
+        for step in _steps(_workflow_after_the_sync(template.format(command=command)))
+    ]
+
+    assert observed == [
+        ("Sync the GPU runtime", "uv sync --frozen --extra inference-gpu"),
+        (name, command),
+    ], (
+        "a list item opens a step whether its key is quoted, carries a space before the "
+        "colon or is written as a flow mapping; a step the reader cannot see is a shell "
+        f"the guard never judges, and the reader saw {observed}"
+    )
+
+
+@pytest.mark.parametrize("item", [pytest.param(item, id=name) for name, item in _ORPHAN_STEP_ITEMS])
+def test_an_item_with_no_opener_key_opens_its_own_step(item: str) -> None:
+    """An item the reader cannot name still owns its body; the step above keeps its own."""
+    observed = [(step.name, step.run) for step in _steps(_workflow_after_the_sync(item))]
+
+    assert observed == [
+        ("Sync the GPU runtime", "uv sync --frozen --extra inference-gpu"),
+        ("", "uv run python -m pytest -m gpu -q"),
+    ], (
+        "every list item inside `steps:` opens a step, so a `run:` line under an `if:`, "
+        "`env:` or `timeout-minutes:` opener belongs to that step; a reader that does not "
+        "open it overwrites the previous step's body and reports a misleading failure; the "
+        f"reader saw {observed}"
+    )
+
+
+def test_the_step_reader_never_replaces_a_body_it_already_read() -> None:
+    """A second ``run:`` key in one step is refused, never silently substituted."""
+    with pytest.raises(WorkflowShapeError):
+        _steps(_DUPLICATE_RUN_DOCUMENT)
+
+
+@pytest.mark.parametrize(
+    "item", [pytest.param(item, id=name) for name, item in _UNREADABLE_STEP_ITEMS]
+)
+def test_the_step_reader_refuses_an_item_it_cannot_open(item: str) -> None:
+    """An item the reader cannot read is reported, never dropped from the list."""
+    with pytest.raises(WorkflowShapeError):
+        _steps(_workflow_after_the_sync(item))
+
+
+@pytest.mark.parametrize(
+    "entry", [pytest.param(entry, id=name) for name, entry in _JOB_KEY_SPELLINGS]
+)
+def test_the_job_reader_reads_every_spelling_of_a_job_key(entry: str) -> None:
+    """A quoted or padded job key is still a job, so its runner is still read.
+
+    The ``bare`` and ``commented-key`` rows are the calibration controls: the
+    spellings the shipped file could use must keep reading as a job, so the spec
+    cannot pass by refusing everything.
+    """
+    observed = list(_jobs(_workflow_with_second_job(entry)))
+
+    assert observed == ["gpu", "cheap"], (
+        "every key inside `jobs:` is a job, whatever its quoting or the space before its "
+        "colon; a job the reader cannot see keeps its `runs-on` out of the runner pins; "
+        f"the reader saw {observed}"
+    )
+
+
+@pytest.mark.parametrize(
+    "entry", [pytest.param(entry, id=name) for name, entry in _UNREADABLE_JOB_ENTRIES]
+)
+def test_the_job_reader_refuses_an_entry_it_cannot_read(entry: str) -> None:
+    """A job entry the reader cannot read fails the guard instead of disappearing."""
+    with pytest.raises(WorkflowShapeError):
+        _jobs(_workflow_with_second_job(entry))
 
 
 def test_both_embedded_scripts_parse(repo_root: Path) -> None:
