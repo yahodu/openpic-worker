@@ -460,6 +460,50 @@ MARKED_TRAILING_AFTER_HASH_STRING_SOURCE = (
     'logger = Logger(sink, level="#t")  # logger-context-exempt: proves the refusal\n'
 )
 
+#: The same spoof in a single-quoted literal: the delimiter style is a matter of
+#: taste, so a scanner that tracks only ``"`` must not read this ``#`` as a comment.
+MARKER_IN_A_SINGLE_QUOTED_STRING_SOURCE = (
+    "logger = Logger(sink, level='# logger-context-exempt: spoofed')\n"
+)
+
+#: The spoof behind an escaped quote: a scanner that toggles on every ``"`` ends
+#: the literal at ``\"`` and reads the marker as a comment.
+MARKER_IN_AN_ESCAPED_QUOTE_STRING_SOURCE = (
+    'logger = Logger(sink, level="\\"# logger-context-exempt: spoofed")\n'
+)
+
+#: The spoof inside a triple-quoted literal, which opens and closes with three
+#: delimiters rather than one.
+MARKER_IN_A_TRIPLE_QUOTED_STRING_SOURCE = (
+    'logger = Logger(sink, level="""# logger-context-exempt: spoofed""")\n'
+)
+
+#: The spoof inside an f-string literal, whose ``f`` prefix does not make the
+#: ``#`` a comment.
+MARKER_IN_AN_F_STRING_SOURCE = 'logger = Logger(sink, level=f"# logger-context-exempt: spoofed")\n'
+
+#: The spoof split across two implicitly concatenated literals: the ``#`` is in
+#: the first and the marker text in the second, so neither opens a comment.
+MARKER_IN_IMPLICITLY_CONCATENATED_STRINGS_SOURCE = (
+    'logger = Logger(sink, level="#" "logger-context-exempt: spoofed")\n'
+)
+
+#: The spoof shapes, one row each, so a scanner that knows only one delimiter
+#: style cannot answer for the rest.
+MARKER_IN_OTHER_STRING_SHAPES: tuple[tuple[str, str], ...] = (
+    ("single-quoted", MARKER_IN_A_SINGLE_QUOTED_STRING_SOURCE),
+    ("escaped-quote", MARKER_IN_AN_ESCAPED_QUOTE_STRING_SOURCE),
+    ("triple-quoted", MARKER_IN_A_TRIPLE_QUOTED_STRING_SOURCE),
+    ("f-string", MARKER_IN_AN_F_STRING_SOURCE),
+    ("implicit-concat", MARKER_IN_IMPLICITLY_CONCATENATED_STRINGS_SOURCE),
+)
+
+#: A real trailing comment after a single-quoted literal that holds a ``#`` still
+#: exempts: neither quote style makes a line unexemptable.
+MARKED_TRAILING_AFTER_SINGLE_QUOTED_HASH_SOURCE = (
+    "logger = Logger(sink, level='#t')  # logger-context-exempt: proves the refusal\n"
+)
+
 #: The files the tree uses for its own logger construction sites. The scan must
 #: read all three, or the empty result below would prove nothing.
 KNOWN_CONSTRUCTION_FILES = frozenset(
@@ -691,6 +735,62 @@ class TestTheMarkerIsACommentNotAStringLiteral:
         assert violations == [], (
             "a real trailing marker must still exempt a construction whose level argument "
             f"holds a '#', got {violations}: {MARKED_TRAILING_AFTER_HASH_STRING_SOURCE!r}"
+        )
+
+
+class TestTheMarkerCannotHideInAnyStringLiteralShape:
+    """A ``#`` inside **any** string literal opens no comment, whatever its shape.
+
+    :class:`TestTheMarkerIsACommentNotAStringLiteral` owns the two double-quoted
+    spoofs and the trailing-after-a-hash row; :class:`TestTheExemptionMarker`
+    owns the documented placements, the unreasoned marker and the stale marker.
+    This class widens the "a string is not a comment" rule to the remaining
+    quoting shapes, so a reader that knows only one delimiter style cannot keep
+    the rule green by accident.
+
+    Each row is owned by a mutation of :func:`line_comments`, measured on this
+    module. A scanner that tracks only ``"`` reddens the single-quoted row and
+    no other, which is the reader the double-quoted rows above cannot see. A
+    scanner that also toggles on an escaped delimiter reddens the escaped-quote
+    row. The triple-quoted, f-string and implicitly concatenated rows, like the
+    two double-quoted spoofs, are owned by a scanner that splits the line on the
+    first ``#`` — the shape this guard replaced. The trailing row is owned by an
+    over-cautious reader that refuses any line whose literal spells a hash.
+    """
+
+    @pytest.mark.parametrize(
+        ("shape", "source"),
+        MARKER_IN_OTHER_STRING_SHAPES,
+        ids=[shape for shape, _ in MARKER_IN_OTHER_STRING_SHAPES],
+    )
+    def test_a_marker_inside_another_string_shape_on_the_construction_line_does_not_exempt(
+        self, shape: str, source: str
+    ) -> None:
+        """The spoof is data, so the construction is reported as missing its context."""
+        violations = logger_context_violations(((SAMPLE_LABEL, source),))
+
+        assert len(violations) == 1, (
+            f"the {shape} marker is inside a string literal, so it must not exempt the "
+            f"construction, got {violations}: {source!r}"
+        )
+        assert violations[0].startswith(f"{SAMPLE_LABEL}:{_line_of(source)}:"), (
+            f"the {shape} construction's report must open with its path and line, got "
+            f"{violations[0]!r}"
+        )
+        assert "no process context" in violations[0], (
+            f"the {shape} spoof is a missing context, not a marker failure: {violations[0]!r}"
+        )
+
+    def test_a_trailing_comment_after_a_single_quoted_hash_string_still_exempts(self) -> None:
+        """The delimiter style must not decide whether a real trailing marker works."""
+        violations = logger_context_violations(
+            ((SAMPLE_LABEL, MARKED_TRAILING_AFTER_SINGLE_QUOTED_HASH_SOURCE),)
+        )
+
+        assert violations == [], (
+            "a real trailing marker must still exempt a construction whose single-quoted "
+            f"level argument holds a '#', got {violations}: "
+            f"{MARKED_TRAILING_AFTER_SINGLE_QUOTED_HASH_SOURCE!r}"
         )
 
 
