@@ -4,9 +4,11 @@ Contract: `docs/CONVENTIONS.md` §9 ("**Untrusted media.** Sniff magic bytes bef
 decode, cap decoded pixels and bytes, strip EXIF before any derivative is
 written") — the strip rule carries **no container qualifier** — §8.1
 (`unsupported_format` is an upload-guard gap and is logged `warn
-media.validation_gap`; `corrupt_image` means unreadable bytes), §6.4 (the gap
-event name) and `docs/API Contract.md` §5.1.1 (the container allow-list). Two
-accepted records are what these pins measure:
+media.validation_gap`; `corrupt_image` means unreadable bytes) and
+`docs/API Contract.md` §5.1.1 (the container allow-list). The
+`media.validation_gap` name itself is recorded in ADR-0018 D4 and its
+Consequences and in ADR-0016 D6 and its Consequences: the §6.4 event list does
+not carry it. Two accepted records are what these pins measure:
 
 - ADR-0016 D6: HEIC/HEIF are recognised by the magic sniff and cannot be decoded
   by the pinned Pillow build, so such an upload is "**reported as an unsupported
@@ -19,7 +21,11 @@ accepted records are what these pins measure:
 A refused container is a **passing** arm of both pins: `decode_image` answers
 `MediaRefused(unsupported_format)` before any inference is spent, and the stage
 logs exactly one `warn media.validation_gap`. Handing a marker into inference is
-not a pass. The other accepted arm is a working copy with the metadata stripped.
+not a pass. The other accepted arm is a working copy with the metadata stripped:
+"stripped" is structural, so the pin re-parses the bytes and requires the ASCII
+markers, the GPS IFD pointer (`0x8825`), the GPS sub-IFD and — for an AVIF —
+the GPS block inside its `Exif` item to be gone. Zeroing the two ASCII values the
+fixture plants while leaving the IFDs intact is not a pass.
 
 ``U3`` is a non-action pin: the existing JPEG `APP1` and PNG
 `eXIf`/`tEXt`/`iTXt` strip assertions stay exactly where they are
@@ -64,7 +70,7 @@ GPS_MARKER = b"GPSLatitude"
 #: The camera field every crafted container carries beside it.
 CAMERA_MARKER = b"ACME Camera"
 
-#: The one event a refused container is reported under (conventions §6.4).
+#: The one event a refused container is reported under (ADR-0018 D4, ADR-0016 D6).
 GAP_EVENT = "media.validation_gap"
 
 #: The detector floor the scripted face survives, so the embed call is reached too.
@@ -415,6 +421,69 @@ def _assert_no_metadata(data: bytes, *, subject: str) -> None:
     )
 
 
+def _assert_no_gps_fields(exif: Image.Exif, *, subject: str) -> None:
+    """Assert one parsed Exif block carries neither the GPS pointer nor its sub-IFD.
+
+    ``0x8825`` is the structural claim, not the marker: a payload that only zeroes
+    the ASCII values the fixture plants still carries the pointer and the latitude
+    rationals, so Pillow can still read the coordinates out of it.
+
+    Args:
+        exif: The Exif block Pillow parsed from the payload.
+        subject: The seam the bytes were read from, so a failure says where the
+            leak was observed.
+
+    """
+    pointer = exif.get(GPS_INFO_TAG)
+    assert pointer is None, (
+        f"{subject} must not carry the GPS IFD pointer 0x{GPS_INFO_TAG:04x}, got {pointer!r}"
+    )
+    sub_ifd = exif.get_ifd(GPS_INFO_TAG)
+    assert sub_ifd == {}, f"{subject} must not carry a GPS sub-IFD, got {sub_ifd!r}"
+
+
+def _assert_tiff_is_stripped(data: bytes, *, subject: str) -> None:
+    """Assert one TIFF payload carries no marker, no GPS pointer and no GPS sub-IFD.
+
+    The payload must still open, because stripping metadata may not cost the image,
+    and the Exif block must not reach the coordinates: ``GPSLatitude`` is a
+    sub-IFD of ``0x8825``, which is where a camera writes the latitude.
+
+    Args:
+        data: The bytes that would reach a derivative or the engine.
+        subject: The seam the bytes were read from.
+
+    """
+    _assert_no_metadata(data, subject=subject)
+    with Image.open(io.BytesIO(data)) as image:
+        assert image.size == (1, 1), f"{subject} must stay the 1x1 image it was, got {image.size}"
+        _assert_no_gps_fields(image.getexif(), subject=subject)
+
+
+def _assert_avif_is_stripped(data: bytes, *, subject: str) -> None:
+    """Assert one AVIF payload carries no marker and no GPS block in its ``Exif`` item.
+
+    The ``Exif`` item is the container's metadata attachment, so it is judged by
+    what it holds, not by whether it exists: an AVIF whose item survives still
+    holds the GPS block even when the two ASCII values are zeroed, while a strip
+    that leaves an empty item behind has removed nothing else. Both shapes must
+    therefore be measured on the item's contents and on the parsed Exif.
+
+    Args:
+        data: The bytes that would reach a derivative or the engine.
+        subject: The seam the bytes were read from.
+
+    """
+    _assert_no_metadata(data, subject=subject)
+    with Image.open(io.BytesIO(data)) as image:
+        assert image.size == (1, 1), f"{subject} must stay the 1x1 image it was, got {image.size}"
+        item = image.info.get("exif", b"")
+        assert not item or (
+            GPS_MARKER not in item and struct.pack("<H", GPS_INFO_TAG) not in item
+        ), f"{subject} must carry no AVIF Exif metadata, got an item of {len(item)} bytes"
+        _assert_no_gps_fields(image.getexif(), subject=subject)
+
+
 def _assert_one_gap_line(sink: MemorySink) -> None:
     """Assert one refusal was reported as exactly one ``warn`` validation gap.
 
@@ -440,15 +509,18 @@ class TestNoAllowListedContainerReachesTheEngineWithMetadata:
     builds the working copy every consumer reads, and ``detect_and_embed``, whose
     payload is the argument the engine actually receives. A refusal is
     ``unsupported_format`` with ``retryable`` false and one ``warn
-    media.validation_gap``; a decoded working copy must carry no marker. A stage
-    that decodes the container and hands the marker to the engine fails, and so
-    does a stage that misclassifies the container as ``corrupt_image``.
+    media.validation_gap``; a decoded working copy must carry no marker **and** no
+    GPS metadata, which is parsed back out of the bytes: the ``0x8825`` pointer,
+    the GPS sub-IFD and, for an AVIF, the GPS block inside its ``Exif`` item must
+    all be gone. A stage that decodes the container and hands the marker or the GPS
+    block to the engine fails, and so does a stage that misclassifies the container
+    as ``corrupt_image``.
 
     The existing JPEG and PNG pins are untouched (U3).
     """
 
     def test_the_working_copy_a_tiff_becomes_carries_no_gps_marker(self) -> None:
-        """A TIFF's GPS IFD and Make tag must not survive into the working copy."""
+        """A TIFF's GPS pointer, its GPS sub-IFD and its Make tag must not survive."""
         raw = _tiff_with_gps()
         assert GPS_MARKER in raw and CAMERA_MARKER in raw, "the fixture must carry metadata"
         assert struct.pack("<H", GPS_INFO_TAG) in raw, (
@@ -467,7 +539,7 @@ class TestNoAllowListedContainerReachesTheEngineWithMetadata:
             assert decoded.format is MediaFormat.tiff, (
                 f"the bytes decide the container, got {decoded.format!r}"
             )
-            _assert_no_metadata(decoded.data, subject="the TIFF working copy")
+            _assert_tiff_is_stripped(decoded.data, subject="the TIFF working copy")
 
     async def test_the_stage_hands_the_engine_a_tiff_without_its_gps_marker(self) -> None:
         """Neither the detector nor the embedder may see the TIFF's metadata."""
@@ -489,9 +561,11 @@ class TestNoAllowListedContainerReachesTheEngineWithMetadata:
             _assert_one_gap_line(sink)
         else:
             assert len(engine.detect_calls) == 1, "one detection call per image"
-            _assert_no_metadata(engine.detect_calls[0], subject="the bytes detect received")
+            _assert_tiff_is_stripped(engine.detect_calls[0], subject="the bytes detect received")
             assert len(engine.embed_calls) == 1, "one embedding call per image"
-            _assert_no_metadata(engine.embed_calls[0], subject="the bytes embed_batch received")
+            _assert_tiff_is_stripped(
+                engine.embed_calls[0], subject="the bytes embed_batch received"
+            )
             assert records_for(sink, GAP_EVENT) == [], "a decoded container is not a gap"
 
     def test_the_working_copy_an_avif_becomes_carries_no_exif_item(self) -> None:
@@ -511,7 +585,7 @@ class TestNoAllowListedContainerReachesTheEngineWithMetadata:
             assert decoded.format is MediaFormat.avif, (
                 f"the bytes decide the container, got {decoded.format!r}"
             )
-            _assert_no_metadata(decoded.data, subject="the AVIF working copy")
+            _assert_avif_is_stripped(decoded.data, subject="the AVIF working copy")
 
     async def test_the_stage_hands_the_engine_an_avif_without_its_exif_item(self) -> None:
         """Neither the detector nor the embedder may see the AVIF's Exif item."""
@@ -533,9 +607,11 @@ class TestNoAllowListedContainerReachesTheEngineWithMetadata:
             _assert_one_gap_line(sink)
         else:
             assert len(engine.detect_calls) == 1, "one detection call per image"
-            _assert_no_metadata(engine.detect_calls[0], subject="the bytes detect received")
+            _assert_avif_is_stripped(engine.detect_calls[0], subject="the bytes detect received")
             assert len(engine.embed_calls) == 1, "one embedding call per image"
-            _assert_no_metadata(engine.embed_calls[0], subject="the bytes embed_batch received")
+            _assert_avif_is_stripped(
+                engine.embed_calls[0], subject="the bytes embed_batch received"
+            )
             assert records_for(sink, GAP_EVENT) == [], "a decoded container is not a gap"
 
 
