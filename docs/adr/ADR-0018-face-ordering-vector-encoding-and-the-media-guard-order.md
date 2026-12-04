@@ -36,10 +36,12 @@ Three forces meet here.
    detection", while OP-169's U11 requires "embed is called once per image with
    all crops batched: a five-face image produces one call, not five". The OP-168
    follow-up (t_5abfe3e0) pins the port surface as `load`, `detect`,
-   `embed(image, detection)`, `close` (ADR-0017) and its engine card is written
-   against that surface, so this record may not reopen the port. It resolves the
-   disagreement by adding a **pipeline-level** batched seam, so ADR-0015 stays
-   true as written and nothing in it is superseded.
+   `embed(image, detection)`, `close`. That record is reserved as
+   ADR-0017 (`t_d7d61982`, in flight when this record was written, so the number
+   named a reservation and not a file) — its engine card is written against that
+   surface, so this record may not reopen the port. It resolves the disagreement
+   by adding a **pipeline-level** batched seam, so ADR-0015 stays true as written
+   and nothing in it is superseded.
 
 The decoder question is settled outside this record: the runtime will carry
 `Pillow` and `numpy` as runtime dependencies and `onnxruntime`/`onnxruntime-gpu`
@@ -94,8 +96,9 @@ config edit must not silently disable a denial-of-service guard.
 untouched.** A new pipeline-facing protocol (`FaceStageEngine`: async `detect`
 and async `embed_batch`) is what `detect_and_embed` drives; `EngineHost`
 implements it with one off-loop call that fans out to the port's per-face
-`embed`. `InferencePort` keeps `embed(image, detection)` exactly as ADR-0017
-delivers it, so no adapter changes and no engine card has to invent a method.
+`embed`. `InferencePort` keeps `embed(image, detection)` exactly as the record
+reserved as ADR-0017 (`t_d7d61982`) fixes it, so no adapter changes and no engine
+card has to invent a method.
 **This adds a seam; it supersedes nothing in ADR-0015.** ADR-0015's sentence —
 "embedding is one call per face, because the port's pinned signature takes one
 detection" — stays true, because the host's batch fans out to exactly those
@@ -132,8 +135,9 @@ a violation reddens one file instead of the shared guard module.
   parser, and the pixel cap before any allocation.
 - The stored document is the index form; no query-time conversion exists, so a
   vector that was not encoded here cannot be searched.
-- The port stays as ADR-0017 pins it, so the onnx adapter and the fake keep one
-  surface, and the batching requirement is met by the host the pipeline drives.
+- The port stays as ADR-0017 (`t_d7d61982`) pins it, so the onnx adapter and the
+  fake keep one surface, and the batching requirement is met by the host the
+  pipeline drives.
 - A container the stripper cannot sanitise (TIFF, AVIF, HEIC/HEIF) currently
   keeps its metadata: `strip_exif` covers JPEG and PNG only, so those three
   formats are a recorded gap and need their own card before the upload allow-list
@@ -166,10 +170,10 @@ a violation reddens one file instead of the shared guard module.
 
 - **What it was:** add `embed_batch` to `InferencePort` and implement it in both
   adapters.
-- **Rejected because:** the port is the swap surface ADR-0017 has just pinned and
-  the engine card is written against it; changing it would force a test edit of
-  the delivered conformance doubles and reopen a decision for no gain. The seam
-  the pipeline drives can batch without touching the port.
+- **Rejected because:** the port is the swap surface ADR-0017 (`t_d7d61982`) pins
+  and the engine card is written against it; changing it would force a test edit
+  of the delivered conformance doubles and reopen a decision for no gain. The
+  seam the pipeline drives can batch without touching the port.
 
 ### Keep the per-face call and narrow U11 to the detection call
 
