@@ -31,6 +31,7 @@ __all__ = [
     "MediaAssetStatus",
     "MediaKind",
     "ModelKeys",
+    "ModelSource",
     "PlatformSettingsDoc",
     "ProcessingState",
     "ProcessingStatus",
@@ -500,6 +501,17 @@ class Thresholds(ReadModel):
     review_floor: float
 
 
+class ModelSource(ReadModel):
+    """The provenance of a face model's artifacts (schema §17.2, ADR-0017 §1).
+
+    ``repo`` is the pack the artifacts come from and it selects the preprocessing
+    (ADR-0017 §2); ``revision`` is provenance only and never a selector (§3).
+    """
+
+    repo: str
+    revision: str | None = None
+
+
 class FaceModelDoc(ReadModel):
     """A ``faceModels`` document as the worker reads it (schema §17.2).
 
@@ -519,6 +531,7 @@ class FaceModelDoc(ReadModel):
     status: FaceModelStatus
     activated_at: UtcDateTime | None = None
     retired_at: UtcDateTime | None = None
+    source: ModelSource | None = None
 
     @field_validator("role", mode="before")
     @classmethod
