@@ -207,6 +207,10 @@ class OnnxInferenceEngine:
         one executor instead of the event loop: a reload must leave the heartbeat and the
         lease renewal running (ADR-0015, conventions §8).
 
+        A successful load releases the sessions it replaces, exactly once and only after
+        the new set is complete; a failed one leaves the previous set open and serving
+        (ADR-0015 Consequences).
+
         Args:
             model_set: The resolved set this process serves.
             cache: The model cache every sub-model is fetched through.
@@ -244,6 +248,8 @@ class OnnxInferenceEngine:
                 session.close()
             message = f"the model set for space {model_set.space_key!r} could not be loaded"
             raise ModelLoadFailed(message) from error
+        for replaced in self._sessions.values():
+            replaced.close()
         self._profiles = dict(profiles)
         self._sessions = sessions
         self._model_set = model_set
