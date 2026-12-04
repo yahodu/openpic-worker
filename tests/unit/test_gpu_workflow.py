@@ -881,7 +881,12 @@ def _assigned_int(source: str, constant: str) -> int | None:
 
 
 def _collected_gpu_cases(repo_root: Path) -> int:
-    """Return how many cases a ``-m gpu`` run collects in this checkout.
+    """Return how many cases a ``-m gpu`` run collects from the GPU layer.
+
+    The collection is scoped to ``tests/gpu``, the layer ``EXPECTED_TESTS``
+    certifies. A whole-tree collection also imports every unrelated module, so an
+    in-flight RED whose module does not exist yet would redden this pin for a
+    reason that is not this lane's count.
 
     Args:
         repo_root: The checkout to collect in.
@@ -897,6 +902,7 @@ def _collected_gpu_cases(repo_root: Path) -> int:
         sys.executable,
         "-m",
         "pytest",
+        "tests/gpu",
         "-m",
         "gpu",
         "--collect-only",
@@ -921,10 +927,16 @@ def _collected_gpu_cases(repo_root: Path) -> int:
         f"pytest exited {result.returncode}: {(result.stdout + result.stderr)[-2000:]}"
     )
     match = _COLLECT_SUMMARY.search(result.stdout)
-    assert match is not None, (
-        f"the collection summary must state the case count; got {result.stdout[-2000:]!r}"
+    if match is not None:
+        return int(match.group(1))
+    counted = sum(
+        1 for line in result.stdout.splitlines() if line.startswith("tests/gpu/") and "::" in line
     )
-    return int(match.group(1))
+    assert counted > 0, (
+        "the collection output must state the case count, either as a summary line or as "
+        f"one node id per case; got {result.stdout[-2000:]!r}"
+    )
+    return counted
 
 
 def _table_row(text: str, first_cell: str) -> list[str] | None:
