@@ -128,7 +128,12 @@ async def detect_and_embed(
         decoded = decode_image(image, declared_mime=declared_mime, limits=limits)
     except MediaRefused as refusal:
         if refusal.code is ErrorCode.unsupported_format:
-            logger.log("warn", GAP_EVENT, code=refusal.code.value)
+            logger.log(
+                "warn",
+                GAP_EVENT,
+                code=refusal.code.value,
+                format=refusal.format.value if refusal.format is not None else None,
+            )
         raise
     _debug_stage(logger, "decode", started)
 

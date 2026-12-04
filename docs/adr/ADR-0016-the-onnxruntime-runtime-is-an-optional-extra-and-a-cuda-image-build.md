@@ -126,6 +126,20 @@ lane's work.
   a hard dependency, or changing the decoder, changes what every host installs,
   so it is not a configuration change.
 
+### Amendment 2026-12-04 — the byte cap classifies an over-cap HEIC/HEIF first
+
+D6's in-cap arm stands unchanged: a HEIC/HEIF payload the caps admit is still
+reported as `unsupported_format` and logged as one `warn media.validation_gap`
+line, never as corrupt bytes, until a HEIF plugin is provisioned. Since ADR-0018
+D3/D4 (the later record) the byte cap classifies a payload before any container
+question, so a HEIC/HEIF **over** the byte cap answers `corrupt_image` — the cap
+breach — and emits no `media.validation_gap` line. The refusal also carries the
+container `sniff_magic` identified, so the gap line names it and "not
+allow-listed" stays distinguishable from "allow-listed but unstrippable".
+
+D6's sentence is read as scoped to a payload the caps admit. Nothing in D6 is
+retracted, and no other decision above changes.
+
 ## Alternatives
 
 ### onnxruntime as a hard dependency
