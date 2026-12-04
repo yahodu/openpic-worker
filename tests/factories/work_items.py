@@ -14,6 +14,7 @@ override deliberately loses to the schema.
 
 from __future__ import annotations
 
+import importlib
 from typing import TYPE_CHECKING
 
 from openpic_worker.contracts.envelope import QueueKind
@@ -56,6 +57,11 @@ if TYPE_CHECKING:
 #: The attempt budget a generated processing state starts from; the clamp test
 #: overrides ``max_attempts`` explicitly.
 _ATTEMPT_BUDGET = 3
+
+#: The module and the name ADR-0017 §1 adds to the read model: ``FaceModelDoc.source``
+#: carries ``{ repo, revision }``, and that record is a boundary of its own.
+MODEL_SOURCE_MODULE = "openpic_worker.contracts.work_items"
+MODEL_SOURCE_NAME = "ModelSource"
 
 
 class ModelKeysFactory(ModelFactory[ModelKeys]):
@@ -540,6 +546,35 @@ def build_face_model(*, seed: int = DEFAULT_SEED, **overrides: object) -> FaceMo
 
     """
     return build(FaceModelDocFactory, seed=seed, **overrides)
+
+
+def build_model_source(*, seed: int = DEFAULT_SEED, **overrides: object) -> object:
+    """Build one model-provenance record, mirroring schema §17.2 and ADR-0017 §1.
+
+    The record arrives with ADR-0017's GREEN, so the model is looked up when the factory
+    is called and not when this module is imported: the factories package must stay
+    importable on the head that predates the field, where ``tests/unit/test_factories.py``
+    does not ask for this factory either.
+
+    Args:
+        seed: The generation seed.
+        **overrides: Field names that replace the generated value, e.g. the ``repo`` a row
+            names.
+
+    Returns:
+        The validated provenance record.
+
+    Raises:
+        AssertionError: When the contract carries no provenance model yet.
+
+    """
+    module = importlib.import_module(MODEL_SOURCE_MODULE)
+    model = getattr(module, MODEL_SOURCE_NAME, None)
+    assert model is not None, (
+        f"{MODEL_SOURCE_MODULE}.{MODEL_SOURCE_NAME} does not exist yet: ADR-0017 §1 makes "
+        "the registry source part of the read model, and a factory needs the model to build"
+    )
+    return build(ModelFactory.create_factory(model), seed=seed, **overrides)
 
 
 def build_face_settings(*, seed: int = DEFAULT_SEED, **overrides: object) -> FaceSettings:

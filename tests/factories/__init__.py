@@ -9,8 +9,9 @@ factory is one red spec rather than a silent gap.
 
 from __future__ import annotations
 
+import importlib
 from importlib.util import find_spec
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from openpic_worker.contracts.derivative import DerivativeCompleteRequest
 from openpic_worker.contracts.envelope import QueueEnvelope
@@ -71,6 +72,8 @@ from .report import (
     build_selfie_report_quality,
 )
 from .work_items import (
+    MODEL_SOURCE_MODULE,
+    MODEL_SOURCE_NAME,
     build_attendee_event_profile,
     build_event_image,
     build_face_model,
@@ -78,6 +81,7 @@ from .work_items import (
     build_last_error,
     build_media_asset,
     build_model_keys,
+    build_model_source,
     build_pipeline_settings,
     build_platform_settings,
     build_processing_state,
@@ -154,6 +158,7 @@ __all__ = [
     "build_last_error",
     "build_media_asset",
     "build_model_keys",
+    "build_model_source",
     "build_pipeline_settings",
     "build_platform_settings",
     "build_processing_state",
@@ -183,3 +188,14 @@ if find_spec(INFERENCE_CONTRACT_MODULE) is not None:
     FACTORIES[FaceDetection] = build_face_detection
     FACTORIES[FaceEmbedding] = build_face_embedding
     __all__ += ["build_bounding_box", "build_face_detection", "build_face_embedding"]
+
+#: ADR-0017 §1 adds the provenance record to the contract, and the coverage spec in
+#: ``tests/unit/test_factories.py`` owes one factory per boundary model. The registry lists
+#: it only while the model exists, so this package imports on both sides of that boundary.
+_PROVENANCE_MODEL = getattr(
+    importlib.import_module(MODEL_SOURCE_MODULE),
+    MODEL_SOURCE_NAME,
+    None,
+)
+if _PROVENANCE_MODEL is not None:
+    FACTORIES[_PROVENANCE_MODEL] = cast("Callable[..., BaseModel]", build_model_source)
