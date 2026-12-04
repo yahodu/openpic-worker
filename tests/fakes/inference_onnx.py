@@ -37,6 +37,7 @@ __all__ = [
     "RUN_EXITED",
     "SESSION_CLOSED",
     "DetectionBox",
+    "FakeOnnxRuntime",
     "GatedSession",
     "GatedSessionFactory",
     "InferenceSessionDouble",
@@ -48,6 +49,9 @@ __all__ = [
     "RunRecord",
     "SessionCall",
     "SessionPlan",
+    "VendorExecutionMode",
+    "VendorSessionCall",
+    "VendorSessionOptions",
     "scrfd_outputs",
 ]
 
@@ -582,3 +586,85 @@ def detection_cell(
         f"the cell ({column}, {row}) is outside a {level_width}x{level_height} grid"
     )
     return column, row
+
+
+class VendorExecutionMode:
+    """The two ``ExecutionMode`` constants the adapter looks up by name.
+
+    The values are the constant names, not the vendor's integers: a spec reads which
+    constant the adapter asked for, and a hardcoded lookup for the other word is visible.
+    """
+
+    ORT_SEQUENTIAL = "ORT_SEQUENTIAL"
+    ORT_PARALLEL = "ORT_PARALLEL"
+
+
+@dataclass(slots=True)
+class VendorSessionOptions:
+    """The options one session is opened with: the three fields the adapter pins."""
+
+    execution_mode: str | None = None
+    intra_op_num_threads: int | None = None
+    inter_op_num_threads: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class VendorSessionCall:
+    """One vendor session construction: the model file, its options and the providers."""
+
+    path: str
+    options: VendorSessionOptions
+    providers: tuple[str, ...]
+
+
+class FakeOnnxRuntime:
+    """The vendor module as the adapter's lazy ``importlib`` call hands it over.
+
+    ADR-0017 §8 makes ``onnxruntime`` a load-time import and ADR-0016 keeps it out of the
+    merge gate, so the adapter opens its session through ``importlib.import_module``. A spec
+    that replaces that call with this double measures the constant the adapter selected and
+    whether a session was constructed at all, without installing the vendor extra.
+    """
+
+    def __init__(self) -> None:
+        """Start with no recorded import and no constructed session."""
+        #: Every module name the adapter asked ``importlib`` for, in order.
+        self.imported: list[str] = []
+        #: Every session construction, in order.
+        self.sessions: list[VendorSessionCall] = []
+        # The vendor's two namespaces, reached the way ``_vendor_factory`` reaches them.
+        self.ExecutionMode = VendorExecutionMode
+        self.SessionOptions = VendorSessionOptions
+        self.InferenceSession = self._record_session
+
+    def import_module(self, name: str) -> FakeOnnxRuntime:
+        """Record the requested module and stand in for it.
+
+        Args:
+            name: The module the adapter asked ``importlib`` for.
+
+        Returns:
+            This double, in place of ``onnxruntime``.
+
+        """
+        self.imported.append(name)
+        return self
+
+    def _record_session(
+        self, path: str, *, sess_options: VendorSessionOptions, providers: list[str]
+    ) -> object:
+        """Record one construction and return an opaque session.
+
+        Args:
+            path: The model file the adapter asked for.
+            sess_options: The options the adapter pinned, already written.
+            providers: The execution providers the adapter asked for.
+
+        Returns:
+            A placeholder session; a spec reads this call, never the object.
+
+        """
+        self.sessions.append(
+            VendorSessionCall(path=path, options=sess_options, providers=tuple(providers))
+        )
+        return object()

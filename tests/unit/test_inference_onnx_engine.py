@@ -25,6 +25,12 @@ four sessions it replaced without closing any of them (F1), and the vendor facto
 resolution ran off the loop with no spec observing it (F2). ``RecordingSessionFactory``
 therefore also counts the closes of the sessions it built and can be told to fail after a
 first successful load, which is what separates the two halves of a reload.
+
+The execution-mode word is pinned last (card ``t_e948ac9e``): ``_execution_mode`` is pure
+and refuses a word the adapter does not name, and ``_vendor_factory`` maps the word to the
+vendor constant by name. ``FakeOnnxRuntime`` doubles the lazily imported module, so both
+claims are measured on a host that installed no extra — a typo can no longer select
+``ORT_PARALLEL`` and drop ADR-0017 §7's single-threading unnoticed.
 """
 
 from __future__ import annotations
@@ -51,6 +57,7 @@ from fakes.inference_onnx import (
     RUN_EXITED,
     SESSION_CLOSED,
     DetectionBox,
+    FakeOnnxRuntime,
     GatedSessionFactory,
     RecordingSessionFactory,
     RunGate,
@@ -58,7 +65,11 @@ from fakes.inference_onnx import (
     scrfd_outputs,
 )
 from fixtures.inference_contract import build_model_set, solid_image_png
-from openpic_worker.adapters.inference.onnx import OnnxInferenceEngine
+from openpic_worker.adapters.inference.onnx import (
+    OnnxInferenceEngine,
+    _execution_mode,
+    _vendor_factory,
+)
 from openpic_worker.contracts.inference import Device
 from openpic_worker.contracts.work_items import FaceModelRole, ModelKeys
 from openpic_worker.inference.model_cache import ModelCache
@@ -1342,6 +1353,166 @@ class TestTheLazyImport:
         assert modules == [], (
             "build_engine with INFERENCE_BACKEND=fake must not import the vendor runtime, "
             f"but these modules were loaded: {modules}"
+        )
+
+
+class TestTheExecutionModeWord:
+    """ADR-0017 §7 — the adapter's two words pass, any other word is refused.
+
+    ``_execution_mode`` is pure and imports no runtime, so the refusal is measurable on a
+    host that installed no extra (ADR-0016). The defect this class exists to catch is the
+    silent fall-through: before the helper existed, every word but ``"sequential"`` mapped
+    to ``ORT_PARALLEL``, which drops §7's single-threading with no error anywhere.
+    """
+
+    @pytest.mark.parametrize("word", ["sequential", "parallel"], ids=["sequential", "parallel"])
+    def test_the_adapter_own_words_pass_through_unchanged(self, word: str) -> None:
+        """A word the adapter names comes back as it was given.
+
+        Args:
+            word: One of the two words the adapter names.
+
+        """
+        assert _execution_mode(word) == word, (
+            f"the adapter names {word!r}, so the helper must return it unchanged"
+        )
+
+    @pytest.mark.parametrize(
+        "word",
+        ["sequental", "", "Sequential", "sequential "],
+        ids=["misspelt", "empty", "capitalised", "trailing-space"],
+    )
+    def test_a_word_the_adapter_does_not_name_is_refused(self, word: str) -> None:
+        """Every other word is a caller defect, so it must not reach the vendor mapping.
+
+        Args:
+            word: A word the adapter does not name.
+
+        """
+        with pytest.raises(ValueError) as refusal:
+            _execution_mode(word)
+
+        message = str(refusal.value)
+        assert repr(word) in message, f"the refusal must name the word it rejected; got {message!r}"
+        assert "sequential" in message, (
+            f"the refusal must name the accepted word 'sequential'; got {message!r}"
+        )
+        assert "parallel" in message, (
+            f"the refusal must name the accepted word 'parallel'; got {message!r}"
+        )
+
+    @pytest.mark.parametrize("word", ["sequental", ""], ids=["misspelt", "empty"])
+    def test_the_refusal_is_not_a_retried_taxonomy_failure(self, word: str) -> None:
+        """A caller's typo is a code defect, so it must not carry a retryable verdict.
+
+        ``ModelLoadFailed`` is retryable (§8.1), which would loop the queue on a word that
+        can never become valid; the refusal must stay outside the taxonomy.
+
+        Args:
+            word: A word the adapter does not name.
+
+        """
+        with pytest.raises(ValueError) as refusal:
+            _execution_mode(word)
+
+        assert not getattr(refusal.value, "retryable", False), (
+            "an unknown execution-mode word is a caller defect, not infrastructure, so the "
+            f"refusal must not be retried; got {refusal.value!r}"
+        )
+        assert not isinstance(refusal.value, ModelLoadFailed), (
+            "the load-time failure is retryable infrastructure and must not stand for a "
+            f"caller's typo; got {refusal.value!r}"
+        )
+
+
+class TestTheVendorExecutionModeMapping:
+    """ADR-0017 §7 — the factory asks the runtime for the constant the word names.
+
+    ``_vendor_factory`` is the helper's only production caller and imports the vendor
+    lazily (ADR-0017 §8), so the module's ``importlib`` is replaced with
+    ``FakeOnnxRuntime``: each named word must select its own constant, and an unknown word
+    must refuse before ``InferenceSession`` is constructed at all.
+    """
+
+    @pytest.fixture()
+    def vendor_runtime(self, monkeypatch: pytest.MonkeyPatch) -> FakeOnnxRuntime:
+        """Install the runtime double the factory's lazy import returns.
+
+        Args:
+            monkeypatch: The seam that replaces the module's own ``importlib``.
+
+        Returns:
+            The double every spec in this class reads.
+
+        """
+        runtime = FakeOnnxRuntime()
+        monkeypatch.setattr("openpic_worker.adapters.inference.onnx.importlib", runtime)
+        return runtime
+
+    @pytest.mark.parametrize(
+        ("word", "constant"),
+        [("sequential", "ORT_SEQUENTIAL"), ("parallel", "ORT_PARALLEL")],
+        ids=["sequential", "parallel"],
+    )
+    def test_the_word_selects_the_vendor_constant_by_name(
+        self, tmp_path: Path, vendor_runtime: FakeOnnxRuntime, word: str, constant: str
+    ) -> None:
+        """One constant per word, so neither can be hardcoded for both.
+
+        Args:
+            tmp_path: The directory the model file is named in.
+            vendor_runtime: The runtime double and its recorded constructions.
+            word: The adapter word the factory is asked to map.
+            constant: The ``ExecutionMode`` name that word must select.
+
+        """
+        factory = _vendor_factory()
+
+        factory(
+            tmp_path / "detection.onnx",
+            providers=("CPUExecutionProvider",),
+            execution_mode=word,
+            intra_op_num_threads=1,
+            inter_op_num_threads=1,
+        )
+
+        assert vendor_runtime.imported == ["onnxruntime"], (
+            f"the factory must import the vendor module once, got {vendor_runtime.imported}"
+        )
+        selected = [call.options.execution_mode for call in vendor_runtime.sessions]
+        assert selected == [getattr(vendor_runtime.ExecutionMode, constant)], (
+            f"the word {word!r} must select {constant}, got {selected}"
+        )
+
+    @pytest.mark.parametrize("word", ["sequental", ""], ids=["misspelt", "empty"])
+    def test_an_unknown_word_refuses_before_a_session_is_constructed(
+        self, tmp_path: Path, vendor_runtime: FakeOnnxRuntime, word: str
+    ) -> None:
+        """The defect this pin exists for: an unknown word opened a parallel session.
+
+        Args:
+            tmp_path: The directory the model file is named in.
+            vendor_runtime: The runtime double and its recorded constructions.
+            word: A word the adapter does not name.
+
+        """
+        factory = _vendor_factory()
+
+        with pytest.raises(ValueError) as refusal:
+            factory(
+                tmp_path / "detection.onnx",
+                providers=("CPUExecutionProvider",),
+                execution_mode=word,
+                intra_op_num_threads=1,
+                inter_op_num_threads=1,
+            )
+
+        assert vendor_runtime.sessions == [], (
+            "an unknown execution-mode word must refuse before the vendor session is "
+            f"constructed; got {vendor_runtime.sessions}"
+        )
+        assert repr(word) in str(refusal.value), (
+            f"the refusal must name the word it rejected, got {str(refusal.value)!r}"
         )
 
 

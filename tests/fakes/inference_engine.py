@@ -90,6 +90,7 @@ class RecordingEngine:
         embed_failure: BaseException | None = None,
         block_seconds: float = 0.0,
         detections_per_image: int = 1,
+        requested_providers: tuple[str, ...] = (),
     ) -> None:
         """Bind the device, the failures and the interval each call blocks for.
 
@@ -100,9 +101,12 @@ class RecordingEngine:
             embed_failure: The failure ``embed`` raises instead of embedding.
             block_seconds: How long one ``detect`` blocks its thread.
             detections_per_image: How many faces one non-empty image holds.
+            requested_providers: The provider order this engine asked its runtime
+                for; a fake runs no runtime, so the spec binds the fact.
 
         """
         self.device = device
+        self.requested_providers = requested_providers
         self.model_keys = ModelKeys(detection="", recognition="")
         self.loads = 0
         self.detects = 0
