@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Protocol, TypeVar, cast
 from bson import ObjectId
 
 from openpic_worker.adapters.mongo.errors import DRIVER_ERROR, DUPLICATE_KEY_ERROR
+from openpic_worker.adapters.mongo.writes import upsert_one
 from openpic_worker.contracts._base import ReadModel
 from openpic_worker.contracts.work_items import ProcessingStatus
 from openpic_worker.repositories.collections import (
@@ -37,7 +38,7 @@ from openpic_worker.repositories.collections import (
 from openpic_worker.runtime.errors import ClassifiedError, to_taxonomy
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Sequence
     from datetime import timedelta
     from typing import NoReturn
 
@@ -94,6 +95,12 @@ class _AsyncCollectionPort(Protocol):
         session: ClientSessionPort | None = None,
     ) -> Mapping[str, object] | None:
         """Atomically update one document and answer the driver's copy of it."""
+        ...
+
+    async def bulk_write(
+        self, requests: object, *, session: ClientSessionPort | None = None
+    ) -> object:
+        """Apply one batch of writes and answer the driver's result."""
         ...
 
 
@@ -370,6 +377,20 @@ class _ScopedCollection:
             self._criteria(criteria), update, session=session
         )
 
+    async def bulk_upsert(
+        self, pairs: Sequence[tuple[Mapping[str, object], Mapping[str, object]]]
+    ) -> None:
+        """Upsert many documents in one batch, every filter scoped to the tenant.
+
+        Args:
+            pairs: One ``(filter, update)`` pair per document; the tenant id is
+                prepended to each filter, so a batch cannot reach another tenant.
+
+        """
+        await self._collection.bulk_write(
+            [upsert_one(self._criteria(criteria), update) for criteria, update in pairs]
+        )
+
 
 class _Handle:
     """The shared plumbing: the partition guard, the decode and the classification."""
@@ -596,6 +617,28 @@ class TenantRepository(_Handle):
             self._raise_classified(failure)
         return _decode(document)
 
+    async def bulk_upsert(
+        self, name: str, pairs: Sequence[tuple[Mapping[str, object], Mapping[str, object]]]
+    ) -> None:
+        """Upsert many documents of one collection in a single batch.
+
+        The scoped collection prepends this handle's tenant id to every filter, so
+        a batch is tenant-bound exactly as a single update is.
+
+        Args:
+            name: The collection name.
+            pairs: One ``(filter, update)`` pair per document.
+
+        Raises:
+            ClassifiedError: When the driver refuses the batch; one error line is
+                logged and the failure is classified.
+
+        """
+        try:
+            await self.collection(name).bulk_upsert(pairs)
+        except DRIVER_ERROR as failure:
+            self._raise_classified(failure)
+
     @asynccontextmanager
     async def transaction(self) -> AsyncGenerator[ClientSessionPort]:
         """Open one session and commit it, aborting when the block raises.
@@ -816,3 +859,17 @@ class _Repository:
         return model.model_validate(
             _with_update(document, update), context={"logger": self._handle.logger}
         )
+
+    async def _bulk_upsert(
+        self,
+        collection: str,
+        pairs: Sequence[tuple[Mapping[str, object], Mapping[str, object]]],
+    ) -> None:
+        """Upsert many documents in one tenant-scoped batch.
+
+        Args:
+            collection: The collection name.
+            pairs: One ``(filter, update)`` pair per document.
+
+        """
+        await self._handle.bulk_upsert(collection, pairs)

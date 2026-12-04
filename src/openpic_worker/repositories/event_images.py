@@ -95,20 +95,41 @@ class EventImagesRepository(_Repository):
             {"$set": {"processing.leaseExpiresAt": self._handle.clock.now() + lease}},
         )
 
-    async def set_face_count(self, image_id: str, *, event_id: str, face_count: int) -> bool:
-        """Record the number of faces found in an event image.
+    async def set_face_count(
+        self,
+        image_id: str,
+        *,
+        event_id: str,
+        face_count: int,
+        worker_id: str | None = None,
+    ) -> bool:
+        """Record the number of faces found in an event image (schema §16.3).
+
+        Contract §10.3.1: when ``worker_id`` is given the update is lease-guarded
+        by ``processing.workerId``, so an item the sweep has reclaimed matches no
+        row and a lease-lost item writes nothing. The update itself touches
+        ``faceCount`` and nothing else (conventions §1.2); the terminal
+        ``processing.status`` belongs to the report route (conventions §1.3).
 
         Args:
             image_id: The event image's id.
             event_id: The event the envelope names.
             face_count: The detected face count.
+            worker_id: The worker whose lease must still be on the row; ``None``
+                skips the lease guard for a caller that owns no lease.
 
         Returns:
             ``True`` when the row matched.
 
         """
+        criteria: dict[str, object] = {
+            "_id": _object_id(image_id),
+            "eventId": _object_id(event_id),
+        }
+        if worker_id is not None:
+            criteria["processing.workerId"] = worker_id
         return await self._handle.update_one(
             EVENT_IMAGES,
-            {"_id": _object_id(image_id), "eventId": _object_id(event_id)},
+            criteria,
             {"$set": {"faceCount": face_count}},
         )
