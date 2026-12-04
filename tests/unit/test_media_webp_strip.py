@@ -290,7 +290,8 @@ def _pixel_bitstream(data: bytes) -> bytes:
     for kind, payload in _riff_chunks(data):
         if kind in _PIXEL_CHUNKS:
             return payload
-    pytest.fail(f"a WebP payload must carry a pixel chunk, got the chunks {_chunk_kinds(data)}")
+    message = f"a WebP payload must carry a pixel chunk, got the chunks {_chunk_kinds(data)}"
+    raise AssertionError(message)
 
 
 def _decoded(raw: bytes, *, subject: str) -> DecodedImage:
@@ -307,11 +308,12 @@ def _decoded(raw: bytes, *, subject: str) -> DecodedImage:
     try:
         return decode_image(raw)
     except MediaRefused as refusal:
-        pytest.fail(
+        message = (
             f"{subject} must decode: image/webp is allow-listed and the byte-level RIFF "
             "strip is the mandated arm, so a refusal is the withdrawn arm; got "
             f"{refusal.code.value}: {refusal.reason}"
         )
+        raise AssertionError(message) from refusal
 
 
 def _assert_no_metadata(data: bytes, *, subject: str) -> None:
@@ -570,10 +572,11 @@ class TestTheWebpStripIsTheMandatedArm:
         try:
             results = await _run_stage(engine, raw, logger=logger, model_set=model_set)
         except MediaRefused as refusal:
-            pytest.fail(
+            message = (
                 "the stage must not refuse a WebP: the byte-level RIFF strip is the mandated "
                 f"arm; got {refusal.code.value}: {refusal.reason}"
             )
+            raise AssertionError(message) from refusal
 
         assert len(results) == 1, "one detection is one face result"
         assert len(engine.detect_calls) == 1, "one detection call per image"
