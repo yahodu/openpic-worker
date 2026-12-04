@@ -10,8 +10,10 @@ Three residuals are pinned here, all measured on the fixed trunk ``8c03c24``:
    (type 7 UNDEFINED, type 1 BYTE) makes Pillow's ``getexif()`` answer ``bytes``. On
    the pre-fix head ``4f7f5a7`` that value reached ``int(...)`` and ``decode_image``
    raised ``ValueError``, a defect that escaped the refusal taxonomy (§8.1). The fix
-   treats such a value as upright; the admitted outcomes stay "a decoded, un-rotated
-   working copy" or ``MediaRefused``, and this file asserts nothing narrower.
+   treats such a value as upright, which ADR-0022 Consequences records as "the pixels
+   are left alone and the payload still decodes": that stated outcome is pinned by
+   ``test_a_non_conforming_orientation_type_still_decodes_upright``, while the row
+   beside it keeps the taxonomy guard, so nothing escapes as a bare exception.
 2. A TIFF keeps its ``Orientation`` tag through ``strip_exif`` because the tag is not
    one of the metadata tags that strip removes. ``decode_image`` therefore leaves the
    pixels alone (it must not turn them twice), and ``decode_frame`` applies the tag
@@ -40,7 +42,7 @@ from factories import build_face_settings
 from fixtures.inference_contract import build_model_set, memory_logger
 from openpic_worker.adapters.inference.preprocess import decode_frame
 from openpic_worker.contracts.inference import BoundingBox, FaceDetection, FaceEmbedding
-from openpic_worker.media.decode import decode_image
+from openpic_worker.media.decode import DecodedImage, decode_image
 from openpic_worker.media.guards import MediaRefused, strip_exif
 from openpic_worker.pipeline.faces import detect_and_embed
 from PIL import Image
@@ -408,6 +410,52 @@ def test_a_non_conforming_orientation_type_is_decoded_upright_or_refused(
         assert _bright_box(np.asarray(handed.convert("RGB"))) == _expected_box(), (
             "the working copy must hold the stored pixels un-rotated: a malformed tag "
             "is not a reason to turn the image"
+        )
+
+
+@pytest.mark.parametrize(
+    "field_type",
+    [
+        pytest.param(UNDEFINED_FIELD_TYPE, id="undefined"),
+        pytest.param(BYTE_FIELD_TYPE, id="byte"),
+    ],
+)
+def test_a_non_conforming_orientation_type_still_decodes_upright(field_type: int) -> None:
+    """A non-conforming Orientation type names no rotation, so the payload decodes.
+
+    ADR-0022 Consequences states this outcome: an ``Orientation`` entry whose
+    declared type is not an integer "names no rotation, so it is treated as upright:
+    the pixels are left alone and the payload still decodes". This pin states that
+    one outcome, where the row above keeps the taxonomy guard — a refusal is
+    admitted there so nothing escapes as a bare exception. Refusing the payload
+    instead (``MediaRefused(corrupt_image)``) passes the guard row and must fail
+    here.
+    """
+    payload = _malformed_payload(field_type)
+
+    assert isinstance(_orientation_tag(payload), bytes), (
+        "the fixture must stay malformed: Pillow answers bytes for a BYTE/UNDEFINED "
+        "Orientation entry, and an int here means the hand-built IFD0 is no longer the "
+        "shape this residual is about"
+    )
+
+    decoded = decode_image(payload)
+
+    assert isinstance(decoded, DecodedImage), (
+        f"a malformed Orientation type must still decode, got {type(decoded).__name__}"
+    )
+    assert (decoded.width, decoded.height) == (DISPLAY_WIDTH, DISPLAY_HEIGHT), (
+        "the reported dimensions stay the stored layout of the fixture, so the "
+        f"payload was not turned; got {(decoded.width, decoded.height)}"
+    )
+    with Image.open(io.BytesIO(decoded.data)) as handed:
+        assert handed.size == (DISPLAY_WIDTH, DISPLAY_HEIGHT), (
+            "a malformed Orientation type names no rotation, so the working copy "
+            f"keeps the pixels the file stored; got {handed.size}"
+        )
+        assert _bright_box(np.asarray(handed.convert("RGB"))) == _expected_box(), (
+            "the working copy must hold the stored pixels un-rotated: a tag Pillow "
+            "cannot read as an integer is not a reason to turn the image"
         )
 
 
