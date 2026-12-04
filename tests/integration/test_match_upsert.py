@@ -22,6 +22,7 @@ search) and §10.3.3.
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, cast, override
 
@@ -55,7 +56,7 @@ from pymongo.errors import OperationFailure
 from pymongo.monitoring import CommandListener
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
+    from collections.abc import AsyncIterator
 
     from pymongo.asynchronous.database import AsyncDatabase
 
@@ -271,8 +272,12 @@ class TestTheDriverSendsTheDecisionPipeline:
             "the driver must send the pipeline the builder produced; "
             f"sent {on_the_wire!r} for built {pipeline!r}"
         )
-        search = cast("Mapping[str, object]", on_the_wire[0]["$vectorSearch"])
-        event_filter = cast("Mapping[str, object]", search["filter"])
+        search = on_the_wire[0]["$vectorSearch"]
+        assert isinstance(search, Mapping), f"the first stage is not a vector search: {search!r}"
+        event_filter = search["filter"]
+        assert isinstance(event_filter, Mapping), (
+            f"the search filter is not a mapping: {event_filter!r}"
+        )
         assert search["queryVector"] == QUERY_VECTOR, "the query vector must survive encoding"
         assert event_filter["eventId"] == ObjectId(EVENT_ID), (
             "the event filter must be a BSON ObjectId on the wire"
