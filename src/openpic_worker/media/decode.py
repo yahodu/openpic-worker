@@ -2,8 +2,9 @@
 
 Contract: `docs/CONVENTIONS.md` §9 (sniff the magic, cap the bytes and the pixels,
 strip EXIF before any analysis) and §8.1 (a refusal is a taxonomy code), plus
-`docs/API Contract.md` §5.1.1 (the allow-list and ``maxFileBytes``) and ADR-0018 D3
-(the guard order) and D4 (the code mapping).
+`docs/API Contract.md` §5.1.1 (the allow-list and ``maxFileBytes``), ADR-0018 D3
+(the guard order) and D4 (the code mapping), and ADR-0022 (the EXIF orientation the
+strip removes is applied to the stripped pixels before the engine sees them).
 
 The order is the security property, not an implementation detail: ``sniff_magic``
 identifies the container first, and a payload whose magic it does not recognise is
@@ -27,7 +28,7 @@ import io
 from dataclasses import dataclass
 from typing import NoReturn, Protocol
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from openpic_worker.contracts.errors import ErrorCode
 from openpic_worker.media.guards import (
@@ -62,6 +63,16 @@ _PIXEL_OOM = "the decoder ran out of memory while decoding the image pixels"
 #: TIFF and AVIF all have a byte-level strip, so only the HEIF pair is refused
 #: rather than handed on with GPS (ADR-0016 D6, ADR-0020 D2).
 _UNSTRIPPABLE_FORMATS = frozenset({MediaFormat.heic, MediaFormat.heif})
+
+#: The TIFF/Exif tag that carries the display orientation (ADR-0022).
+_ORIENTATION_TAG = 0x0112
+
+#: The tag values ``ImageOps.exif_transpose`` acts on: a flip or a rotation.
+_ORIENTED_VALUES = frozenset({2, 3, 4, 5, 6, 7, 8})
+
+#: The quality an orientation re-encode pays. A media constant, not an operator
+#: knob: it is fidelity, and it changes only with the pinned orientation spec.
+_ORIENTED_QUALITY = 95
 
 
 class ImageDecoder(Protocol):
@@ -154,7 +165,9 @@ def decode_image(
     byte cap before any parse and before the unstrippable-container refusal, so an
     over-cap one is a ``corrupt_image`` cap breach (HEIC/HEIF included); the pixel
     cap runs on the measured header before the pixel decode, and the strip runs
-    before the decode, so the returned bytes carry no metadata. A HEIC/HEIF payload
+    before the decode, so the returned bytes carry no metadata. The orientation the
+    strip removed is then applied to the stripped pixels, so a phone JPEG reaches
+    the engine upright and still metadata-free (ADR-0022). A HEIC/HEIF payload
     the caps admit is refused instead, because its metadata cannot be stripped
     without a HEIF plugin, so it never yields a working copy (ADR-0016 D6 and its
     amendment of 2026-12-04).
@@ -167,7 +180,9 @@ def decode_image(
         decoder: The decode seam; production uses Pillow.
 
     Returns:
-        The decoded working copy, with the stripped bytes the engine must receive.
+        The decoded working copy, with the stripped, oriented bytes the engine must
+        receive; ``width`` and ``height`` stay the header dimensions the pixel cap
+        was measured on.
 
     Raises:
         MediaRefused: ``unsupported_format`` for a container outside the allow-list
@@ -189,6 +204,7 @@ def decode_image(
         enforce_limits(raw, width * height, limits=limits)
         working_copy = strip_exif(raw)
         _decode(decoder, working_copy)
+        working_copy = _apply_orientation(raw, working_copy)
     except MediaRefused as refusal:
         refusal.format = media_format
         raise
@@ -251,3 +267,66 @@ def _decode(decoder: ImageDecoder, raw: bytes) -> None:
         raise MediaRefused(ErrorCode.oom, _PIXEL_OOM) from failure
     except OSError as failure:
         raise MediaRefused(ErrorCode.corrupt_image, _UNREADABLE_PIXELS) from failure
+
+
+def _orientation(raw: bytes) -> int:
+    """Return the EXIF orientation a payload declares, or ``1`` (upright).
+
+    ``Image.open`` parses the container header and the Exif block only, so this is
+    not a pixel decode: it reads the tag the strip removes (ADR-0022). A payload
+    Pillow cannot open declares nothing here; the decoder seam owns that refusal,
+    and an untrusted entry whose type or value is not a usable orientation (Pillow
+    returns ``bytes`` for a BYTE/UNDEFINED-typed one) is treated the same way, so it
+    cannot escape the refusal taxonomy (conventions §8.1).
+
+    Args:
+        raw: The encoded payload.
+
+    Returns:
+        The tag's value when it names a rotation (``2``-``8``), otherwise ``1``.
+
+    """
+    try:
+        with Image.open(io.BytesIO(raw)) as opened:
+            value = opened.getexif().get(_ORIENTATION_TAG, 1)
+    except OSError:
+        return 1
+    return value if isinstance(value, int) and value in _ORIENTED_VALUES else 1
+
+
+def _apply_orientation(raw: bytes, working_copy: bytes) -> bytes:
+    """Turn the stripped pixels by the orientation the strip removed.
+
+    The strip is a byte rewrite (ADR-0018 D3, ADR-0020 D2), so the tag leaves with
+    the segment and the engine's ``decode_frame`` has nothing left to transpose.
+    This separate step applies the orientation to the **stripped** pixels: it
+    transplants the tag onto the working copy, transposes it and re-encodes in the
+    same container, which carries no tag. A tagged image therefore pays a second
+    decode and a lossy re-encode (ADR-0022). When the strip leaves the tag in place
+    (a TIFF IFD0, which Pillow's own loader applies, or an AVIF ``Exif`` item that
+    reaches ``decode_frame``), the pixels are left alone and never turned twice.
+
+    Args:
+        raw: The untrusted payload, the last place the tag exists.
+        working_copy: The stripped bytes.
+
+    Returns:
+        The stripped bytes with their pixels oriented, or the same bytes when there
+        is no orientation to apply.
+
+    """
+    orientation = _orientation(raw)
+    if orientation <= 1 or _orientation(working_copy) == orientation:
+        return working_copy
+    try:
+        with Image.open(io.BytesIO(working_copy)) as opened:
+            opened.getexif()[_ORIENTATION_TAG] = orientation
+            oriented = ImageOps.exif_transpose(opened)
+            output = io.BytesIO()
+            oriented.save(output, format=opened.format, quality=_ORIENTED_QUALITY)
+    except (OSError, ValueError):
+        # shortcut: a container Pillow cannot re-encode (it refuses the save with
+        # OSError or ValueError) keeps its sideways pixels; upgrade when one such
+        # container is allow-listed and carries a tag.
+        return working_copy
+    return output.getvalue()
