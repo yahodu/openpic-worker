@@ -17,6 +17,10 @@ than against one invented here.
 The thread a run happened on is recorded with the run: ADR-0017 §6 and ADR-0015 make the
 adapter's work happen on its one executor, and a thread id is the only way the outside
 world can observe that.
+
+The thread a close ran on is recorded the same way, and ``fail_close`` arms one session's
+release to raise before it counts: the release runs only after the whole promoted set is
+built, so a retired session that fails to release must not undo a promotion already decided.
 """
 
 from __future__ import annotations
@@ -135,6 +139,11 @@ class InferenceSessionDouble:
         self.input_name = INPUT_NAME
         self.runs: list[RunRecord] = []
         self.closes = 0
+        #: The thread of every close attempt, in the order they arrived. ADR-0015
+        #: §Decision puts the vendor adapter's work on the engine's one executor, and
+        #: the thread a close ran on is the only way the outside world can observe it.
+        self.close_threads: list[int] = []
+        self._close_error: BaseException | None = None
         self._output_names = tuple(output_names)
         self._script = script
         self._providers = tuple(providers)
@@ -201,8 +210,33 @@ class InferenceSessionDouble:
         return list(self._providers)
 
     def close(self) -> None:
-        """Release the session, counting the call so a spec can prove it happened once."""
+        """Record the thread, then release the session; a bound failure is raised instead.
+
+        ``closes`` counts the releases that returned, so a spec can prove one release
+        happened; ``close_threads`` records every attempt, so the thread is observable
+        even when the vendor release failed.
+
+        Raises:
+            BaseException: The failure bound with ``fail_close``, unchanged.
+
+        """
+        self.close_threads.append(threading.get_ident())
+        if self._close_error is not None:
+            raise self._close_error
         self.closes += 1
+
+    def fail_close(self, error: BaseException) -> None:
+        """Make every later ``close`` raise the given failure before it releases.
+
+        A reload spec needs one replaced session whose vendor release fails after the
+        promotion is already decided: the failure must neither leak the set that was
+        promoted nor stop the other replaced sessions from being released.
+
+        Args:
+            error: The failure every later close raises, unchanged.
+
+        """
+        self._close_error = error
 
 
 @dataclass

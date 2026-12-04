@@ -31,6 +31,13 @@ and refuses a word the adapter does not name, and ``_vendor_factory`` maps the w
 vendor constant by name. ``FakeOnnxRuntime`` doubles the lazily imported module, so both
 claims are measured on a host that installed no extra — a typo can no longer select
 ``ORT_PARALLEL`` and drop ADR-0017 §7's single-threading unnoticed.
+
+Two findings of the PR #265 review extend the same release: it ran its four vendor closes
+on the event loop, starving the heartbeat for the length of the release (F1 residual,
+conventions §8 and ADR-0015 §Decision), and a raising close escaped ``load`` as a bare
+``RuntimeError``, leaking the four freshly built sessions (F2 residual).
+``InferenceSessionDouble`` therefore records the thread of every close attempt and can be
+told to fail one, so both arms are observable without a clock.
 """
 
 from __future__ import annotations
@@ -1157,6 +1164,12 @@ class TestTheReload:
     dict, so the sessions it replaces are reachable only through the factory that built
     them: the same factory proves the pair — released on success, untouched on failure —
     and the promoted set's own space and width prove which set serves afterwards.
+
+    Two findings of the PR #265 review extend that release: it must run its vendor closes
+    on the engine's one executor rather than the event loop (conventions §8, ADR-0015
+    §Decision), and a raising close must neither take the promotion down nor leak the set
+    it promoted. ``InferenceSessionDouble.close_threads`` and ``fail_close`` are the two
+    observations those arms need; neither reads a clock.
     """
 
     async def test_a_successful_reload_closes_the_sessions_it_replaces(
@@ -1281,6 +1294,111 @@ class TestTheReload:
         assert embedding.vector == pytest.approx(
             _expectation(0, current.dimensions), rel=VECTOR_TOLERANCE
         ), "a failed reload must keep serving the previous set's vector"
+
+    async def test_a_reload_releases_the_replaced_sessions_on_the_executor_thread(
+        self, tmp_path: Path
+    ) -> None:
+        """A vendor close on the loop stalls the heartbeat for the length of the release.
+
+        ADR-0015 §Decision runs the vendor adapter on the engine's one executor, "never on
+        the loop", and conventions §8 forbids a blocking call on the loop: the PR #265
+        review measured four closes on the loop's thread and a 0.603 s inter-tick gap.
+        This pin reads the thread of every close, never a clock.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        current, promoted = _current_and_promoted()
+        harness = _harness(tmp_path, model_set=current, reload_sets=(promoted,))
+        loop_thread = threading.get_ident()
+        await _loaded(harness)
+        replaced = [harness.factory.session(key) for key in _session_keys(harness)]
+
+        await harness.engine.load(promoted, cache=harness.cache)
+
+        builders = {call.thread_id for call in harness.factory.calls}
+        released = [session.closes for session in replaced]
+        attempts = [session.close_threads for session in replaced]
+        assert released == [1, 1, 1, 1], (
+            "a successful reload must release each of the four sessions it replaces "
+            f"exactly once, got {released}"
+        )
+        assert all(len(threads) == 1 for threads in attempts), (
+            "each replaced session must be released once, so one close attempt each; "
+            f"got {attempts}"
+        )
+        released_on = {threads[0] for threads in attempts}
+        assert loop_thread not in released_on, (
+            "the release must not run a vendor close on the event loop's thread: the loop "
+            f"is thread {loop_thread} and the closes ran on {sorted(released_on)}"
+        )
+        assert released_on <= builders, (
+            "the release is blocking vendor work, so every close must run on a thread the "
+            f"engine's one executor built a session on; the closes ran on "
+            f"{sorted(released_on)} and the builds on {sorted(builders)}"
+        )
+
+    @pytest.mark.parametrize(
+        ("raising_index", "replaced_releases"),
+        [
+            (0, (0, 1, 1, 1)),
+            (2, (1, 1, 0, 1)),
+        ],
+        ids=["the-first-replaced-session", "a-middle-replaced-session"],
+    )
+    async def test_a_raising_close_still_promotes_the_set_and_leaks_nothing(
+        self, tmp_path: Path, raising_index: int, replaced_releases: tuple[int, ...]
+    ) -> None:
+        """A vendor release that throws must not undo the promotion it came after.
+
+        The engine has already built the whole new set when it releases the old one, so a
+        raising close is a failed release of a retired session: ``load`` must return, the
+        promoted set must serve, none of its four sessions may be closed, and the other
+        three replaced sessions must still be released. The release runs only after the
+        promotion is decided, so a retired session's failure cannot undo it.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+            raising_index: The position of the replaced session whose close raises.
+            replaced_releases: How many releases of the replaced set must return, in the
+                order the four sessions were built.
+
+        """
+        current, promoted = _current_and_promoted()
+        harness = _harness(
+            tmp_path,
+            boxes=(_box(10, 20, 0.9),),
+            model_set=current,
+            reload_sets=(promoted,),
+        )
+        await _loaded(harness)
+        replaced = [harness.factory.session(key) for key in _session_keys(harness)]
+        replaced[raising_index].fail_close(RuntimeError("the replaced session failed to release"))
+
+        await harness.engine.load(promoted, cache=harness.cache)
+
+        promoted_sessions = [harness.factory.session(key) for key in _keys_of(promoted)]
+        detections = harness.engine.detect(_image())
+        embedding = harness.engine.embed(_image(), detections[0])
+        releases = tuple(session.closes for session in replaced)
+        leaks = [session.closes for session in promoted_sessions]
+        assert embedding.space_key == promoted.space_key, (
+            "a replaced session that fails to release must not take the promotion down: "
+            f"the engine must serve {promoted.space_key!r}, got {embedding.space_key!r}"
+        )
+        assert len(embedding.vector) == promoted.dimensions, (
+            f"the promoted set is {promoted.dimensions} wide, so its vector must be; "
+            f"got {len(embedding.vector)}"
+        )
+        assert leaks == [0, 0, 0, 0], (
+            "a raising close must not release any of the four sessions the reload "
+            f"promoted, got {leaks}"
+        )
+        assert releases == replaced_releases, (
+            "a raising close must not stop the release of the other replaced sessions: "
+            f"the replaced set must show {list(replaced_releases)}, got {list(releases)}"
+        )
 
 
 class TestTheExecutor:
