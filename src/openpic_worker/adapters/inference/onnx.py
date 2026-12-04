@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 
     from numpy.typing import NDArray
 
+    from openpic_worker.adapters.inference.preprocess import Frame
     from openpic_worker.adapters.inference.profiles import CropProfile, DetectionProfile
     from openpic_worker.contracts.inference import FaceDetection
     from openpic_worker.inference.model_cache import ModelCache
@@ -192,6 +193,7 @@ class OnnxInferenceEngine:
         self._model_set: ModelSet | None = None
         self._closed = False
         self._image: bytes | None = None
+        self._frame: Frame | None = None
         self._detections: tuple[FaceDetection, ...] = ()
         self._vectors: tuple[tuple[float, ...], ...] | None = None
 
@@ -236,6 +238,7 @@ class OnnxInferenceEngine:
         self._sessions = sessions
         self._model_set = model_set
         self._image = None
+        self._frame = None
         self._detections = ()
         self._vectors = None
         self.model_keys = ModelKeys(
@@ -282,10 +285,17 @@ class OnnxInferenceEngine:
         for session in self._sessions.values():
             session.close()
         self._sessions.clear()
+        self._image = None
+        self._frame = None
+        self._detections = ()
+        self._vectors = None
         self._executor.shutdown(wait=True)
 
     def _detect(self, image: bytes) -> tuple[FaceDetection, ...]:
         """Run the detector once over one letterboxed image.
+
+        The decode is kept beside the detections, so the crop roles of the same image read
+        the same frame instead of decoding the payload a second time (ADR-0017 §5).
 
         Args:
             image: The decoded image bytes.
@@ -294,7 +304,6 @@ class OnnxInferenceEngine:
             The decoded faces, cached for the embedding calls that follow.
 
         """
-        self._require_loaded()
         profile = cast("DetectionProfile", self._profiles[FaceModelRole.detection])
         frame = decode_frame(image)
         letterboxed = letterbox(frame, profile)
@@ -304,6 +313,7 @@ class OnnxInferenceEngine:
             outputs, profile=profile, letterboxed=letterboxed, max_faces=self._max_faces
         )
         self._image = image
+        self._frame = frame
         self._detections = detections
         self._vectors = None
         return detections
@@ -320,15 +330,15 @@ class OnnxInferenceEngine:
 
         """
         model_set = self._require_loaded()
-        known = self._image == image and self._detections
+        known = self._image == image and bool(self._detections)
         if known and self._vectors is not None:
             return FaceEmbedding(
                 vector=self._vectors[self._detections.index(detection)],
                 space_key=model_set.space_key,
             )
         detections = self._detections if known else (detection,)
-        index = detections.index(detection) if detection in detections else 0
-        frame = decode_frame(image)
+        index = detections.index(detection) if known else 0
+        frame = cast("Frame", self._frame) if known else decode_frame(image)
         vectors: tuple[tuple[float, ...], ...] | None = None
         for role in _CROP_ROLES:
             crops = crop_batch(frame, detections, self._profiles[role])
