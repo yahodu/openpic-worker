@@ -6,9 +6,9 @@ written") — the strip rule carries **no container qualifier** — §8.1
 (`unsupported_format` is an upload-guard gap and is logged `warn
 media.validation_gap`; `corrupt_image` means unreadable bytes) and
 `docs/API Contract.md` §5.1.1 (the container allow-list). The
-`media.validation_gap` name itself is recorded in ADR-0018 D4 and its
-Consequences and in ADR-0016 D6 and its Consequences: the §6.4 event list does
-not carry it. Two accepted records are what these pins measure:
+`media.validation_gap` name itself is recorded in ADR-0018 D4 and D8 and in
+ADR-0016 D6 and its Consequences: the §6.4 event list does not carry it. Two
+accepted records are what these pins measure:
 
 - ADR-0016 D6: HEIC/HEIF are recognised by the magic sniff and cannot be decoded
   by the pinned Pillow build, so such an upload is "**reported as an unsupported
@@ -82,6 +82,7 @@ GPS_INFO_TAG = 0x8825
 #: The TIFF tag ids and field types the fixtures use.
 _TAG_MAKE = 0x010F
 _TAG_MODEL = 0x0110
+_TAG_ORIENTATION = 0x0112
 _TAG_GPS_LATITUDE_REF = 0x0001
 _TAG_GPS_LATITUDE = 0x0002
 _TYPE_ASCII = 2
@@ -234,6 +235,30 @@ def _avif_with_exif() -> bytes:
     buffer = io.BytesIO()
     Image.new("RGB", (1, 1), (16, 64, 32)).save(buffer, format="AVIF", exif=_exif_with_gps())
     return buffer.getvalue()
+
+
+def _avif_with_gps_pointer_severed() -> bytes:
+    """Return the AVIF with its GPS IFD pointer replaced but its GPS block kept.
+
+    The mutation a scrub can make while leaving the coordinates in place: the two
+    ASCII values are zeroed and the IFD0 entry for ``0x8825`` is rewritten as a
+    benign ``Orientation`` entry, and nothing else moves. The GPS IFD and the
+    three latitude rationals stay at their offsets, so the container still holds
+    the GPS block even though Pillow answers ``get_ifd(0x8825) == {}`` and no
+    ASCII marker survives.
+
+    Returns:
+        The crafted AVIF: a container that still carries the GPS block.
+
+    """
+    data = _avif_with_exif()
+    pointer = struct.pack("<HHI", GPS_INFO_TAG, _TYPE_LONG, 1)
+    assert data.count(pointer) == 1, "the fixture must carry exactly one GPS IFD pointer"
+    start = data.index(pointer)
+    severed = data[:start] + _ifd_entry(_TAG_ORIENTATION, _TYPE_SHORT, 1, 1) + data[start + 12 :]
+    return severed.replace(GPS_MARKER, b" " * len(GPS_MARKER)).replace(
+        CAMERA_MARKER, b" " * len(CAMERA_MARKER)
+    )
 
 
 def _isobmff(brand: bytes) -> bytes:
@@ -461,13 +486,19 @@ def _assert_tiff_is_stripped(data: bytes, *, subject: str) -> None:
 
 
 def _assert_avif_is_stripped(data: bytes, *, subject: str) -> None:
-    """Assert one AVIF payload carries no marker and no GPS block in its ``Exif`` item.
+    """Assert one AVIF payload carries no marker and no tag in its ``Exif`` item.
 
     The ``Exif`` item is the container's metadata attachment, so it is judged by
-    what it holds, not by whether it exists: an AVIF whose item survives still
-    holds the GPS block even when the two ASCII values are zeroed, while a strip
-    that leaves an empty item behind has removed nothing else. Both shapes must
-    therefore be measured on the item's contents and on the parsed Exif.
+    what it holds, not by whether it exists: a payload that zeroes the two ASCII
+    values and rewrites the ``0x8825`` entry still carries the GPS IFD and the
+    three latitude rationals, and Pillow then answers ``get_ifd(0x8825) == {}``.
+    A surviving item is therefore accepted only when it parses to zero tags; a
+    bare header item passes and an item holding any IFD0 tag fails.
+
+    That arm is not a concession to an empty item. On the pinned Pillow every
+    measured save-time shape leaves no ``Exif`` item at all — no ``exif``
+    argument, ``exif=b""``, a cleared ``Image.Exif()``, an empty ``Image.Exif()``
+    instance, and an ``Exif`` holding only ``Orientation``.
 
     Args:
         data: The bytes that would reach a derivative or the engine.
@@ -481,7 +512,12 @@ def _assert_avif_is_stripped(data: bytes, *, subject: str) -> None:
         assert not item or (
             GPS_MARKER not in item and struct.pack("<H", GPS_INFO_TAG) not in item
         ), f"{subject} must carry no AVIF Exif metadata, got an item of {len(item)} bytes"
-        _assert_no_gps_fields(image.getexif(), subject=subject)
+        exif = image.getexif()
+        _assert_no_gps_fields(exif, subject=subject)
+        tags = list(exif.keys())
+        assert tags == [], (
+            f"{subject} must carry an Exif item with no tags, got {len(tags)}: {tags}"
+        )
 
 
 def _assert_one_gap_line(sink: MemorySink) -> None:
@@ -613,6 +649,33 @@ class TestNoAllowListedContainerReachesTheEngineWithMetadata:
                 engine.embed_calls[0], subject="the bytes embed_batch received"
             )
             assert records_for(sink, GAP_EVENT) == [], "a decoded container is not a gap"
+
+    def test_the_stripped_arm_rejects_an_avif_that_still_holds_the_gps_block(self) -> None:
+        """An Exif item whose pointer is severed but whose GPS block survives is not stripped.
+
+        Both marker and GPS-accessor scans pass on this shape: the two ASCII values
+        are zeroed, the ``0x8825`` entry is rewritten as ``Orientation``, and the GPS
+        IFD with its three latitude rationals stays at its offset. The surviving item
+        still parses to a tag, so the stripped arm must refuse it rather than measure
+        the item by the markers it no longer spells.
+        """
+        raw = _avif_with_gps_pointer_severed()
+        assert GPS_MARKER not in raw and CAMERA_MARKER not in raw, (
+            "the mutation must zero the markers, or this case only re-measures the marker scan"
+        )
+        with Image.open(io.BytesIO(raw)) as image:
+            assert image.size == (1, 1), "the mutated payload must stay the 1x1 image it was"
+            exif = image.getexif()
+            assert exif.get(GPS_INFO_TAG) is None, "the pointer must be severed"
+            assert exif.get_ifd(GPS_INFO_TAG) == {}, "the GPS block must be unreachable"
+            parsed = list(exif.keys())
+        assert parsed and GPS_INFO_TAG not in parsed, (
+            f"the surviving item must still parse to tags without the pointer, got {parsed}"
+        )
+        assert _TAG_ORIENTATION in parsed, f"the mutation must write its benign tag, got {parsed}"
+
+        with pytest.raises(AssertionError):
+            _assert_avif_is_stripped(raw, subject="the pointer-severed AVIF")
 
 
 class TestAHeifContainerIsNeverClassifiedAsCorrupt:
