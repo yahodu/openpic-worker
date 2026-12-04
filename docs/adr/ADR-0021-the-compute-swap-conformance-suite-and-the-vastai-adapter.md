@@ -1,4 +1,4 @@
-# ADR-0020 — The provider swap is proved by one conformance suite, and a provider failure maps into the existing taxonomy
+# ADR-0021 — The provider swap is proved by one conformance suite, and a provider failure maps into the existing taxonomy
 
 | Field | Value |
 | ----- | ----- |
@@ -19,9 +19,11 @@ operator provisioning step, proven before it is needed.
 The card carries `consumes_adr: none`. This record is minted by the RED stage because
 four decisions below are expensive to reverse and are not stated by any accepted
 record: how the swap is proved, what the adapter's rendered command is, what a
-provider failure is classified as, and how a plan may express "no GPU". `0020` was
-read from `docs/adr/README.md` at branch cut and the merging agent must re-run the
-§10.1 G7 sweep.
+provider failure is classified as, and how a plan may express "no GPU". The number
+`0021` was allocated to this lane by cleanup card `t_f19c3b15` after `ADR-0020` was
+consumed by the OP-169 record at `964237a`; it was absent from every open pull
+request head and every live worktree at allocation, and the merging agent must re-run
+the §10.1 G7 sweep.
 
 Three facts drive the decisions:
 

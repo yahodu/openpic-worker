@@ -7,10 +7,11 @@ strip EXIF before any analysis) and §8.1 (a refusal is a taxonomy code), plus
 
 The order is the security property, not an implementation detail: the byte cap runs
 **before any parse**, the pixel cap runs on the measured header **before the pixel
-decode**, and only the stripped working copy is decoded. A container the strip does
-not cover (TIFF, AVIF, HEIC/HEIF) is refused as ``unsupported_format`` right after
-the sniff, because no stripped working copy of it exists and its GPS fields must not
-reach the engine (conventions §9). `ImageDecoder` is the seam
+decode**, and only the stripped working copy is decoded. The two containers the
+strip cannot cover (HEIC/HEIF, whose metadata needs a HEIF plugin to strip) are
+refused as ``unsupported_format`` right after the sniff, because no stripped
+working copy of them exists and their GPS fields must not reach the engine
+(conventions §9, ADR-0016 D6). `ImageDecoder` is the seam
 that lets a spec prove that order and inject a transient failure without a real
 bomb; a real 3-gigapixel payload is the attack, not a fixture.
 """
@@ -52,11 +53,10 @@ _HEADER_OOM = "the decoder ran out of memory while measuring the image header"
 _PIXEL_TIMEOUT = "the decoder timed out while decoding the image pixels"
 _PIXEL_OOM = "the decoder ran out of memory while decoding the image pixels"
 
-#: Allow-listed containers no stripped working copy exists for: the strip covers
-#: JPEG and PNG only, so their bytes are refused rather than handed on with GPS.
-_UNSTRIPPABLE_FORMATS = frozenset(
-    {MediaFormat.tiff, MediaFormat.avif, MediaFormat.heic, MediaFormat.heif}
-)
+#: Allow-listed containers no stripped working copy exists for: JPEG, PNG, WebP,
+#: TIFF and AVIF all have a byte-level strip, so only the HEIF pair is refused
+#: rather than handed on with GPS (ADR-0016 D6, ADR-0020 D2).
+_UNSTRIPPABLE_FORMATS = frozenset({MediaFormat.heic, MediaFormat.heif})
 
 
 class ImageDecoder(Protocol):
@@ -146,8 +146,9 @@ def decode_image(
 
     The byte cap runs before any parse, the pixel cap runs on the measured header
     before the pixel decode, and the strip runs before the decode, so the returned
-    bytes carry no metadata. An allow-listed container the strip cannot cover is
-    refused instead, so it never yields a working copy.
+    bytes carry no metadata. A HEIC/HEIF payload is refused instead, because its
+    metadata cannot be stripped without a HEIF plugin, so it never yields a
+    working copy (ADR-0016 D6).
 
     Args:
         raw: The untrusted payload.
@@ -161,7 +162,7 @@ def decode_image(
 
     Raises:
         MediaRefused: ``unsupported_format`` for a container outside the allow-list
-            or one the strip cannot cover, ``corrupt_image`` for an unreadable body
+            or a HEIC/HEIF payload, ``corrupt_image`` for an unreadable body
             or a cap breach, ``inference_timeout`` for a timeout and ``oom`` for an
             exhausted memory.
 
