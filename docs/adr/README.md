@@ -33,8 +33,9 @@ here, landing in the same pull request as the record.
 | `ADR-0022` | EXIF orientation is applied to the stripped working copy before the engine sees it | Accepted | 2026-12-04 |
 | `ADR-0023` | A degenerate aspect ratio is a terminal media refusal, and the load line names the pack it serves | Accepted | 2026-12-04 |
 | `ADR-0024` | An engine answer that breaks the port's contract is a terminal internal error | Accepted | 2026-12-04 |
+| `ADR-0025` | A failed session release is named on one warn line through an optional logger seam | Accepted | 2026-12-04 |
 
-**Next free: 0025** — informational only. Never derive a number from this cell;
+**Next free: 0026** — informational only. Never derive a number from this cell;
 see *Allocation* below.
 
 ## Reserved numbers
