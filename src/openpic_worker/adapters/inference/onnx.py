@@ -1,111 +1,451 @@
-"""The vendor-backed engine: the GPU image provisions it, and a plain host refuses it.
+"""The vendor-backed engine: four sessions, one executor, one run per role per image.
 
-Contract: `docs/CONVENTIONS.md` §3 (a GPU-bound backend never runs in CI; the unit run
-merely imports it), §7 (the inference backend sits behind the port and is selected by
-``INFERENCE_BACKEND``) and §8 (a vendor name lives only in an adapter, and inference
-never blocks the loop), plus `docs/API Contract.md` §17.2 (the model set a load is
-given) and §10.3.1 (the set is read from the registry, not supplied by a caller).
+Contract: ADR-0017 §2 (the profile is selected per role before a session exists), §6 (one
+session per role, one ``session.run`` per role per image, the crops of one image in one
+call, and one single-thread executor created with the engine), §7 (``ORT_SEQUENTIAL``, one
+intra-op and one inter-op thread, and the provider order per device) and §8
+(``onnxruntime`` is imported inside ``load``, never at module scope), plus ADR-0015 (one
+engine per process; ``detect`` and ``embed`` stay synchronous and the host owns the
+``asyncio.to_thread`` hop).
 
-The vendor runtime and the model-specific preprocessing are provisions of the GPU
-image, not of the worker wheel: neither is a declared dependency, so this adapter
-cannot construct a session on the hosts this repository builds for. ``load`` therefore
-refuses with ``ModelLoadFailed`` — the taxonomy's retryable infrastructure code — so
-the boot is fatal and a mid-run promotion is retried elsewhere. It never answers a
-detection or a vector it did not compute.
+The vendor runtime and the four artifacts are provisions of the GPU image, not of the
+worker wheel (ADR-0016): this module must import on a host that installed no extra, so the
+session factory is a seam and the vendor is reached only when a real load runs.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import importlib
+from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING, Protocol, cast
 
-from openpic_worker.contracts.work_items import ModelKeys
+import numpy as np
+
+from openpic_worker.adapters.inference.preprocess import (
+    crop_batch,
+    decode_detections,
+    decode_frame,
+    letterbox,
+)
+from openpic_worker.adapters.inference.profiles import select_profile
+from openpic_worker.contracts.inference import Device, FaceEmbedding
+from openpic_worker.contracts.work_items import FaceModelRole, ModelKeys
+from openpic_worker.inference.registry import REQUIRED_ROLES
 from openpic_worker.ports.inference import ModelLoadFailed
 
 if TYPE_CHECKING:
-    from openpic_worker.contracts.inference import Device, FaceDetection, FaceEmbedding
+    from collections.abc import Sequence
+    from pathlib import Path
+
+    from numpy.typing import NDArray
+
+    from openpic_worker.adapters.inference.profiles import CropProfile, DetectionProfile
+    from openpic_worker.contracts.inference import FaceDetection
     from openpic_worker.inference.model_cache import ModelCache
     from openpic_worker.inference.registry import ModelSet
 
 __all__ = ["OnnxInferenceEngine"]
 
-#: The one statement an unprovisioned host is refused with.
-_BACKEND_UNAVAILABLE = (
-    "the onnxruntime backend is not provisioned in this worker image: it needs the "
-    "vendor runtime and its model preprocessing, which the GPU image supplies"
+#: The word the adapter pins for ``ORT_SEQUENTIAL``; the real factory maps it to the vendor
+#: constant, so no vendor value enters a spec or a caller (ADR-0017 §7).
+_SEQUENTIAL = "sequential"
+
+#: The thread counts ADR-0017 §7 pins: one intra-op and one inter-op thread per session.
+_INTRA_OP_THREADS = 1
+_INTER_OP_THREADS = 1
+
+#: The provider order ADR-0017 §7 pins per device.
+_CUDA_PROVIDERS = ("CUDAExecutionProvider", "CPUExecutionProvider")
+_CPU_PROVIDERS = ("CPUExecutionProvider",)
+
+#: The most faces one image may report.
+#: shortcut: a fixed decode bound until the config channel carries a cap, raise it there.
+DEFAULT_MAX_FACES = 64
+
+#: The model-set attribute holding each role's cache key, in the order ``load`` builds.
+_KEY_ATTRIBUTES: dict[FaceModelRole, str] = {
+    FaceModelRole.detection: "detection_key",
+    FaceModelRole.landmark2d: "landmark_key",
+    FaceModelRole.attribute: "attribute_key",
+    FaceModelRole.recognition: "recognition_key",
+}
+
+#: The roles that see one crop per detected face, in the order they run (ADR-0017 §6).
+_CROP_ROLES = (
+    FaceModelRole.landmark2d,
+    FaceModelRole.attribute,
+    FaceModelRole.recognition,
 )
 
-#: The one statement an unloaded engine refuses work with.
-_NOT_LOADED = "the onnxruntime backend was never provisioned with a model set"
+
+class Session(Protocol):
+    """The surface of one loaded model session, as the adapter uses it."""
+
+    def run(
+        self, output_names: Sequence[str], input_feed: dict[str, NDArray[np.float32]]
+    ) -> Sequence[NDArray[np.floating]]:
+        """Run one batch and return the requested outputs.
+
+        Args:
+            output_names: The outputs the session declares.
+            input_feed: The input name and its blob.
+
+        Returns:
+            The output arrays, in the order they were asked for.
+
+        """
+        ...
+
+    def get_inputs(self) -> Sequence[object]:
+        """Return the session's declared inputs.
+
+        Returns:
+            The declared inputs, of which the adapter feeds the first.
+
+        """
+        ...
+
+    def get_outputs(self) -> Sequence[object]:
+        """Return the session's declared outputs.
+
+        Returns:
+            The declared outputs, whose names the adapter asks for.
+
+        """
+        ...
+
+    def get_modelmeta(self) -> object:
+        """Return the model metadata block.
+
+        Returns:
+            The metadata, which the adapter never reads a constant from.
+
+        """
+        ...
+
+    def get_providers(self) -> Sequence[str]:
+        """Return the providers the session reports as active.
+
+        Returns:
+            The provider names, in the order they were requested.
+
+        """
+        ...
+
+    def close(self) -> None:
+        """Release the session's threads and mappings."""
+
+
+class SessionFactory(Protocol):
+    """The one call that builds a session, so the merge gate injects a double."""
+
+    def __call__(
+        self,
+        path: Path,
+        *,
+        providers: Sequence[str],
+        execution_mode: str,
+        intra_op_num_threads: int,
+        inter_op_num_threads: int,
+    ) -> Session:
+        """Build one session over a cached model file.
+
+        Args:
+            path: The cached model file.
+            providers: The provider names, in the order they are requested.
+            execution_mode: The execution mode, as the adapter's own word.
+            intra_op_num_threads: The intra-op thread count.
+            inter_op_num_threads: The inter-op thread count.
+
+        Returns:
+            The loaded session.
+
+        """
+        ...
 
 
 class OnnxInferenceEngine:
-    """The GPU-image engine; it refuses a host the worker wheel cannot provision."""
+    """The GPU-image engine: one session per role, one single-thread executor."""
 
-    def __init__(self, *, device: Device) -> None:
-        """Bind the device the host selected and start unloaded.
+    def __init__(
+        self,
+        *,
+        device: Device,
+        session_factory: SessionFactory | None = None,
+        max_faces: int = DEFAULT_MAX_FACES,
+    ) -> None:
+        """Bind the device, the session seam and the decode bound; build the executor.
 
         Args:
             device: The device the host selected for this process.
+            session_factory: The session seam; the vendor runtime is used when omitted.
+            max_faces: The most faces one image may report.
 
         """
         self.device = device
         self.model_keys = ModelKeys(detection="", recognition="")
+        self._session_factory = session_factory
+        self._max_faces = max_faces
+        self._executor = ThreadPoolExecutor(max_workers=1)
+        self._sessions: dict[FaceModelRole, Session] = {}
+        self._profiles: dict[FaceModelRole, DetectionProfile | CropProfile] = {}
+        self._model_set: ModelSet | None = None
+        self._closed = False
+        self._image: bytes | None = None
+        self._detections: tuple[FaceDetection, ...] = ()
+        self._vectors: tuple[tuple[float, ...], ...] | None = None
 
     async def load(self, model_set: ModelSet, *, cache: ModelCache) -> None:
-        """Fetch each model through the cache, then refuse an unprovisioned backend.
+        """Select every role's profile, fetch its model and build its one session.
 
-        The fetch runs first so a GPU runner with a cold cache is told which model it
-        lacks, exactly as it would be by a provisioned backend.
+        A role with no source, or a source no profile knows, is refused here before any
+        session exists (ADR-0017 §2): a promoted pack without a profile is a visible code
+        change, never a silent guess.
 
         Args:
             model_set: The resolved set this process serves.
             cache: The model cache every sub-model is fetched through.
 
         Raises:
-            ModelLoadFailed: When the backend is not provisioned on this host.
+            ModelLoadFailed: When a profile is missing or a session cannot be built.
 
         """
-        for model_key in (
-            model_set.detection_key,
-            model_set.landmark_key,
-            model_set.attribute_key,
-            model_set.recognition_key,
-        ):
-            await cache.ensure(model_key)
-        raise ModelLoadFailed(_BACKEND_UNAVAILABLE)
+        profiles = {
+            role: select_profile(role=role, source=model_set.sources.get(role))
+            for role in REQUIRED_ROLES
+        }
+        factory = self._session_factory or _vendor_factory()
+        sessions: dict[FaceModelRole, Session] = {}
+        try:
+            for role in REQUIRED_ROLES:
+                model_key = cast("str", getattr(model_set, _KEY_ATTRIBUTES[role]))
+                path = await cache.ensure(model_key)
+                sessions[role] = factory(
+                    path,
+                    providers=self._providers(),
+                    execution_mode=_SEQUENTIAL,
+                    intra_op_num_threads=_INTRA_OP_THREADS,
+                    inter_op_num_threads=_INTER_OP_THREADS,
+                )
+        except Exception as error:
+            for session in sessions.values():
+                session.close()
+            message = f"the model set for space {model_set.space_key!r} could not be loaded"
+            raise ModelLoadFailed(message) from error
+        self._profiles = dict(profiles)
+        self._sessions = sessions
+        self._model_set = model_set
+        self._image = None
+        self._detections = ()
+        self._vectors = None
+        self.model_keys = ModelKeys(
+            detection=model_set.detection_key,
+            recognition=model_set.recognition_key,
+        )
 
     def detect(self, image: bytes) -> tuple[FaceDetection, ...]:
-        """Refuse to answer, because this host never loaded a model set.
+        """Return the faces one image holds, letterboxed and decoded in source pixels.
 
         Args:
             image: The decoded image bytes.
 
         Returns:
-            Never: the engine has no provisioned model set.
-
-        Raises:
-            RuntimeError: Always.
+            One detection per face; an empty answer for an image with no face.
 
         """
-        del image
-        raise RuntimeError(_NOT_LOADED)
+        self._require_loaded()
+        return self._executor.submit(self._detect, image).result()
 
     def embed(self, image: bytes, detection: FaceDetection) -> FaceEmbedding:
-        """Refuse to answer, because this host never loaded a model set.
+        """Return the recognition vector for one detected face.
+
+        The crops of one image travel in one batch: the first call for an image runs every
+        crop role once over every detected face, and the later calls for the same image
+        reuse that batch (ADR-0017 §6). The port stays per-face (ADR-0015).
 
         Args:
             image: The decoded image bytes the face was found in.
-            detection: The face the vector would be measured for.
+            detection: The face the vector is measured for.
 
         Returns:
-            Never: the engine has no provisioned model set.
-
-        Raises:
-            RuntimeError: Always.
+            The vector, of the loaded set's width and naming its space.
 
         """
-        del image, detection
-        raise RuntimeError(_NOT_LOADED)
+        self._require_loaded()
+        return self._executor.submit(self._embed, image, detection).result()
 
     def close(self) -> None:
-        """Release the engine; idempotent and stateless, so there is nothing to free."""
+        """Release every session and stop the one executor; idempotent."""
+        if self._closed:
+            return
+        self._closed = True
+        for session in self._sessions.values():
+            session.close()
+        self._sessions.clear()
+        self._executor.shutdown(wait=True)
+
+    def _detect(self, image: bytes) -> tuple[FaceDetection, ...]:
+        """Run the detector once over one letterboxed image.
+
+        Args:
+            image: The decoded image bytes.
+
+        Returns:
+            The decoded faces, cached for the embedding calls that follow.
+
+        """
+        self._require_loaded()
+        profile = cast("DetectionProfile", self._profiles[FaceModelRole.detection])
+        frame = decode_frame(image)
+        letterboxed = letterbox(frame, profile)
+        session = self._sessions[FaceModelRole.detection]
+        outputs = session.run(_output_names(session), {_input_name(session): letterboxed.tensor})
+        detections = decode_detections(
+            outputs, profile=profile, letterboxed=letterboxed, max_faces=self._max_faces
+        )
+        self._image = image
+        self._detections = detections
+        self._vectors = None
+        return detections
+
+    def _embed(self, image: bytes, detection: FaceDetection) -> FaceEmbedding:
+        """Run the crop roles once over the batch of one face or of the whole image.
+
+        Args:
+            image: The decoded image bytes the face was found in.
+            detection: The face the vector is measured for.
+
+        Returns:
+            The face's own row of the normalised recognition result.
+
+        """
+        model_set = self._require_loaded()
+        known = self._image == image and self._detections
+        if known and self._vectors is not None:
+            return FaceEmbedding(
+                vector=self._vectors[self._detections.index(detection)],
+                space_key=model_set.space_key,
+            )
+        detections = self._detections if known else (detection,)
+        index = detections.index(detection) if detection in detections else 0
+        frame = decode_frame(image)
+        vectors: tuple[tuple[float, ...], ...] | None = None
+        for role in _CROP_ROLES:
+            crops = crop_batch(frame, detections, self._profiles[role])
+            session = self._sessions[role]
+            outputs = session.run(_output_names(session), {_input_name(session): crops})
+            if role is FaceModelRole.recognition:
+                vectors = tuple(_unit(row) for row in outputs[0])
+        if vectors is None:
+            message = "the recognition session was not run, so no vector exists"
+            raise ModelLoadFailed(message)
+        if known:
+            self._vectors = vectors
+        return FaceEmbedding(vector=vectors[index], space_key=model_set.space_key)
+
+    def _providers(self) -> tuple[str, ...]:
+        """Return the provider order the bound device owes.
+
+        Returns:
+            CUDA first with a CPU fallback, or the CPU alone.
+
+        """
+        return _CUDA_PROVIDERS if self.device is Device.cuda else _CPU_PROVIDERS
+
+    def _require_loaded(self) -> ModelSet:
+        """Return the loaded set, refusing work on an engine that cannot serve it.
+
+        Returns:
+            The loaded model set.
+
+        Raises:
+            RuntimeError: When the engine was never loaded or was closed.
+
+        """
+        if self._model_set is None or self._closed:
+            message = "the onnxruntime engine is not loaded, or it is already closed"
+            raise RuntimeError(message)
+        return self._model_set
+
+
+def _vendor_factory() -> SessionFactory:
+    """Return the real session factory, importing the vendor runtime on first use.
+
+    ADR-0017 §8: ``onnxruntime`` is imported inside ``load`` and never at module scope, so
+    a host that installed no extra can still import this module and build a fake engine.
+
+    Returns:
+        The factory ``onnxruntime.InferenceSession`` behind the adapter's own options.
+
+    """
+    runtime = importlib.import_module("onnxruntime")
+
+    def factory(
+        path: Path,
+        *,
+        providers: Sequence[str],
+        execution_mode: str,
+        intra_op_num_threads: int,
+        inter_op_num_threads: int,
+    ) -> Session:
+        options = runtime.SessionOptions()
+        options.execution_mode = (
+            runtime.ExecutionMode.ORT_SEQUENTIAL
+            if execution_mode == _SEQUENTIAL
+            else runtime.ExecutionMode.ORT_PARALLEL
+        )
+        options.intra_op_num_threads = intra_op_num_threads
+        options.inter_op_num_threads = inter_op_num_threads
+        return cast(
+            "Session",
+            runtime.InferenceSession(str(path), sess_options=options, providers=list(providers)),
+        )
+
+    return factory
+
+
+def _input_name(session: Session) -> str:
+    """Return the name of the input a session declares.
+
+    Args:
+        session: The loaded session.
+
+    Returns:
+        The declared input name.
+
+    """
+    return str(cast("_Node", session.get_inputs()[0]).name)
+
+
+def _output_names(session: Session) -> tuple[str, ...]:
+    """Return the names of the outputs a session declares.
+
+    Args:
+        session: The loaded session.
+
+    Returns:
+        The declared output names, in the order the model lists them.
+
+    """
+    return tuple(str(cast("_Node", node).name) for node in session.get_outputs())
+
+
+def _unit(row: NDArray[np.floating]) -> tuple[float, ...]:
+    """Return one model output row L2-normalised and stored as float32.
+
+    Args:
+        row: The raw recognition row.
+
+    Returns:
+        The unit vector, every component a float32 value.
+
+    """
+    values = np.asarray(row, dtype=np.float32)
+    norm = float(np.linalg.norm(values)) or 1.0
+    return tuple(float(value) for value in values / np.float32(norm))
+
+
+class _Node(Protocol):
+    """The ``name`` attribute every declared model input and output carries."""
+
+    name: str
