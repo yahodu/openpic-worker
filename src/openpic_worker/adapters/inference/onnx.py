@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import importlib
+import math
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Protocol, cast
 
@@ -33,7 +34,7 @@ from openpic_worker.adapters.inference.profiles import select_profile
 from openpic_worker.contracts.inference import Device, FaceEmbedding
 from openpic_worker.contracts.work_items import FaceModelRole, ModelKeys
 from openpic_worker.inference.registry import REQUIRED_ROLES
-from openpic_worker.ports.inference import ModelLoadFailed
+from openpic_worker.ports.inference import InferenceContractError, ModelLoadFailed
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -280,6 +281,11 @@ class OnnxInferenceEngine:
         Returns:
             One detection per face; an empty answer for an image with no face.
 
+        Raises:
+            MediaRefused: When the bytes do not decode to an image the engine can read.
+            InferenceContractError: When the detector's result is not the three groups
+                of ``len(profile.strides)`` arrays the profile declares (ADR-0024).
+
         """
         self._require_loaded()
         return self._executor.submit(self._detect, image).result()
@@ -297,6 +303,11 @@ class OnnxInferenceEngine:
 
         Returns:
             The vector, of the loaded set's width and naming its space.
+
+        Raises:
+            InferenceContractError: When the face did not come from this image's
+                ``detect`` call, or its recognition row is zero or non-finite (ADR-0024).
+            ModelLoadFailed: When the recognition result carries no vector at all.
 
         """
         self._require_loaded()
@@ -366,16 +377,26 @@ class OnnxInferenceEngine:
         Returns:
             The face's own row of the normalised recognition result.
 
+        Raises:
+            InferenceContractError: When the face did not come from this image's
+                ``detect`` call, so it has no row in that image's crop batch.
+
         """
         model_set = self._require_loaded()
         known = self._image == image and bool(self._detections)
+        index = 0
+        if known:
+            try:
+                index = self._detections.index(detection)
+            except ValueError as error:
+                message = "the face was not returned by this image's detect call"
+                raise InferenceContractError(message) from error
         if known and self._vectors is not None:
             return FaceEmbedding(
-                vector=self._vectors[self._detections.index(detection)],
+                vector=self._vectors[index],
                 space_key=model_set.space_key,
             )
         detections = self._detections if known else (detection,)
-        index = detections.index(detection) if known else 0
         frame = cast("Frame", self._frame) if known else decode_frame(image)
         vectors: tuple[tuple[float, ...], ...] | None = None
         for role in _CROP_ROLES:
@@ -507,15 +528,25 @@ def _output_names(session: Session) -> tuple[str, ...]:
 def _unit(row: NDArray[np.floating]) -> tuple[float, ...]:
     """Return one model output row L2-normalised and stored as float32.
 
+    A zero row normalises to a zero "unit" vector and a non-finite row normalises to
+    NaN, both of which make every later cosine similarity meaningless (ADR-0024).
+
     Args:
         row: The raw recognition row.
 
     Returns:
         The unit vector, every component a float32 value.
 
+    Raises:
+        InferenceContractError: When the row's norm is zero or non-finite.
+
     """
     values = np.asarray(row, dtype=np.float32)
-    norm = float(np.linalg.norm(values)) or 1.0
+    norm = float(np.linalg.norm(values))
+    if not math.isfinite(norm) or norm == 0.0:
+        role = FaceModelRole.recognition.value
+        message = f"the {role} model answered a row whose norm is zero or non-finite"
+        raise InferenceContractError(message)
     return tuple(float(value) for value in values / np.float32(norm))
 
 
