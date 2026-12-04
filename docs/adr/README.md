@@ -24,8 +24,9 @@ here, landing in the same pull request as the record.
 | `ADR-0013` | The storage key grammar and the storage error classification follow the shipped control plane | Accepted | 2026-12-03 |
 | `ADR-0014` | An unmeasured value is reported as absent, never as a default | Accepted | 2026-12-03 |
 | `ADR-0015` | The face engine loads once per process and batches one call per image | Accepted | 2026-12-04 |
+| `ADR-0016` | The face stage orders by geometry, encodes the vector as BSON subtype 9, and batches one embedding call per image | Accepted | 2026-12-04 |
 
-**Next free: 0016** — informational only. Never derive a number from this cell;
+**Next free: 0017** — informational only. Never derive a number from this cell;
 see *Allocation* below.
 
 ## Reserved numbers
