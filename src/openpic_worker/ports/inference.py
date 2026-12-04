@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DeviceProbe",
+    "InferenceContractError",
     "InferencePort",
     "InferenceTimeout",
     "ModelLoadFailed",
@@ -112,3 +113,10 @@ class ModelLoadFailed(Exception):
 
     code: ErrorCode = ErrorCode.model_load_failed
     retryable: bool = True
+
+
+class InferenceContractError(Exception):
+    """The engine answered what the port forbids; reproducible, so terminal (ADR-0024)."""
+
+    code: ErrorCode = ErrorCode.internal_error
+    retryable: bool = False
