@@ -2,7 +2,7 @@
 
 Contract: `docs/CONVENTIONS.md` §8 ("catch the narrowest type and map it into the
 error taxonomy (§8.1)"), §8.1 (the eleven codes and their retryable flags) and
-`docs/adr/ADR-0020` (the compute swap conformance suite and the Vast.ai adapter)
+`docs/adr/ADR-0021` (the compute swap conformance suite and the Vast.ai adapter)
 (the classification decision). `docs/adr/ADR-0013` is the precedent: an adapter
 states its own classification, and the report boundary is still the contract's
 closed table.
@@ -217,7 +217,7 @@ class TestTheTaxonomyIsNotExtended:
     `docs/API Contract.md` §10.3.3 is the control plane's table, and the webapp
     branches on `error.retryable` rather than on a code list it cannot know. A
     provider-specific code would therefore be an unread value at best and a
-    cross-repository contract change at worst (ADR-0013, ADR-0020).
+    cross-repository contract change at worst (ADR-0013, ADR-0021).
     """
 
     def test_no_provider_code_appears_in_the_taxonomy(self) -> None:

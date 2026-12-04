@@ -2,7 +2,7 @@
 
 Contract: `docs/CONVENTIONS.md` §9 ("`uv.lock` is committed and CI runs `uv sync
 --frozen`"; exactly two writable mounts, the bounded spool and the model cache),
-§8 ("a deployment names an immutable release") and `docs/adr/ADR-0020` (the compute
+§8 ("a deployment names an immutable release") and `docs/adr/ADR-0021` (the compute
 swap conformance suite and the Vast.ai adapter).
 
 Three properties, each one a different way a second provider could quietly change

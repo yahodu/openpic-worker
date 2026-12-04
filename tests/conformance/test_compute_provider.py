@@ -2,7 +2,7 @@
 
 Contract: `docs/CONVENTIONS.md` §7 (a backing service sits behind a port selected by
 env, and swapping the vendor touches one adapter and one ``Settings`` field) and §3
-(the conformance layer is a unit-layer suite over in-memory doubles). `docs/adr/ADR-0020`
+(the conformance layer is a unit-layer suite over in-memory doubles). `docs/adr/ADR-0021`
 records why this suite is the deliverable: a second provider is only useful if the
 swap is proven before it is needed.
 

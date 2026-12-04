@@ -3,7 +3,7 @@
 Contract: `docs/CONVENTIONS.md` §7 (every knob comes from the environment, and the
 GPU host sits behind the compute port selected by ``COMPUTE_PROVIDER``), §9 (a
 credential never reaches an image layer, a command line or a log line) and §5
-(every public symbol cites the contract it implements). `docs/adr/ADR-0020` (the
+(every public symbol cites the contract it implements). `docs/adr/ADR-0021` (the
 compute swap conformance suite and the Vast.ai adapter) records the decisions these
 specs pin.
 
