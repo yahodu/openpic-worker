@@ -67,6 +67,9 @@ _UNSTRIPPABLE_FORMATS = frozenset({MediaFormat.heic, MediaFormat.heif})
 #: The TIFF/Exif tag that carries the display orientation (ADR-0022).
 _ORIENTATION_TAG = 0x0112
 
+#: The tag values ``ImageOps.exif_transpose`` acts on: a flip or a rotation.
+_ORIENTED_VALUES = frozenset({2, 3, 4, 5, 6, 7, 8})
+
 #: The quality an orientation re-encode pays. A media constant, not an operator
 #: knob: it is fidelity, and it changes only with the pinned orientation spec.
 _ORIENTED_QUALITY = 95
@@ -271,20 +274,24 @@ def _orientation(raw: bytes) -> int:
 
     ``Image.open`` parses the container header and the Exif block only, so this is
     not a pixel decode: it reads the tag the strip removes (ADR-0022). A payload
-    Pillow cannot open declares nothing here; the decoder seam owns that refusal.
+    Pillow cannot open declares nothing here; the decoder seam owns that refusal,
+    and an untrusted entry whose type or value is not a usable orientation (Pillow
+    returns ``bytes`` for a BYTE/UNDEFINED-typed one) is treated the same way, so it
+    cannot escape the refusal taxonomy (conventions §8.1).
 
     Args:
         raw: The encoded payload.
 
     Returns:
-        The tag's value, defaulting to ``1`` when it carries none.
+        The tag's value when it names a rotation (``2``-``8``), otherwise ``1``.
 
     """
     try:
         with Image.open(io.BytesIO(raw)) as opened:
-            return int(opened.getexif().get(_ORIENTATION_TAG, 1))
+            value = opened.getexif().get(_ORIENTATION_TAG, 1)
     except OSError:
         return 1
+    return value if isinstance(value, int) and value in _ORIENTED_VALUES else 1
 
 
 def _apply_orientation(raw: bytes, working_copy: bytes) -> bytes:
@@ -317,8 +324,9 @@ def _apply_orientation(raw: bytes, working_copy: bytes) -> bytes:
             oriented = ImageOps.exif_transpose(opened)
             output = io.BytesIO()
             oriented.save(output, format=opened.format, quality=_ORIENTED_QUALITY)
-    except OSError:
-        # shortcut: a container Pillow cannot re-encode keeps its sideways pixels;
-        # upgrade when one such container is allow-listed and carries a tag.
+    except (OSError, ValueError):
+        # shortcut: a container Pillow cannot re-encode (it refuses the save with
+        # OSError or ValueError) keeps its sideways pixels; upgrade when one such
+        # container is allow-listed and carries a tag.
         return working_copy
     return output.getvalue()

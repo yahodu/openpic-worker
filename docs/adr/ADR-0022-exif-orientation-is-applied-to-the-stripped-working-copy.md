@@ -95,6 +95,10 @@ editing the accepted text:
 - A container Pillow cannot re-encode keeps its tag-free, sideways pixels; the
   code says so with a `shortcut:` comment. No allow-listed container does that
   today, and it is a recorded residual, not a silent pass.
+- An `Orientation` entry whose declared type is not an integer (Pillow returns
+  `bytes` for a BYTE- or UNDEFINED-typed one) names no rotation, so it is treated
+  as upright: the pixels are left alone and the payload still decodes, which keeps
+  the refusal taxonomy (conventions §8.1) to the decoder seam.
 - The stored original, its digest and the storage key are untouched, because the
   re-encode is confined to the in-memory working copy.
 - **Reversal:** supersede this record; do not edit it or reinstate the tag in the
