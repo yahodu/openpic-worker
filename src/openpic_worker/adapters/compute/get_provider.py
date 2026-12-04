@@ -35,13 +35,21 @@ def get_compute_provider(settings: Settings, *, logger: Logger) -> ComputeProvid
     Returns:
         The adapter for the configured provider.
 
+    Raises:
+        ValueError: When the provider set grows past an adapter the factory builds.
+
     """
     if settings.compute_provider == "local":
         provider: ComputeProvider = LocalComputeProvider(settings)
     elif settings.compute_provider == "modal":
         provider = ModalComputeProvider(settings)
-    else:
+    elif settings.compute_provider == "vastai":
         provider = VastaiComputeProvider(settings)
+    else:
+        # ``Providers`` is closed and rejected at the settings door, so this is
+        # unreachable; it raises so a fourth value cannot silently become Vast.ai.
+        message = f"unknown compute provider {settings.compute_provider!r}"
+        raise ValueError(message)
     logger.info(
         PROVIDER_READY_EVENT,
         provider=provider.name,
