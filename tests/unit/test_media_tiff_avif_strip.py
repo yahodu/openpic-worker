@@ -817,16 +817,16 @@ class TestATiffIsStrippedNotRefused:
                 f"{GPS_MARKER!r}, {MAKERNOTE_MARKER!r} and {XMP_MARKER!r} and the strip "
                 f"returned it unchanged ({refusal.code.value}: {refusal.reason})"
             )
-
-        assert decoded.format is MediaFormat.tiff, (
-            f"the bytes decide the container, got {decoded.format!r}"
-        )
-        _assert_tiff_is_stripped(decoded.data, subject="the TIFF working copy")
-        _assert_same_pixels(raw, decoded.data, subject="the TIFF working copy")
-        assert len(decoded.data) < len(raw), (
-            "the strip must remove the metadata blocks, so the working copy is shorter; "
-            f"got {len(decoded.data)} bytes from {len(raw)}"
-        )
+        else:
+            assert decoded.format is MediaFormat.tiff, (
+                f"the bytes decide the container, got {decoded.format!r}"
+            )
+            _assert_tiff_is_stripped(decoded.data, subject="the TIFF working copy")
+            _assert_same_pixels(raw, decoded.data, subject="the TIFF working copy")
+            assert len(decoded.data) < len(raw), (
+                "the strip must remove the metadata blocks, so the working copy is shorter; "
+                f"got {len(decoded.data)} bytes from {len(raw)}"
+            )
 
     def test_the_decoder_is_only_handed_the_stripped_tiff(self) -> None:
         """The pixels are decoded from the stripped copy, never from the original."""
@@ -866,18 +866,18 @@ class TestAnAvifIsStrippedNotRefused:
                 f"Exif item {exif_id} with {GPS_MARKER!r} and the strip returned it "
                 f"unchanged ({refusal.code.value}: {refusal.reason})"
             )
-
-        assert decoded.format is MediaFormat.avif, (
-            f"the bytes decide the container, got {decoded.format!r}"
-        )
-        _assert_avif_has_no_exif_item(
-            decoded.data, exif_id=exif_id, subject="the AVIF working copy"
-        )
-        _assert_same_pixels(raw, decoded.data, subject="the AVIF working copy")
-        assert len(decoded.data) < len(raw), (
-            "the strip must remove the Exif item, so the working copy is shorter; "
-            f"got {len(decoded.data)} bytes from {len(raw)}"
-        )
+        else:
+            assert decoded.format is MediaFormat.avif, (
+                f"the bytes decide the container, got {decoded.format!r}"
+            )
+            _assert_avif_has_no_exif_item(
+                decoded.data, exif_id=exif_id, subject="the AVIF working copy"
+            )
+            _assert_same_pixels(raw, decoded.data, subject="the AVIF working copy")
+            assert len(decoded.data) < len(raw), (
+                "the strip must remove the Exif item, so the working copy is shorter; "
+                f"got {len(decoded.data)} bytes from {len(raw)}"
+            )
 
 
 class TestTheStageHandsTheEngineAStrippedPayload:
@@ -904,12 +904,14 @@ class TestTheStageHandsTheEngineAStrippedPayload:
                 f"{GPS_MARKER!r}, {MAKERNOTE_MARKER!r} and {XMP_MARKER!r} "
                 f"({refusal.code.value}: {refusal.reason})"
             )
-
-        assert len(results) == 1, "the scripted face must survive the detector floor"
-        assert len(engine.detect_calls) == 1, "one detection call per image"
-        _assert_tiff_is_stripped(engine.detect_calls[0], subject="the bytes detect received")
-        assert len(engine.embed_calls) == 1, "one embedding call per image"
-        _assert_tiff_is_stripped(engine.embed_calls[0], subject="the bytes embed_batch received")
+        else:
+            assert len(results) == 1, "the scripted face must survive the detector floor"
+            assert len(engine.detect_calls) == 1, "one detection call per image"
+            _assert_tiff_is_stripped(engine.detect_calls[0], subject="the bytes detect received")
+            assert len(engine.embed_calls) == 1, "one embedding call per image"
+            _assert_tiff_is_stripped(
+                engine.embed_calls[0], subject="the bytes embed_batch received"
+            )
 
     async def test_the_engine_receives_an_avif_without_its_exif_item(self) -> None:
         """Neither the detector nor the embedder sees the AVIF's Exif item."""
@@ -927,16 +929,16 @@ class TestTheStageHandsTheEngineAStrippedPayload:
                 f"the Exif item {exif_id} with {GPS_MARKER!r} "
                 f"({refusal.code.value}: {refusal.reason})"
             )
-
-        assert len(results) == 1, "the scripted face must survive the detector floor"
-        assert len(engine.detect_calls) == 1, "one detection call per image"
-        _assert_avif_has_no_exif_item(
-            engine.detect_calls[0], exif_id=exif_id, subject="the bytes detect received"
-        )
-        assert len(engine.embed_calls) == 1, "one embedding call per image"
-        _assert_avif_has_no_exif_item(
-            engine.embed_calls[0], exif_id=exif_id, subject="the bytes embed_batch received"
-        )
+        else:
+            assert len(results) == 1, "the scripted face must survive the detector floor"
+            assert len(engine.detect_calls) == 1, "one detection call per image"
+            _assert_avif_has_no_exif_item(
+                engine.detect_calls[0], exif_id=exif_id, subject="the bytes detect received"
+            )
+            assert len(engine.embed_calls) == 1, "one embedding call per image"
+            _assert_avif_has_no_exif_item(
+                engine.embed_calls[0], exif_id=exif_id, subject="the bytes embed_batch received"
+            )
 
 
 class TestTheStripDoesNotReEncodeThePixels:
@@ -995,12 +997,16 @@ class TestATiffOrAvifWithoutMetadataIsNeverCorrupt:
                 f"a clean {expected.value} upload must be decoded, not refused "
                 f"({refusal.code.value}: {refusal.reason})"
             )
-
-        assert decoded.format is expected, f"the bytes decide the container, got {decoded.format!r}"
-        _assert_same_pixels(raw, decoded.data, subject=f"the clean {expected.value} working copy")
-        assert len(decoded.data) <= len(raw), (
-            f"a strip must never grow the payload, got {len(decoded.data)} from {len(raw)}"
-        )
+        else:
+            assert decoded.format is expected, (
+                f"the bytes decide the container, got {decoded.format!r}"
+            )
+            _assert_same_pixels(
+                raw, decoded.data, subject=f"the clean {expected.value} working copy"
+            )
+            assert len(decoded.data) <= len(raw), (
+                f"a strip must never grow the payload, got {len(decoded.data)} from {len(raw)}"
+            )
 
 
 class TestTheHeifContainersKeepTheirRefusal:
