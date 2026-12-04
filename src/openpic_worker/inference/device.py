@@ -36,7 +36,7 @@ def select_device(requested: Device, *, probe: DeviceProbe, logger: Logger) -> D
     no cancellation behaviour: it never awaits.
 
     Args:
-        requested: The device ``COMPUTE_PROVIDER`` asks for.
+        requested: The device ``COMPUTE_GPU`` asks for.
         probe: The host's device probe.
         logger: The port the one fallback is reported through.
 
