@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, cast
 from bson import ObjectId
 from factories import (
     build_attendee_event_profile,
+    build_decision_row,
     build_face_model,
     build_face_settings,
     build_platform_settings,
@@ -162,6 +163,9 @@ def decision_row(
 ) -> dict[str, object]:
     """Return one projected decision row, as the aggregation's ``$project`` answers it.
 
+    The mapping itself is the factories package's, so this module projects a
+    decision instead of writing one (conventions §4).
+
     Args:
         image_id: The event image the face was found in, as an ``ObjectId``.
         face_index: The face's index within that image.
@@ -172,12 +176,7 @@ def decision_row(
         The four projected fields and nothing else.
 
     """
-    return {
-        "imageId": ObjectId(image_id),
-        "faceIndex": face_index,
-        "cosine": cosine,
-        "bbox": dict(box or {"x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4}),
-    }
+    return build_decision_row(image_id=image_id, cosine=cosine, face_index=face_index, box=box)
 
 
 class RunClock:
@@ -396,9 +395,9 @@ def match_harness(
     selfie_state: str = "active",
     model_overrides: Mapping[str, object] | None = None,
     platform_overrides: Mapping[str, object] | None = None,
-    query_vector: object | None = None,
-    max_attempts: int = MAX_ATTEMPTS,
+    query_vector: Binary | None = None,
     seeded_faces: Sequence[Mapping[str, object]] = (),
+    start: datetime = ARM_INSTANT,
 ) -> MatchHarness:
     """Build one run: its rows, its seams and the wiring the run is given.
 
@@ -413,12 +412,10 @@ def match_harness(
         model_overrides: Fields to replace on the registry row.
         platform_overrides: Fields to replace on the platform singleton.
         query_vector: The vector the run searches with; the fixture's own when unset.
-        max_attempts: The attempt ceiling the live configuration carries.
-        step_seconds: How far each clock read advances, so a run-end watermark is
-            distinguishable from the run-start one.
-        start: The instant the run starts at.
         seeded_faces: ``imageFaces`` documents to store, so a spec can prove none
             of them is read into Python.
+        start: The instant the run starts at, so a later run can be told from an
+            earlier one.
 
     Returns:
         The harness every spec drives.
@@ -437,8 +434,8 @@ def match_harness(
             "eventId": EVENT_ID,
         },
     )
-    clock = RunClock(ARM_INSTANT, timeline=timeline)
-    handle_clock = FixedInstantClock(ARM_INSTANT)
+    clock = RunClock(start, timeline=timeline)
+    handle_clock = FixedInstantClock(start)
     settings = load_settings(
         {
             **dict(environ),
@@ -451,7 +448,7 @@ def match_harness(
     channel.current = LiveConfig(
         active_space_key=SPACE_KEY,
         lease_minutes=7,
-        max_attempts=max_attempts,
+        max_attempts=MAX_ATTEMPTS,
         pause_requested=False,
     )
 

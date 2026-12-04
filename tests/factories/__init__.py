@@ -54,7 +54,7 @@ from openpic_worker.contracts.work_items import (
 from ._common import build_embedding, build_embedding_bytes
 from .derivative import build_derivative_complete_request
 from .envelope import build_queue_envelope
-from .face_match import build_face_match
+from .face_match import build_decision_row, build_face_match
 from .heartbeat import (
     build_gpu_state,
     build_heartbeat_request,
@@ -144,6 +144,7 @@ FACTORIES: dict[type[BaseModel], Callable[..., BaseModel]] = {
 __all__ = [
     "FACTORIES",
     "build_attendee_event_profile",
+    "build_decision_row",
     "build_derivative_complete_request",
     "build_embedding",
     "build_embedding_bytes",

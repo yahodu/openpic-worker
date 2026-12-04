@@ -57,7 +57,6 @@ from pymongo.monitoring import CommandListener
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
 
-    from pymongo import AsyncMongoClient as Client
     from pymongo.asynchronous.database import AsyncDatabase
 
 pytestmark = pytest.mark.integration
@@ -138,14 +137,18 @@ class CommandRecorder(CommandListener):
 
 
 @pytest.fixture
-async def client() -> AsyncIterator[Client]:
+async def client() -> AsyncIterator[AsyncMongoClient[dict[str, object]]]:
     """Open a client against the compose replica set, with command monitoring.
+
+    ``tz_aware`` is on, as the worker's own client has it: without it the driver
+    answers a naive ``datetime`` for a stored instant, and the watermark
+    comparison would pit a naive value against an aware one.
 
     Yields:
         The client, closed when the test ends.
 
     """
-    opened: Client = AsyncMongoClient[dict[str, object]](replica_set_uri())
+    opened: AsyncMongoClient[dict[str, object]] = AsyncMongoClient(replica_set_uri(), tz_aware=True)
     try:
         yield opened
     finally:
@@ -179,17 +182,20 @@ def _pipeline() -> list[dict[str, object]]:
         The five stages, as the builder produced them.
 
     """
-    return build_match_pipeline(
-        model=_model(),
-        face_settings=build_face_settings(
-            active_space_key=SPACE_KEY,
-            match_limit=MATCH_LIMIT,
-            min_det_score=MIN_DET_SCORE,
-            exact_search=False,
+    return cast(
+        "list[dict[str, object]]",
+        build_match_pipeline(
+            model=_model(),
+            face_settings=build_face_settings(
+                active_space_key=SPACE_KEY,
+                match_limit=MATCH_LIMIT,
+                min_det_score=MIN_DET_SCORE,
+                exact_search=False,
+            ),
+            event_id=EVENT_ID,
+            query_vector=QUERY_VECTOR,
+            lower_bound=WATERMARK,
         ),
-        event_id=EVENT_ID,
-        query_vector=QUERY_VECTOR,
-        lower_bound=WATERMARK,
     )
 
 
@@ -243,7 +249,9 @@ class TestTheDriverSendsTheDecisionPipeline:
     async def test_the_aggregate_command_carries_the_built_pipeline(self) -> None:
         """The driver puts the exact five stages on the wire, in order."""
         recorder = CommandRecorder()
-        monitored: Client = AsyncMongoClient(replica_set_uri(), event_listeners=[recorder])
+        monitored: AsyncMongoClient[dict[str, object]] = AsyncMongoClient(
+            replica_set_uri(), event_listeners=[recorder]
+        )
         pipeline = _pipeline()
         try:
             with pytest.raises(OperationFailure) as refused:
@@ -281,7 +289,9 @@ class TestTheDriverSendsTheDecisionPipeline:
 class TestTheWritesAreIdempotentOnTheReplicaSet:
     """I2 — the upsert and the watermark against a real server, not a fake."""
 
-    async def test_a_second_write_of_the_same_rows_inserts_nothing(self, client: Client) -> None:
+    async def test_a_second_write_of_the_same_rows_inserts_nothing(
+        self, client: AsyncMongoClient[dict[str, object]]
+    ) -> None:
         """The documented unique key makes the second bulk a no-op.
 
         Args:
@@ -295,12 +305,14 @@ class TestTheWritesAreIdempotentOnTheReplicaSet:
         await database[IMAGE_FACES].insert_many(
             [
                 documents.build_image_face_document(
+                    _id=ObjectId(documents.hex_id("first-image-face")),
                     imageId=ObjectId(FIRST_IMAGE_ID),
                     vectors={SPACE_KEY: [0.1] * DIMENSIONS},
                     spaceKeys=[SPACE_KEY],
                     createdAt=WATERMARK,
                 ),
                 documents.build_image_face_document(
+                    _id=ObjectId(documents.hex_id("second-image-face")),
                     imageId=ObjectId(SECOND_IMAGE_ID),
                     faceIndex=1,
                     vectors={SPACE_KEY: [0.2] * DIMENSIONS},
@@ -329,7 +341,7 @@ class TestTheWritesAreIdempotentOnTheReplicaSet:
         )
 
     async def test_the_watermark_advances_only_while_the_selfie_is_active(
-        self, client: Client
+        self, client: AsyncMongoClient[dict[str, object]]
     ) -> None:
         """The projection moves the watermark once, and never after a supersede.
 
@@ -392,7 +404,7 @@ class TestTheAtlasLane:
     async def test_an_atlas_cluster_answers_decisions(self) -> None:
         """A real Atlas cluster must answer projected rows, never a candidate set."""
         uri = os.environ[ATLAS_URI_VARIABLE]
-        client: Client = AsyncMongoClient[dict[str, object]](uri)
+        client: AsyncMongoClient[dict[str, object]] = AsyncMongoClient[dict[str, object]](uri)
         try:
             cursor = await client[MONGO_DATABASE][IMAGE_FACES].aggregate(_pipeline())
             rows = await cursor.to_list(length=None)

@@ -30,10 +30,11 @@ The module under test is ``openpic_worker.pipeline.match``, whose contract is:
   repositories (``image_faces``, ``face_matches``, ``profiles``), ``channel``
   (read once per run, so a changed attempt cap applies to the next run),
   ``clock``, ``rng``, ``settings`` and ``logger``.
-- ``MatchOutcome`` carries ``matched`` (decision rows), ``inserted`` (rows the
-  bulk upsert actually inserted), ``skipped`` (the selfie is no longer the
-  profile's active one), ``lower_bound`` and ``run_started_at`` — and nothing
-  else, so no similarity is ever handed back to a caller.
+- ``MatchOutcome`` carries ``matched`` (the projected decision rows the write
+  consumed), ``inserted`` (rows the bulk upsert actually inserted), ``skipped``
+  (the selfie is no longer the profile's active one), ``lower_bound`` and
+  ``run_started_at`` — and no similarity scalar of its own, so the similarity
+  lands in the stored row and is never handed back to a caller as a value.
 - ``openpic_worker.repositories.face_matches.upsert_matches(repository, rows)``
   writes one unordered bulk of ``FaceMatchDoc`` rows keyed on ``{profileId,
   imageId, faceIndex}`` with ``$setOnInsert`` and answers the inserted count.
@@ -53,7 +54,7 @@ import ast
 import asyncio
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 from bson import ObjectId
@@ -144,7 +145,9 @@ DECISION_FIELDS = frozenset({"imageId", "faceIndex", "cosine", "bbox"})
 
 #: The thresholds the guard probes the builder's source with: the fixture's own row
 #: and one deliberately different row, so a hard-coded number is caught either way.
-PROBED_THRESHOLDS = (0.38, 0.55, 0.62, 0.71)
+#: ``0.5`` is the fixture row's ``minDetScore``, so a detector floor baked into the
+#: builder is caught exactly like a baked-in match threshold.
+PROBED_THRESHOLDS = (0.38, 0.5, 0.55, 0.62, 0.71)
 
 #: The cosine a decision row carries when the search scored 0.90615.
 RECOVERED_COSINE = 0.8123
@@ -181,12 +184,15 @@ def _built(
         The aggregation stages.
 
     """
-    return build_match_pipeline(
-        model=harness.model,
-        face_settings=harness.platform.face,
-        event_id=event_id,
-        query_vector=query_vector if query_vector is not None else harness.query_vector,
-        lower_bound=lower_bound,
+    return cast(
+        "list[dict[str, object]]",
+        build_match_pipeline(
+            model=harness.model,
+            face_settings=harness.platform.face,
+            event_id=event_id,
+            query_vector=query_vector if query_vector is not None else harness.query_vector,
+            lower_bound=lower_bound,
+        ),
     )
 
 
@@ -202,7 +208,7 @@ def _search(pipeline: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
     """
     stage = pipeline[0]["$vectorSearch"]
     assert isinstance(stage, Mapping), f"the first stage is not a vector search: {pipeline[0]!r}"
-    return stage
+    return cast("Mapping[str, object]", stage)
 
 
 async def _run(
@@ -592,6 +598,10 @@ class TestTheWatermarkCannotCreateAGap:
     ) -> None:
         """A watermark read after the query is the gap the schema forbids.
 
+        The run measures its own duration on the injected monotonic clock, so the
+        wall clock need not be read twice; the watermark must therefore be the
+        *first* instant the clock answered, never the last one.
+
         Args:
             worker_environment: The validated worker environment.
 
@@ -606,18 +616,28 @@ class TestTheWatermarkCannotCreateAGap:
         await _run(harness)
 
         stored = harness.stored_profile()
-        assert stored["lastMatchRunAt"] == ARM_INSTANT, (
-            "the watermark must be the run start instant, got "
-            f"{stored['lastMatchRunAt']!r} while the clock reached {harness.clock.instants[-1]!r}"
+        assert harness.clock.instants[0] == ARM_INSTANT, (
+            f"the run's first clock reading must be the run start, got "
+            f"{harness.clock.instants[0]!r}"
         )
-        assert harness.clock.instants[-1] > ARM_INSTANT, (
-            "this row is only meaningful when the run's later clock reads differ from its first"
+        assert stored["lastMatchRunAt"] == harness.clock.instants[0], (
+            "the watermark must be the run start instant, never the run end, got "
+            f"{stored['lastMatchRunAt']!r} from a run that read "
+            f"{harness.clock.instants!r}"
         )
 
     async def test_a_face_created_during_the_query_is_scored_by_the_next_run(
         self, worker_environment: dict[str, str]
     ) -> None:
         """The gap case: a face written mid-query must survive the watermark move.
+
+        The first run starts at ``ARM_INSTANT`` and stores that instant, never its
+        own end, as the watermark. A face written five seconds later is therefore
+        above it. The sweep then advances the profile watermark to a minute past the
+        first run's start *before* it enqueues the next run (Q2b), which puts the
+        face below the stored watermark. Only the configured lookback brings the
+        next run's bound back under the face: a run that searched from the watermark
+        itself, or from a watermark it moved to its own end, scores nothing here.
 
         Args:
             worker_environment: The validated worker environment.
@@ -633,13 +653,42 @@ class TestTheWatermarkCannotCreateAGap:
 
         first_outcome = await _run(first)
 
-        assert first_outcome.lower_bound <= created_during_the_query, (
-            "the first run's bound must include the face it could not see yet"
+        assert first_outcome.run_started_at == ARM_INSTANT
+        stored_watermark = first.stored_profile()["lastMatchRunAt"]
+        assert isinstance(stored_watermark, datetime), (
+            "the first run must store the run start instant as a datetime, got "
+            f"{stored_watermark!r}"
         )
-        second_bound = first_outcome.run_started_at - timedelta(seconds=LOOKBACK_SECONDS)
-        assert second_bound < created_during_the_query, (
-            "a face created during the query must be above the next run's bound, "
-            f"got bound {second_bound!r} for a face at {created_during_the_query!r}"
+        assert stored_watermark == ARM_INSTANT
+        assert stored_watermark < created_during_the_query, (
+            "the watermark the first run stored must sit below the face it could "
+            f"not see yet, got {stored_watermark!r} for a face at "
+            f"{created_during_the_query!r}"
+        )
+
+        advanced = ARM_INSTANT + timedelta(minutes=1)
+        assert created_during_the_query < advanced, (
+            "this row is only meaningful when the sweep has advanced the watermark "
+            f"past the face: face {created_during_the_query!r}, watermark {advanced!r}"
+        )
+        second = match_harness(
+            environ=worker_environment,
+            kind=QueueKind.match_incremental,
+            watermark=advanced,
+            start=ARM_INSTANT + timedelta(minutes=2),
+        )
+
+        second_outcome = await _run(second)
+
+        assert second_outcome.run_started_at == ARM_INSTANT + timedelta(minutes=2), (
+            "the second run starts two minutes after the first, got "
+            f"{second_outcome.run_started_at!r}"
+        )
+        assert second_outcome.lower_bound < created_during_the_query, (
+            "a face created during the first query must still be above the next "
+            f"run's bound, got bound {second_outcome.lower_bound!r} for a face at "
+            f"{created_during_the_query!r} while the watermark had advanced to "
+            f"{advanced!r}: the configured lookback is what covers the gap"
         )
 
 
@@ -750,15 +799,18 @@ class TestTheMatchUpsertIsIdempotent:
         [(0.8, "strong"), (0.5, "normal")],
         ids=["at-or-above-strong", "below-strong"],
     )
-    async def test_the_confidence_bucket_follows_the_registry_strong_threshold(
+    async def test_the_writer_stores_the_bucket_the_row_carries(
         self, worker_environment: dict[str, str], cosine: float, confidence: str
     ) -> None:
-        """The bucket is a registry decision, not a literal in the writer.
+        """The writer writes the row's own bucket; the run owns the decision.
+
+        The registry-driven decision itself is pinned on the run path by
+        ``test_the_run_writes_the_bucket_the_registry_strong_threshold_implies``.
 
         Args:
             worker_environment: The validated worker environment.
             cosine: The recovered cosine the row carries.
-            confidence: The bucket the registry threshold implies.
+            confidence: The bucket the row carries.
 
         """
         harness = match_harness(environ=worker_environment)
@@ -766,6 +818,38 @@ class TestTheMatchUpsertIsIdempotent:
         await upsert_matches(harness.wiring.face_matches, [_match_row(cosine=cosine)])
 
         assert harness.stored_matches()[0]["confidence"] == confidence
+
+    async def test_the_run_writes_the_bucket_the_registry_strong_threshold_implies(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """A run that wrote one bucket for every row must fail here.
+
+        The strong-match cut is the registry row's, so a cosine above it is
+        ``strong`` and one below it is ``normal`` — in the same run, from the same
+        writer.
+
+        Args:
+            worker_environment: The validated worker environment.
+
+        """
+        harness = match_harness(
+            environ=worker_environment,
+            model_overrides={
+                "thresholds": build_thresholds(match=THRESHOLD, strong_match=0.75, review_floor=0.3)
+            },
+            decisions=(
+                decision_row(face_index=0, cosine=0.7),
+                decision_row(face_index=1, cosine=0.9),
+            ),
+        )
+
+        await _run(harness)
+
+        buckets = {row["faceIndex"]: row["confidence"] for row in harness.stored_matches()}
+        assert buckets == {0: "normal", 1: "strong"}, (
+            "the bucket must follow the registry's strongMatch of 0.75 for each row: "
+            f"0.7 is normal and 0.9 is strong; got {buckets}"
+        )
 
     async def test_a_rerun_with_the_same_rows_inserts_nothing(
         self, worker_environment: dict[str, str]
@@ -1259,6 +1343,14 @@ class TestTheRunNeverLogsBiometrics:
         }, (
             "the outcome carries counts and instants only, so no similarity can leak "
             f"to a caller; got {sorted(MatchOutcome.__dataclass_fields__)}"
+        )
+        scalars = {
+            name: value
+            for name, value in vars(outcome).items()
+            if isinstance(value, float) and not isinstance(value, bool)
+        }
+        assert scalars == {}, (
+            f"the similarity lives in the stored row, never in an outcome scalar; got {scalars}"
         )
         assert not isinstance(outcome.matched, float)
 
