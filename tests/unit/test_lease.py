@@ -128,6 +128,43 @@ PLANTED_REPORT_NAME_SOURCE = (
     "    return await batcher.flush(request)\n"
 )
 
+#: The synthetic module the import channel must report although it names no
+#: forbidden root itself: the submodule is imported from its parent package, so
+#: the module of the ``ImportFrom`` is ``openpic_worker.adapters.api`` and the
+#: imported name is what completes the report root. This is the shape ``from
+#: openpic_worker.adapters.api import report`` produces after a refactor.
+PLANTED_SIBLING_IMPORT_SOURCE = (
+    "from openpic_worker.adapters.api import report\n"
+    "\n"
+    "\n"
+    "def report_module() -> object:\n"
+    "    return report\n"
+)
+
+#: The synthetic module the names channel must report without any import: the
+#: batcher is reached as an attribute, so it is an ``ast.Attribute`` and never an
+#: ``ast.Name``. This is the reference a module makes after importing the parent
+#: package, and the import channel cannot see it because the parent is no root.
+PLANTED_REPORT_ATTRIBUTE_SOURCE = (
+    "async def report_the_skip(report: object, request: object) -> object:\n"
+    "    return await report.ReportBatcher().add(request)\n"
+)
+
+#: The control the names and import channels must leave alone: a docstring and a
+#: string literal spell the report path without referencing it. Prose is a
+#: constant, not an import and not an attribute, so a scan that reported these
+#: would refuse a module that can reach nothing.
+PLANTED_REPORT_PROSE_SOURCE = (
+    '"""A module that only talks about report.ReportBatcher and never reaches it."""\n'
+    "\n"
+    'NOTE = "from openpic_worker.adapters.api import report; report.ReportBatcher"\n'
+    "\n"
+    "\n"
+    "def describe() -> str:\n"
+    '    """Return the prose, naming ReportClient and a queue ack without a client."""\n'
+    "    return NOTE\n"
+)
+
 #: A module-level name that would make a lease window or an attempt ceiling a knob.
 _KNOB_NAME = re.compile(r"(?i)(lease|attempt|interval)")
 
@@ -747,8 +784,11 @@ class TestTheReportGuardBites:
     today. A scan whose import or name reader had stopped matching would keep them
     green forever, so each channel is measured against a synthetic module shaped
     like the violation it exists to refuse: the typed report client imported and
-    called, and a bare ``ReportBatcher`` name. These rows are calibrations, not
-    claims about the shipped modules.
+    called, a bare ``ReportBatcher`` name, a submodule imported from its parent
+    package, and a batcher reached as an attribute. These rows are calibrations,
+    not claims about the shipped modules. The prose row is the control: a
+    docstring and a string literal spell the same path without reaching it, and a
+    scan that reported them would refuse a module that can reach nothing.
     """
 
     def test_a_planted_report_client_import_is_reported(self) -> None:
@@ -779,6 +819,49 @@ class TestTheReportGuardBites:
             "a module that names the batcher can report an item whether or not it imported the "
             f"client; got {names}"
         )
+
+    def test_a_sibling_submodule_import_is_reported(self) -> None:
+        """A submodule imported from its parent package completes a forbidden root.
+
+        ``from openpic_worker.adapters.api import report`` matches no forbidden
+        root in the ``ImportFrom`` module — the parent package is not one — so the
+        import channel has to read the imported name too.
+        """
+        tree = ast.parse(PLANTED_SIBLING_IMPORT_SOURCE, filename="planted_sibling_import.py")
+        imports = _forbidden_imports(tree)
+        names = _forbidden_names(tree)
+
+        assert imports == ["openpic_worker.adapters.api.report"], (
+            "the parent package is not a forbidden root, so the imported submodule is the only "
+            f"thing that completes one; got {imports}"
+        )
+        assert names == [], (
+            f"the planted module imports the submodule and names no client type; got {names}"
+        )
+
+    def test_a_planted_report_attribute_access_is_reported(self) -> None:
+        """The batcher reached as an attribute is an ``ast.Attribute``, not a ``Name``."""
+        tree = ast.parse(PLANTED_REPORT_ATTRIBUTE_SOURCE, filename="planted_report_attribute.py")
+        imports = _forbidden_imports(tree)
+        names = _forbidden_names(tree)
+
+        assert imports == [], (
+            "the planted module imports nothing, so this row measures the names channel alone: "
+            f"got {imports}"
+        )
+        assert names == ["ReportBatcher"], (
+            "the batcher is reached as an attribute, not as a bare name, so a scan that walked "
+            f"only ast.Name would leave this module green; got {names}"
+        )
+
+    def test_a_docstring_or_string_literal_naming_the_report_path_is_not_reported(self) -> None:
+        """Prose is a constant, not a reference, so the scan must leave it alone."""
+        tree = ast.parse(PLANTED_REPORT_PROSE_SOURCE, filename="planted_report_prose.py")
+        imports = _forbidden_imports(tree)
+        names = _forbidden_names(tree)
+
+        assert imports == [], f"a string literal is not an import; got {imports}"
+        assert names == [], f"a docstring is not a name; got {names}"
 
 
 class TestTheRenewalTaskDoesNotOutliveItsItem:
@@ -967,6 +1050,12 @@ def _knob_assignment(target: ast.expr, value: ast.expr | None) -> list[str]:
 def _forbidden_imports(tree: ast.AST) -> list[str]:
     """Return every import a lease-lost path must not reach.
 
+    Both spellings of a reachable module are read: one imported directly, and a
+    submodule imported from its parent package. The second names no forbidden
+    root in the ``ImportFrom`` module itself — ``openpic_worker.adapters.api``
+    matches none — so the imported name is what completes the root, which is the
+    shape ``from openpic_worker.adapters.api import report`` produces.
+
     Args:
         tree: The parsed module.
 
@@ -978,7 +1067,16 @@ def _forbidden_imports(tree: ast.AST) -> list[str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             module = node.module or ""
-            violations.extend(root for root in FORBIDDEN_IMPORTS if module.startswith(root))
+            roots = [root for root in FORBIDDEN_IMPORTS if module.startswith(root)]
+            if roots:
+                violations.extend(roots)
+                continue
+            violations.extend(
+                root
+                for alias in node.names
+                for root in FORBIDDEN_IMPORTS
+                if f"{module}.{alias.name}".startswith(root)
+            )
         elif isinstance(node, ast.Import):
             violations.extend(
                 alias.name for alias in node.names if alias.name.startswith(FORBIDDEN_IMPORTS)
@@ -989,6 +1087,13 @@ def _forbidden_imports(tree: ast.AST) -> list[str]:
 def _forbidden_names(tree: ast.AST) -> list[str]:
     """Return every name a lease-lost path must not mention.
 
+    A client is reachable without an import of its own: ``report.ReportBatcher``
+    hangs the batcher off a module the parent package supplied, so the reference
+    is an ``ast.Attribute`` whose ``attr`` is the forbidden name, and an ``ack``
+    reached as ``queue.ack`` puts the forbidden name in the attribute's base. Both
+    halves are read. A docstring or a string literal spelling the same word is a
+    constant and carries neither node, so prose is never a violation.
+
     Args:
         tree: The parsed module.
 
@@ -996,10 +1101,13 @@ def _forbidden_names(tree: ast.AST) -> list[str]:
         The offending identifiers, empty when the module names no client or verb.
 
     """
-    return sorted(
-        {
-            node.id
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Name) and node.id in FORBIDDEN_NAMES
-        }
-    )
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in FORBIDDEN_NAMES:
+            names.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            if node.attr in FORBIDDEN_NAMES:
+                names.add(node.attr)
+            if isinstance(node.value, ast.Name) and node.value.id in FORBIDDEN_NAMES:
+                names.add(node.value.id)
+    return sorted(names)
