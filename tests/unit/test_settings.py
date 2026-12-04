@@ -107,6 +107,8 @@ FIELD_CASES: tuple[tuple[str, str, object], ...] = (
     ("COMPUTE_TIMEOUT_SECONDS", "900", 900),
     ("COMPUTE_RETRIES", "5", 5),
     ("COMPUTE_GRACE_SECONDS", "300", 300),
+    ("COMPUTE_DISK_GB", "250", 250),
+    ("COMPUTE_PORTS", "8080,8443", (8080, 8443)),
     ("MODEL_CACHE_DIR", "/srv/openpic/model-cache", Path("/srv/openpic/model-cache")),
     ("INFERENCE_BACKEND", "fake", "fake"),
     ("INCREMENTAL_LOOKBACK_SECONDS", "120", 120),
@@ -172,6 +174,8 @@ DEFAULT_CASES: tuple[tuple[str, object], ...] = (
     ("compute_timeout_seconds", 1800),
     ("compute_retries", 2),
     ("compute_grace_seconds", 120),
+    ("compute_disk_gb", 60),
+    ("compute_ports", ()),
     ("model_cache_dir", Path("/var/lib/openpic/model-cache")),
     ("inference_backend", "onnxruntime"),
     # pipeline
@@ -229,6 +233,7 @@ NUMERIC_ENVIRONMENT_NAMES = (
     "COMPUTE_TIMEOUT_SECONDS",
     "COMPUTE_RETRIES",
     "COMPUTE_GRACE_SECONDS",
+    "COMPUTE_DISK_GB",
     "INCREMENTAL_LOOKBACK_SECONDS",
     "THUMBNAIL_LONG_EDGE",
     "THUMBNAIL_START_QUALITY",
@@ -317,6 +322,36 @@ STORAGE_HOST_REFUSED_CASES = (
     "",
     " ",
     ",",
+)
+
+#: U-port — a published port the OS cannot bind is a boot error naming the key
+#: (conventions §7, ADR-0021), so a malformed value never reaches the
+#: provisioning command.
+COMPUTE_PORTS_REFUSED_CASES = (
+    # a non-integer entry
+    "abc",
+    # one legal port cannot rescue a malformed neighbour
+    "8080,abc",
+    # one past the inclusive upper bound
+    "70000",
+    # port 0 asks the kernel to choose; it is not a port an operator publishes
+    "0",
+)
+
+#: The accepted spellings that mean "publish nothing". Unset is covered by the
+#: default; an empty string and whitespace are tolerated values.
+COMPUTE_PORTS_BLANK_CASES = ("", "   ")
+
+#: U-port — accepted port lists, with the exact ordered tuple they must produce.
+#: Order is preserved because the plan publishes the ports in the order given.
+COMPUTE_PORTS_ACCEPTED_CASES: tuple[tuple[str, tuple[int, ...]], ...] = (
+    ("8080,8443", (8080, 8443)),
+    ("8080", (8080,)),
+    # a trailing comma is tolerated today: blank segments are dropped
+    ("8080,", (8080,)),
+    # duplicates are accepted today — each port is bounded, not deduplicated;
+    # this row writes the current decision down so a change to it is loud
+    ("8080,8080", (8080, 8080)),
 )
 
 #: U11 — the matching-decision knobs of conventions §7, in both the MongoDB
@@ -762,6 +797,57 @@ class TestStorageAllowedHosts:
             load_settings(worker_environment)
 
         assert "STORAGE_ALLOWED_HOSTS" in error.value.keys
+
+
+class TestComputePortsAreParsedAndBounded:
+    """U-port — ``COMPUTE_PORTS`` splits, tolerates an empty list and refuses a bad port."""
+
+    @pytest.mark.parametrize("raw_value", COMPUTE_PORTS_REFUSED_CASES)
+    def test_a_malformed_or_out_of_range_port_is_a_boot_error(
+        self, worker_environment: dict[str, str], raw_value: str
+    ) -> None:
+        """A port the operator could never bind stops the boot, keyed by name."""
+        worker_environment["COMPUTE_PORTS"] = raw_value
+
+        with pytest.raises(ConfigError) as error:
+            load_settings(worker_environment)
+
+        assert error.value.keys == ("COMPUTE_PORTS",), (
+            f"a bad COMPUTE_PORTS must be the only refusal, got {error.value.keys}: {error.value}"
+        )
+
+    def test_an_unset_port_list_publishes_nothing(self, worker_environment: dict[str, str]) -> None:
+        """No ``COMPUTE_PORTS`` in the environment is the ordinary no-port deployment."""
+        worker_environment.pop("COMPUTE_PORTS", None)
+
+        settings = load_settings(worker_environment)
+
+        assert settings.compute_ports == ()
+
+    @pytest.mark.parametrize("raw_value", COMPUTE_PORTS_BLANK_CASES)
+    def test_a_blank_port_list_publishes_nothing(
+        self, worker_environment: dict[str, str], raw_value: str
+    ) -> None:
+        """An empty or whitespace value means "none", not a malformed list."""
+        worker_environment["COMPUTE_PORTS"] = raw_value
+
+        settings = load_settings(worker_environment)
+
+        assert settings.compute_ports == ()
+
+    @pytest.mark.parametrize(("raw_value", "expected"), COMPUTE_PORTS_ACCEPTED_CASES)
+    def test_a_port_list_is_split_into_an_ordered_tuple(
+        self,
+        worker_environment: dict[str, str],
+        raw_value: str,
+        expected: tuple[int, ...],
+    ) -> None:
+        """The tuple keeps the operator's order and drops only blank segments."""
+        worker_environment["COMPUTE_PORTS"] = raw_value
+
+        settings = load_settings(worker_environment)
+
+        assert settings.compute_ports == expected
 
 
 class TestUnknownKeys:
