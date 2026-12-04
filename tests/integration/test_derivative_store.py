@@ -38,7 +38,7 @@ from botocore.exceptions import ClientError
 from factories.images import texture_jpeg, watermark_png
 from fakes.derivative_route import AssetState, DerivativeRoute
 from fixtures.api_builders import internal_api
-from fixtures.api_values import FIXED_INSTANT
+from fixtures.api_values import BASE_URL, FIXED_INSTANT, TRACE_ID, WORKER_ID
 from fixtures.storage_builders import s3_storage
 from fixtures.thumbnail_builders import thumbnail_preset
 from openpic_worker.adapters.api.derivative import DerivativeClient
@@ -358,7 +358,7 @@ async def test_a_multi_megapixel_jpeg_round_trips_into_the_store(
     original_key = f"images/{content_hash}.jpeg"
     store.seed(ORIGINAL_LOCATION, original_key, payload)
     sink = MemorySink()
-    logger = Logger(sink, level="trace")
+    logger = Logger(sink, level="trace", context={"traceId": TRACE_ID, "workerId": WORKER_ID})
     route = DerivativeRoute({ASSET_ID: AssetState(ASSET_ID, content_hash)})
     stage = _stage(
         spool_dir=tmp_path,
@@ -408,7 +408,7 @@ async def test_a_second_run_overwrites_the_same_key_and_adds_no_object(
     original_key = f"images/{content_hash}.jpeg"
     store.seed(ORIGINAL_LOCATION, original_key, payload)
     sink = MemorySink()
-    logger = Logger(sink, level="trace")
+    logger = Logger(sink, level="trace", context={"traceId": TRACE_ID, "workerId": WORKER_ID})
     route = DerivativeRoute({ASSET_ID: AssetState(ASSET_ID, content_hash)})
     stage = _stage(
         spool_dir=tmp_path,
@@ -467,7 +467,7 @@ async def test_the_report_advances_the_asset_and_the_derivative_is_retrievable(
         locations=locations,
         credentials=credentials,
         route=route,
-        logger=Logger(sink, level="trace"),
+        logger=Logger(sink, level="trace", context={"traceId": TRACE_ID, "workerId": WORKER_ID}),
         sink=sink,
     )
 
@@ -487,4 +487,7 @@ async def test_the_report_advances_the_asset_and_the_derivative_is_retrievable(
         f"the reported derivative must be retrievable at {derived!r}"
     )
     assert len(store.read(DERIVATIVE_LOCATION, derived)) == outcome.byte_count
-    assert route.requests[0].url.path == DERIVATIVE_PATH
+    assert str(route.requests[0].url) == f"{BASE_URL}{DERIVATIVE_PATH}", (
+        "the completion goes under the configured base, so the version prefix is part "
+        f"of the URL (API Contract §0.2); it went to {route.requests[0].url}"
+    )
