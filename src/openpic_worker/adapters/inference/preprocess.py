@@ -29,6 +29,7 @@ from PIL import Image, ImageOps
 from openpic_worker.contracts.errors import ErrorCode
 from openpic_worker.contracts.inference import BoundingBox, FaceDetection
 from openpic_worker.media.guards import MediaRefused
+from openpic_worker.ports.inference import InferenceContractError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -194,10 +195,18 @@ def decode_detections(
         max_faces: The most faces one image may report, or ``None`` for no cap.
 
     Returns:
-        One detection per kept face, in descending score order.
+        One detection per kept face, in descending score order, each score in ``[0, 1]``.
+
+    Raises:
+        InferenceContractError: When the result's array count is not the three groups
+            of ``len(profile.strides)`` arrays the profile declares (ADR-0024).
 
     """
     levels = len(profile.strides)
+    declared = 3 * levels
+    if len(outputs) != declared:
+        message = f"the detector profile declares {declared} output arrays, got {len(outputs)}"
+        raise InferenceContractError(message)
     candidates: list[tuple[float, BoundingBox]] = []
     for level, stride in enumerate(profile.strides):
         scores = np.asarray(outputs[level])[:, 0]
@@ -215,7 +224,9 @@ def decode_detections(
                 width=float(x1 + x2),
                 height=float(y1 + y2),
             )
-            candidates.append((float(scores[position]), letterboxed.to_source(box)))
+            candidates.append(
+                (min(max(float(scores[position]), 0.0), 1.0), letterboxed.to_source(box))
+            )
     kept = _nms(candidates, profile.nms_iou_threshold)
     if max_faces is not None:
         kept = kept[:max_faces]
