@@ -18,6 +18,11 @@ already covers. The two embedded scripts are the exception — they are Python, 
 dedented out of their heredocs and fed to ``ast.parse``, which is the only reader that
 can say a dispatch would fail before the runner installs anything.
 
+A step opens at any list item that introduces one — ``name``, ``run``, ``uses`` or ``id``
+— at whatever indentation the ``steps:`` block uses, so a step that declares no ``name:``
+still carries its shell into the specs. The job set is read the same way: every job the
+``jobs:`` block declares is visible, not only the first ``runs-on:`` in the file.
+
 An action whose ``uses:`` names a tag is the pin spec's failure, never the shared-pin
 spec's: the second spec compares only refs that are already 40-hex, so a mutation reddens
 exactly one spec. The same split holds for the two constants the scripts define —
@@ -32,7 +37,7 @@ import re
 import subprocess
 import sys
 import textwrap
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
@@ -87,17 +92,14 @@ _USES_LINE = re.compile(r"^\s*(?:-\s+)?uses:\s*(\S+)")
 #: A key at one indentation level, after the block has been dedented.
 _KEY_LINE = re.compile(r"^([\w.-]+):")
 
-#: The first line of a step: the list item's name.
-_STEP_START = re.compile(r"^ {6}- name: (?P<name>.+)$")
+#: A step opener: a list item naming the step's name, shell, action or id.
+_STEP_ITEM = re.compile(r"^(?P<indent> *)- (?P<key>name|run|uses|id):(?P<value>.*)$")
 
-#: A step's shell: a block scalar, or one inline command.
-_RUN_KEY = re.compile(r"^ {8}run: (?P<value>.*)$")
+#: A ``run:`` key of the open step, on a line of its own.
+_RUN_KEY_LINE = re.compile(r"^(?P<indent> *)run:(?P<value>.*)$")
 
 #: The block-scalar indicators a ``run:`` body may open with.
 _RUN_BLOCK_SCALARS = frozenset({"|", "|-", ">", ">-"})
-
-#: The indentation a step's ``run:`` body carries in this file.
-_RUN_BODY_INDENT = 10
 
 #: A heredoc opener in a shell script: the tag alone, never a variable.
 _HEREDOC_OPEN = re.compile(r"<<'(?P<tag>[A-Za-z_][A-Za-z0-9_]*)'")
@@ -112,6 +114,106 @@ class _Step:
 
     name: str
     run: str
+
+
+@dataclass
+class _StepReader:
+    """Read a workflow's steps, one list item and one shell body at a time."""
+
+    steps: list[_Step] = field(default_factory=list)
+    block: int | None = None
+    item: int | None = None
+    name: str = ""
+    body: list[str] = field(default_factory=list)
+    opened: bool = False
+    floor: int | None = None
+
+    def read(self, text: str) -> list[_Step]:
+        """Return every step the document declares, in file order.
+
+        Args:
+            text: The workflow file.
+
+        Returns:
+            The steps in file order; ``name`` is empty for a step that declares
+            none and ``run`` is empty for a step that runs no shell.
+
+        """
+        for line in text.splitlines():
+            self._feed(line)
+        self._close()
+        return self.steps
+
+    def _feed(self, line: str) -> None:
+        """Read one line of the document."""
+        content = line.strip()
+        indent = _indentation(line)
+        if self.block is None:
+            self._open_block(content, indent)
+        elif not self._open_step(line, indent) and not self._end_block(content, indent):
+            self._read_body(line, content, indent)
+
+    def _open_block(self, content: str, indent: int) -> None:
+        """Start reading a ``steps:`` block."""
+        if content == "steps:":
+            self.block = indent
+            self.item = None
+
+    def _open_step(self, line: str, indent: int) -> bool:
+        """Open a step when the line is a list item that introduces one."""
+        start = _STEP_ITEM.match(line)
+        if start is None or (self.item is not None and indent != self.item):
+            return False
+        self._close()
+        self.item = indent
+        self.opened = True
+        key = start.group("key")
+        value = start.group("value").strip()
+        if key == "name":
+            self.name = value
+        elif key == "run":
+            self._start_run(value, indent)
+        return True
+
+    def _end_block(self, content: str, indent: int) -> bool:
+        """Stop reading the block when a key at or above its indentation ends it."""
+        block = self.block
+        if block is None or not content or indent > block:
+            return False
+        self._close()
+        self.block = None
+        self.item = None
+        return True
+
+    def _read_body(self, line: str, content: str, indent: int) -> None:
+        """Append a block-scalar body line, or read the open step's ``run:`` key."""
+        if self.floor is not None:
+            if not content or indent > self.floor:
+                self.body.append(line)
+                return
+            self.floor = None
+        if not self.opened or self.item is None:
+            return
+        run_key = _RUN_KEY_LINE.match(line)
+        if run_key is not None and indent > self.item:
+            self._start_run(run_key.group("value").strip(), indent)
+
+    def _start_run(self, value: str, indent: int) -> None:
+        """Start collecting a ``run:`` body, inline or as a block scalar."""
+        if value in _RUN_BLOCK_SCALARS:
+            self.floor = indent
+        else:
+            self.body = [value]
+
+    def _close(self) -> None:
+        """Append the step that is open, if any."""
+        if self.opened:
+            run = textwrap.dedent("\n".join(self.body)).strip()
+            self.steps.append(_Step(name=self.name, run=run))
+        self.opened = False
+        self.name = ""
+        self.body = []
+        self.floor = None
 
 
 def _read(repo_root: Path, relative: Path) -> str:
@@ -270,47 +372,92 @@ def _pinned_by_action(text: str) -> dict[str, str]:
     return pinned
 
 
+def _indentation(line: str) -> int:
+    """Return how many spaces one line is indented by.
+
+    Args:
+        line: One line of the document.
+
+    Returns:
+        The number of leading spaces.
+
+    """
+    return len(line) - len(line.lstrip(" "))
+
+
 def _steps(text: str) -> list[_Step]:
     """Return every step of the workflow, with its ``run:`` body dedented.
+
+    A step opens at any list item that introduces one — ``name``, ``run``, ``uses``
+    or ``id`` — at the indentation of the ``steps:`` block's own list, so a step
+    that declares no ``name:`` is still a step and its shell is still read. Its
+    ``run:`` body is every line deeper than the key that opens it, whatever that
+    depth is.
 
     Args:
         text: The workflow file.
 
     Returns:
-        The steps in file order; ``run`` is empty for a step that runs no shell.
+        The steps in file order; ``name`` is empty for a step that declares none
+        and ``run`` is empty for a step that runs no shell.
 
     """
-    steps: list[_Step] = []
+    return _StepReader().read(text)
+
+
+def _jobs(text: str) -> dict[str, list[str]]:
+    """Return every job the workflow declares, with its block dedented.
+
+    Args:
+        text: The workflow file.
+
+    Returns:
+        One entry per job, keyed by the job's name, holding the job's own block
+        lines with their indentation removed, so the job's keys sit at column 0.
+
+    """
+    jobs: dict[str, list[str]] = {}
     name = ""
     body: list[str] = []
-    collecting = False
-    for line in text.splitlines():
-        start = _STEP_START.match(line)
-        if start is not None:
+    for line in _block(text, "jobs"):
+        match = _KEY_LINE.match(line)
+        if match is not None:
             if name:
-                steps.append(_Step(name=name, run=textwrap.dedent("\n".join(body)).strip()))
-            name = start.group("name")
+                jobs[name] = textwrap.dedent("\n".join(body)).splitlines()
+            name = match.group(1)
             body = []
-            collecting = False
-            continue
-        run_line = _RUN_KEY.match(line)
-        if name and run_line is not None:
-            inline = run_line.group("value").strip()
-            if inline in _RUN_BLOCK_SCALARS:
-                collecting = True
-                continue
-            body = [inline]
-            collecting = False
-            continue
-        if not collecting:
-            continue
-        if line.strip() and not line.startswith(" " * _RUN_BODY_INDENT):
-            collecting = False
             continue
         body.append(line)
     if name:
-        steps.append(_Step(name=name, run=textwrap.dedent("\n".join(body)).strip()))
-    return steps
+        jobs[name] = textwrap.dedent("\n".join(body)).splitlines()
+    return jobs
+
+
+def _runner_values(text: str) -> list[tuple[str, str]]:
+    """Return each job's ``runs-on`` value, in file order.
+
+    Args:
+        text: The workflow file.
+
+    Returns:
+        One ``(job, value)`` pair per job, with an empty value for a job that
+        declares no runner of its own.
+
+    """
+    return [(job, _mapping(lines).get("runs-on", "")) for job, lines in _jobs(text).items()]
+
+
+def _label(step: _Step) -> str:
+    """Return a step's name for a failure message, marking an unnamed step.
+
+    Args:
+        step: One step of the workflow.
+
+    Returns:
+        The step's name, or a marker when it declares none.
+
+    """
+    return step.name or "<unnamed step>"
 
 
 def _heredocs(run: str) -> list[tuple[str, str]]:
@@ -419,7 +566,7 @@ def _assigned_int(source: str, constant: str) -> int | None:
         The assigned value, or ``None`` when the script assigns no such integer.
 
     """
-    match = re.search(rf"^{constant} = (\d+)$", source, re.MULTILINE)
+    match = re.search(rf"^{constant} = (\d+)(?:[ \t]+#[^\n]*)?[ \t]*$", source, re.MULTILINE)
     return None if match is None else int(match.group(1))
 
 
@@ -567,6 +714,37 @@ def test_the_job_runs_only_on_the_labeled_gpu_host(repo_root: Path) -> None:
     )
 
 
+def test_the_workflow_declares_exactly_one_job(repo_root: Path) -> None:
+    """ADR-0016 item 5 pins one job, ``G1 (onnxruntime on CUDA)``; a second is unmeasured."""
+    jobs = list(_jobs(_read(repo_root, WORKFLOW_PATH)))
+
+    assert jobs == ["gpu"], (
+        "gpu.yml is the one real-engine measurement and carries exactly one job "
+        f"(ADR-0016 item 5); its `jobs:` block declares {jobs}"
+    )
+
+
+def test_a_job_added_later_still_targets_the_gpu_runner(repo_root: Path) -> None:
+    """A second job on a GitHub-hosted runner has no CUDA device (conventions §3).
+
+    The shipped job's own labels are the pin above's property; this spec owns every
+    runner a job added later would name, so an appended job cannot ride in behind a
+    first-match read of ``runs-on``.
+    """
+    later = _runner_values(_read(repo_root, WORKFLOW_PATH))[1:]
+
+    offenders = []
+    for job, value in later:
+        labels = _flow_sequence(value) if value else None
+        if labels is None or set(labels) != set(GPU_RUNNER_LABELS):
+            offenders.append(f"{job} names runs-on {value!r}")
+
+    assert offenders == [], (
+        "every job must target the [self-hosted, gpu] runner and no other: a GitHub-hosted "
+        f"runner has no CUDA device (conventions §3, ADR-0016 item 5); {offenders}"
+    )
+
+
 def test_every_action_is_pinned_to_a_commit_sha(repo_root: Path) -> None:
     """A tag or a branch is movable, so it could change underneath the runner."""
     refs = _action_refs(_read(repo_root, WORKFLOW_PATH))
@@ -620,7 +798,7 @@ def test_the_sync_step_installs_the_locked_gpu_extra(repo_root: Path) -> None:
 
     assert len(synced) == 1, (
         "gpu.yml must resolve the environment exactly once, before it runs the layer; "
-        f"the steps that run `uv sync` are {[step.name for step in synced]}"
+        f"the steps that run `uv sync` are {[_label(step) for step in synced]}"
     )
     assert "--frozen" in synced[0].run and GPU_EXTRA in synced[0].run, (
         "the lane must install exactly one wheel from the locked resolution: `--frozen` "
@@ -635,7 +813,7 @@ def test_no_step_after_the_sync_re_resolves_the_environment(repo_root: Path) -> 
 
     assert synced, "gpu.yml must sync the GPU runtime before it runs the layer"
     launched = steps.index(synced[0])
-    re_resolved = [step.name for step in steps[launched + 1 :] if "uv run" in step.run]
+    re_resolved = [_label(step) for step in steps[launched + 1 :] if "uv run" in step.run]
 
     assert re_resolved == [], (
         "every step after the sync must call `.venv/bin/python`: `uv run` re-syncs without "
@@ -647,11 +825,97 @@ def test_no_step_after_the_sync_re_resolves_the_environment(repo_root: Path) -> 
 def test_no_step_syncs_every_extra(repo_root: Path) -> None:
     """``--all-extras`` installs both wheels under one module name (ADR-0016 item 2)."""
     steps = _steps(_read(repo_root, WORKFLOW_PATH))
-    all_extras = [step.name for step in steps if "--all-extras" in step.run]
+    all_extras = [_label(step) for step in steps if "--all-extras" in step.run]
 
     assert all_extras == [], (
         "`--all-extras` installs the CPU and the CUDA distribution under one module name, "
         f"so exactly one extra is allowed per sync; these steps pass it: {all_extras}"
+    )
+
+
+def test_the_layer_step_runs_the_gpu_marker_into_a_junit_report(repo_root: Path) -> None:
+    """The measurement is ``-m gpu`` written to a junit file; either loss is a green lie."""
+    steps = [step for step in _steps(_read(repo_root, WORKFLOW_PATH)) if "--junitxml" in step.run]
+
+    assert len(steps) == 1, (
+        "exactly one step must run the layer and write the junit report the assertion reads; "
+        f"these steps write one: {[_label(step) for step in steps]}"
+    )
+    command = steps[0].run
+    assert "-m gpu" in command and ".venv/bin/python" in command, (
+        "the lane must run the gpu marker with `.venv/bin/python`, because `uv run` would "
+        "re-sync without the extra and remove the CUDA wheel (ADR-0016 item 5); the layer "
+        f"step runs {command!r}"
+    )
+
+
+_STEP_DOCUMENTS: tuple[str, ...] = (
+    """\
+jobs:
+  gpu:
+    runs-on: [self-hosted, gpu]
+    steps:
+      - name: Sync the GPU runtime
+        run: uv sync --frozen --extra inference-gpu
+
+      - run: uv run python -m pytest -m gpu -q
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+""",
+    """\
+jobs:
+  gpu:
+    steps:
+    - name: Sync the GPU runtime
+      run: uv sync --frozen --extra inference-gpu
+    - run: .venv/bin/python -m pytest -m gpu -q
+""",
+    """\
+jobs:
+  gpu:
+    steps:
+      - run: |
+        cat > snippet.yml <<'PY'
+        - name: not a step
+        PY
+        .venv/bin/python snippet.yml
+""",
+)
+
+_EXPECTED_STEPS: list[list[tuple[str, str]]] = [
+    [
+        ("Sync the GPU runtime", "uv sync --frozen --extra inference-gpu"),
+        ("", "uv run python -m pytest -m gpu -q"),
+        ("", ""),
+    ],
+    [
+        ("Sync the GPU runtime", "uv sync --frozen --extra inference-gpu"),
+        ("", ".venv/bin/python -m pytest -m gpu -q"),
+    ],
+    [
+        (
+            "",
+            "cat > snippet.yml <<'PY'\n- name: not a step\nPY\n.venv/bin/python snippet.yml",
+        )
+    ],
+]
+
+
+def test_the_step_reader_sees_unnamed_steps_and_reads_their_bodies() -> None:
+    """A step that declares no ``name:`` is still a step, and its shell is still read.
+
+    The documents are the shapes a later edit can introduce: an unnamed ``- run:``
+    between two named steps, a list indented at the ``steps:`` key itself, an unnamed
+    block scalar, and a shell body whose own text looks like a step opener.
+    """
+    observed = [
+        [(step.name, step.run) for step in _steps(document)] for document in _STEP_DOCUMENTS
+    ]
+
+    assert observed == _EXPECTED_STEPS, (
+        "a step opens at any `- name:`, `- run:`, `- uses:` or `- id:` item at the list's "
+        "indentation, whatever that indentation is, and its `run:` body is every line "
+        "deeper than the key that opens it; the reader saw " + repr(observed)
     )
 
 
@@ -719,6 +983,31 @@ def test_the_junit_assertion_expects_every_case_the_layer_has(repo_root: Path) -
         "added case must redden the lane, and a stale constant would certify the loss "
         "(ADR-0016 item 5)"
     )
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param("EXPECTED_TESTS = 8\n", 8, id="bare"),
+        pytest.param(
+            "EXPECTED_TESTS = 8  # the eight cases the layer collects\n", 8, id="trailing-comment"
+        ),
+        pytest.param("EXPECTED_TESTS = 8\t# measured\n", 8, id="tab-before-comment"),
+        pytest.param(
+            'EXPECTED_TESTS = 8\n\nif __name__ == "__main__":\n    pass\n', 8, id="lines-follow"
+        ),
+        pytest.param("EXPECTED_TESTS = eight\n", None, id="not-an-integer"),
+    ],
+)
+def test_the_junit_constant_reader_takes_the_number_past_a_comment(
+    source: str, expected: int | None
+) -> None:
+    """A comment beside ``EXPECTED_TESTS`` documents the number; it does not hide it.
+
+    The last row is the control: a value that is not an integer must stay absent, so
+    the count spec still fails closed instead of reading a number that is not there.
+    """
+    assert _assigned_int(source, "EXPECTED_TESTS") == expected
 
 
 def test_the_workflow_is_recorded_as_not_blocking_merge(repo_root: Path) -> None:
