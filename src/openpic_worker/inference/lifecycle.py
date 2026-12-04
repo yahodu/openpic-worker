@@ -130,6 +130,40 @@ class EngineHost:
         """
         return await asyncio.to_thread(self._engine.embed, image, detection)
 
+    async def embed_batch(
+        self, image: bytes, detections: tuple[FaceDetection, ...]
+    ) -> tuple[FaceEmbedding, ...]:
+        """Embed every kept face of one image in one off-loop batch call.
+
+        ADR-0018 D6 adds this pipeline-facing batch seam: the pipeline asks once per
+        image, and this host fans the call out to the port's per-face ``embed``, so
+        ``InferencePort`` and its adapters keep the surface ADR-0015 pins.
+
+        Args:
+            image: The decoded image bytes the faces were found in.
+            detections: Every kept face of this image, at once.
+
+        Returns:
+            One embedding per detection, in the order they were given.
+
+        """
+        return await asyncio.to_thread(self._embed_all, image, detections)
+
+    def _embed_all(
+        self, image: bytes, detections: tuple[FaceDetection, ...]
+    ) -> tuple[FaceEmbedding, ...]:
+        """Fan one batched call out to the port's per-face embeddings (ADR-0018 D6).
+
+        Args:
+            image: The decoded image bytes the faces were found in.
+            detections: Every kept face of this image.
+
+        Returns:
+            One embedding per detection, in the order they were given.
+
+        """
+        return tuple(self._engine.embed(image, detection) for detection in detections)
+
     def close(self) -> None:
         """Release the engine; idempotent, so the boot may close it twice."""
         self._engine.close()

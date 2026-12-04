@@ -163,6 +163,17 @@ runtime-evaluated-base-classes = [
 "src/openpic_worker/inference/registry.py" = [
     "N818",  # the refusal name is pinned by the delivered specs
 ]
+# `MediaRefused` is the name the delivered OP-169 specs import and assert the code
+# and retryable flag of, so the N818 `Error` suffix cannot be added without a test
+# edit; the class mirrors the taxonomy's code-carrying refusal.
+"src/openpic_worker/media/guards.py" = [
+    "N818",  # the refusal name is pinned by the delivered OP-169 specs
+]
+# `EmbeddingRefused` is the name the delivered OP-169 specs import and raise by
+# name, so the N818 `Error` suffix cannot be added without a test edit.
+"src/openpic_worker/contracts/faces.py" = [
+    "N818",  # the refusal name is pinned by the delivered OP-169 specs
+]
 # The vendor adapter pulls `asyncio` and `httpx`, so importing the package would
 # import `ssl` and open a socket before start-up; the sink is imported on first
 # use instead, which is what conventions §7 requires of the import.

@@ -36,10 +36,18 @@ class BoundingBox(ReadModel):
 
 
 class FaceDetection(ReadModel):
-    """One detected face: its rectangle and the detector's score (schema §17.3)."""
+    """One detected face: its rectangle, the detector's score and the quality signals.
+
+    The three quality signals are what the engine measured, or ``None`` when it
+    measured nothing: an unmeasured value is reported absent, never as a plausible
+    default (ADR-0014, ADR-0018 D7).
+    """
 
     box: BoundingBox
     score: float
+    landmark_quality: float | None = None
+    blur_score: float | None = None
+    yaw_pitch_roll: tuple[float, float, float] | None = None
 
 
 class FaceEmbedding(ReadModel):
