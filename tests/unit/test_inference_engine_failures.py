@@ -283,8 +283,12 @@ class TestTheLoadLine:
         finally:
             engine.close()
 
-        record = next(record for record in sink.records if record.event == LOAD_EVENT)
-        serialized = json.dumps(record.model_dump(mode="json"))
+        records = [record for record in sink.records if record.event == LOAD_EVENT]
+        assert len(records) == 1, (
+            f"load must write exactly one {LOAD_EVENT!r} line, got "
+            f"{[record.event for record in sink.records]}"
+        )
+        serialized = json.dumps(records[0].model_dump(mode="json"))
         leaked = [
             token for token in (*_model_keys(model_set), str(tmp_path)) if token in serialized
         ]
