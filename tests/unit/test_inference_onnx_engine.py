@@ -14,10 +14,17 @@ were built in, the shape of each blob and the thread that ran it.
 
 The frames and the synthetic detector result are built by the spec, so no ONNX file and no
 model cache are needed; G1 remains the real-artifact measurement.
+
+Two findings of the PR #235 review are pinned here: ``load`` built its four sessions
+inline on the event loop (H1), and ``close`` released a session before it joined the one
+executor (M3). The same double measures both — the factory records the thread it ran on
+and can hold one build, or one ``run``, on an event.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import math
 import os
@@ -34,8 +41,12 @@ import pytest
 from fakes.inference_engine import CountingDownloader
 from fakes.inference_onnx import (
     INPUT_NAME,
+    RUN_EXITED,
+    SESSION_CLOSED,
     DetectionBox,
+    GatedSessionFactory,
     RecordingSessionFactory,
+    RunGate,
     SessionPlan,
     scrfd_outputs,
 )
@@ -98,6 +109,30 @@ VECTOR_TOLERANCE = 1e-5
 
 #: The probe's timeout, in seconds: a fresh interpreter imports the package and prints.
 PROBE_TIMEOUT_SECONDS = 60
+
+#: How long one scripted session build blocks its thread. A real session init is
+#: seconds; four builds only have to outlast the tick period of the measuring task.
+SESSION_BUILD_SECONDS = 0.05
+
+#: The tick period of the independent coroutine that measures the loop during a load.
+TICK_INTERVAL_SECONDS = 0.01
+
+#: The fewest ticks that must complete while load builds four 50 ms sessions. A
+#: blocked loop completes at most a handful, one per cache fetch; a free one completes
+#: nearly twenty.
+MINIMUM_TICKS_DURING_THE_BUILD = 5
+
+#: The bound on one spec thread. The spec releases the gate itself, so this only fires
+#: when the fake or the implementation deadlocks.
+THREAD_JOIN_SECONDS = 10.0
+
+#: The bound on the wait for a session close that must not happen at all. The current
+#: ordering reaches the session within microseconds of the thread starting; the bound
+#: only removes the race, so the spec never waits for a clock to say "not yet".
+CLOSE_ORDER_WINDOW_SECONDS = 2.0
+
+#: The mark the closing thread appends once ``close`` returns, completing the order.
+CLOSE_RETURNED = "close returned"
 
 #: The probe that imports every module on the adapter's import path and reports whether
 #: the vendor module loaded.
@@ -180,6 +215,16 @@ class EngineHarness:
     model_set: ModelSet
     cache: ModelCache
     downloader: CountingDownloader
+
+
+@dataclass(frozen=True)
+class CloseHandshake:
+    """The record of one close that arrived while a detection was inside ``run``."""
+
+    events: tuple[str, ...]
+    closed_under_the_run: bool
+    failures: tuple[BaseException, ...]
+    unfinished: tuple[str, ...]
 
 
 def _box(column: int, row: int, score: float, *, size: float = 10.0) -> DetectionBox:
@@ -281,6 +326,8 @@ def _harness(
     model_set: ModelSet | None = None,
     factory_failure: BaseException | None = None,
     max_faces: int = UNCAPPED,
+    delay_seconds: float = 0.0,
+    gate: RunGate | None = None,
 ) -> EngineHarness:
     """Build the engine over the session factory double and a throw-away model cache.
 
@@ -291,13 +338,23 @@ def _harness(
         model_set: The set to load; the shipped one when omitted.
         factory_failure: The failure the factory raises instead of building a session.
         max_faces: The face cap the engine applies.
+        delay_seconds: How long one session build blocks its thread.
+        gate: The barrier the detection session's one run holds; when given, the
+            detection session is the gated double and ``delay_seconds`` is unused.
 
     Returns:
         The engine and every seam it was built from.
 
     """
     resolved = model_set if model_set is not None else build_model_set()
-    factory = RecordingSessionFactory(plans=_plans(resolved, boxes), failure=factory_failure)
+    plans = _plans(resolved, boxes)
+    factory: RecordingSessionFactory
+    if gate is None:
+        factory = RecordingSessionFactory(
+            plans=plans, failure=factory_failure, delay_seconds=delay_seconds
+        )
+    else:
+        factory = GatedSessionFactory(plans=plans, gate=gate, gated_key=resolved.detection_key)
     downloader = CountingDownloader()
     cache = ModelCache(cache_dir=tmp_path / "model-cache", downloader=downloader)
     engine = OnnxInferenceEngine(device=device, session_factory=factory, max_faces=max_faces)
@@ -377,6 +434,111 @@ async def _loaded(harness: EngineHarness) -> EngineHarness:
     """
     await harness.engine.load(harness.model_set, cache=harness.cache)
     return harness
+
+
+async def _warmed(harness: EngineHarness) -> EngineHarness:
+    """Fetch every model once, so a later measurement sees only the session builds.
+
+    A cold load awaits the downloader once per model, which hands the loop control and
+    would let the ticker of an off-loop measurement count a fetch instead of a build.
+
+    Args:
+        harness: The harness whose cache is filled.
+
+    Returns:
+        The same harness, with its four model files present.
+
+    """
+    for name in SESSION_KEYS:
+        await harness.cache.ensure(cast("str", getattr(harness.model_set, name)))
+    return harness
+
+
+async def _tick(completed: list[int]) -> None:
+    """Count the ticks that complete while another task runs.
+
+    Args:
+        completed: The list one entry is appended to per tick.
+
+    """
+    while True:
+        await asyncio.sleep(TICK_INTERVAL_SECONDS)
+        completed.append(1)
+
+
+def _start(
+    name: str, target: Callable[[], object], failures: list[BaseException]
+) -> threading.Thread:
+    """Start one spec thread and keep the failure it raises instead of losing it.
+
+    Args:
+        name: The thread's name, so a thread that never finishes names itself.
+        target: The call the thread makes.
+        failures: The list the thread appends its failure to.
+
+    Returns:
+        The started thread.
+
+    """
+
+    def body() -> None:
+        try:
+            target()
+        except BaseException as error:
+            failures.append(error)
+
+    thread = threading.Thread(target=body, name=name, daemon=True)
+    thread.start()
+    return thread
+
+
+def _close_engine(engine: OnnxInferenceEngine, gate: RunGate) -> None:
+    """Close the engine and mark the gate's log, so the order stays readable.
+
+    Args:
+        engine: The engine the spec closes from the second thread.
+        gate: The barrier the gated run holds on, and the log it appends to.
+
+    """
+    engine.close()
+    gate.events.append(CLOSE_RETURNED)
+
+
+def _close_while_the_model_runs(
+    harness: EngineHarness, image: bytes, gate: RunGate
+) -> CloseHandshake:
+    """Close the engine from a second thread while a detection is inside ``run``.
+
+    The gate is released whether or not the close reached a session, so no spec leaves a
+    thread blocked behind a failed assertion.
+
+    Args:
+        harness: The loaded harness whose engine is closed.
+        image: The image the gated detection decodes.
+        gate: The barrier the scripted detection holds on.
+
+    Returns:
+        What the two threads and the gate recorded.
+
+    """
+    failures: list[BaseException] = []
+    detecting = _start("onnx-engine-detect", lambda: harness.engine.detect(image), failures)
+    assert gate.entered.wait(timeout=THREAD_JOIN_SECONDS), (
+        "the scripted detection never reached the model's run"
+    )
+    closing = _start("onnx-engine-close", lambda: _close_engine(harness.engine, gate), failures)
+    try:
+        closed_under_the_run = gate.closed.wait(timeout=CLOSE_ORDER_WINDOW_SECONDS)
+    finally:
+        gate.release.set()
+    for thread in (detecting, closing):
+        thread.join(timeout=THREAD_JOIN_SECONDS)
+    return CloseHandshake(
+        events=tuple(gate.events),
+        closed_under_the_run=closed_under_the_run,
+        failures=tuple(failures),
+        unfinished=tuple(thread.name for thread in (detecting, closing) if thread.is_alive()),
+    )
 
 
 class TestTheLoad:
@@ -490,6 +652,64 @@ class TestTheLoad:
         )
         assert harness.factory.calls == [], (
             "the missing source must be refused before any session exists"
+        )
+
+
+class TestTheLoadOffTheLoop:
+    """H1 — the four vendor session inits run on the engine's thread, never on the loop.
+
+    ADR-0015 pins one dedicated single-thread executor created with the engine, and the
+    vendor work runs there "never on the loop"; conventions §8 forbids a blocking call on
+    the loop. A ``load`` that builds four sessions inline freezes the heartbeat and the
+    lease renewal for the whole init, so both halves are pinned: the thread that builds,
+    and the loop that must keep ticking while it builds.
+    """
+
+    async def test_load_builds_the_sessions_off_the_event_loop_thread(self, tmp_path: Path) -> None:
+        """A session built on the loop's thread is a blocking call on the loop.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        harness = _harness(tmp_path)
+        loop_thread = threading.get_ident()
+
+        await _loaded(harness)
+
+        builders = {call.thread_id for call in harness.factory.calls}
+        assert builders, "load never asked the factory for a session"
+        assert loop_thread not in builders, (
+            "load must not build a session on the event loop's thread: the factory ran "
+            f"on {sorted(builders)} and the loop is thread {loop_thread}"
+        )
+
+    async def test_the_loop_keeps_ticking_while_load_builds_the_sessions(
+        self, tmp_path: Path
+    ) -> None:
+        """A reload mid-run must leave the heartbeat and the lease alive.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        harness = _harness(tmp_path, delay_seconds=SESSION_BUILD_SECONDS)
+        await _warmed(harness)
+        completed: list[int] = []
+        ticker = asyncio.create_task(_tick(completed))
+
+        try:
+            await _loaded(harness)
+            during_the_build = len(completed)
+        finally:
+            ticker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await ticker
+
+        assert during_the_build >= MINIMUM_TICKS_DURING_THE_BUILD, (
+            "building four "
+            f"{SESSION_BUILD_SECONDS * 1000:.0f} ms sessions must not hold the event loop: "
+            f"an independent coroutine completed only {during_the_build} ticks while load ran"
         )
 
 
@@ -722,7 +942,7 @@ class TestEmbed:
 
 
 class TestClose:
-    """U12 — every session released, the one executor stopped, and close idempotent."""
+    """U12 — every session released, the one executor stopped first, close idempotent."""
 
     async def test_close_closes_every_session(self, tmp_path: Path) -> None:
         """A session left open holds its threads and its mappings for the process's life.
@@ -775,6 +995,40 @@ class TestClose:
 
         assert thread not in {live.ident for live in threading.enumerate()}, (
             f"the executor thread {thread} is still alive after close"
+        )
+
+    async def test_close_does_not_close_a_session_under_an_in_flight_run(
+        self, tmp_path: Path
+    ) -> None:
+        """A session closed under a running call is a vendor crash, not a shutdown (M3).
+
+        The one executor is joined first, so the run leaves ``run`` and only then is any
+        session released. The gate's log proves that order without sampling a clock; the
+        bounded wait only removes the race against the closing thread, which under the
+        current ordering reaches the session within microseconds.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        gate = RunGate(wait_seconds=THREAD_JOIN_SECONDS)
+        harness = _harness(tmp_path, gate=gate)
+        await _loaded(harness)
+
+        handshake = _close_while_the_model_runs(harness, _image(), gate)
+
+        assert not handshake.closed_under_the_run, (
+            "close must join the one executor before it releases a session: the detection "
+            "was still inside the model's run and a session was closed anyway, with "
+            f"{list(handshake.events)} recorded"
+        )
+        assert handshake.unfinished == (), (
+            f"the detection and close must both finish, still running: {list(handshake.unfinished)}"
+        )
+        assert handshake.failures == (), f"neither thread may fail, got {list(handshake.failures)}"
+        assert handshake.events == (RUN_EXITED, SESSION_CLOSED, CLOSE_RETURNED), (
+            "the run must leave run, then the session must close, then close must return; "
+            f"got {list(handshake.events)}"
         )
 
 

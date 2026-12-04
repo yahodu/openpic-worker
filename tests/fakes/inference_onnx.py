@@ -22,8 +22,9 @@ world can observe that.
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 import numpy as np
 
@@ -33,12 +34,17 @@ if TYPE_CHECKING:
 
 __all__ = [
     "INPUT_NAME",
+    "RUN_EXITED",
+    "SESSION_CLOSED",
     "DetectionBox",
+    "GatedSession",
+    "GatedSessionFactory",
     "InferenceSessionDouble",
     "ModelInput",
     "ModelMeta",
     "ModelOutput",
     "RecordingSessionFactory",
+    "RunGate",
     "RunRecord",
     "SessionCall",
     "SessionPlan",
@@ -54,6 +60,11 @@ KEYPOINT_VALUES = 10
 
 #: The corners one SCRFD distance group carries: left, top, right and bottom.
 DISTANCE_VALUES = 4
+
+#: The two marks a gated session appends to its gate's log. A spec reads them in
+#: order to prove what happened before what without sampling a clock.
+RUN_EXITED = "run exited"
+SESSION_CLOSED = "session closed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,6 +201,90 @@ class InferenceSessionDouble:
         self.closes += 1
 
 
+@dataclass
+class RunGate:
+    """The barrier one scripted run holds, and the ordered log every stop appends to.
+
+    ``entered`` is set once the run is inside ``run``, ``closed`` once the session's
+    ``close`` was called, and ``release`` lets the spec end the run. ``events`` keeps
+    the order, so a spec proves that the executor was joined before a session closed
+    without measuring a clock.
+    """
+
+    entered: threading.Event = field(default_factory=threading.Event)
+    closed: threading.Event = field(default_factory=threading.Event)
+    release: threading.Event = field(default_factory=threading.Event)
+    events: list[str] = field(default_factory=list)
+    wait_seconds: float = 10.0
+
+
+class GatedSession(InferenceSessionDouble):
+    """A scripted session whose one run holds its thread until the spec releases it."""
+
+    def __init__(
+        self,
+        *,
+        model_key: str,
+        output_names: Sequence[str],
+        script: Callable[[np.ndarray], Sequence[np.ndarray]],
+        providers: Sequence[str],
+        gate: RunGate,
+    ) -> None:
+        """Bind the scripted session and the gate its run and its close report to.
+
+        Args:
+            model_key: The cache key this session was built from.
+            output_names: The output names the adapter must ask the session for.
+            script: The function that answers one input blob with the output arrays.
+            providers: The providers the session reports as active.
+            gate: The barrier the run holds on and the log it appends to.
+
+        """
+        super().__init__(
+            model_key=model_key,
+            output_names=output_names,
+            script=script,
+            providers=providers,
+        )
+        self._gate = gate
+
+    @override
+    def run(
+        self, output_names: Sequence[str], input_feed: Mapping[str, np.ndarray]
+    ) -> list[np.ndarray]:
+        """Announce the entry, wait for the release, answer, then log the exit.
+
+        Args:
+            output_names: The outputs the caller asked for.
+            input_feed: The input name and its blob.
+
+        Returns:
+            The scripted output arrays.
+
+        Raises:
+            TimeoutError: When the spec never releases the run.
+
+        """
+        self._gate.entered.set()
+        released = self._gate.release.wait(self._gate.wait_seconds)
+        try:
+            if not released:
+                message = (
+                    f"the gated run waited {self._gate.wait_seconds}s for the spec to release it"
+                )
+                raise TimeoutError(message)
+            return super().run(output_names, input_feed)
+        finally:
+            self._gate.events.append(RUN_EXITED)
+
+    @override
+    def close(self) -> None:
+        """Mark the gate, log the close, then release the session."""
+        self._gate.closed.set()
+        self._gate.events.append(SESSION_CLOSED)
+        super().close()
+
+
 @dataclass(frozen=True, slots=True)
 class SessionPlan:
     """The script one model key answers with."""
@@ -200,9 +295,10 @@ class SessionPlan:
 
 @dataclass(frozen=True, slots=True)
 class SessionCall:
-    """One factory call: the model file, the providers and the pinned session options."""
+    """One factory call: the thread that made it, the model file and the pinned options."""
 
     model_key: str
+    thread_id: int
     providers: tuple[str, ...]
     execution_mode: str
     intra_op_num_threads: int
@@ -222,16 +318,21 @@ class RecordingSessionFactory:
         *,
         plans: Mapping[str, SessionPlan],
         failure: BaseException | None = None,
+        delay_seconds: float = 0.0,
     ) -> None:
-        """Bind one script per model key and an optional failure.
+        """Bind one script per model key, an optional failure and a build delay.
 
         Args:
             plans: The script each model key is built with.
             failure: The failure every call raises instead of building a session.
+            delay_seconds: How long one build blocks its thread; the vendor's own
+                session init is real work, so a spec that measures the loop must
+                reproduce it with a real block, never with an await.
 
         """
         self._plans = dict(plans)
         self._failure = failure
+        self._delay_seconds = delay_seconds
         #: Every call, in the order the adapter made it.
         self.calls: list[SessionCall] = []
         #: Every session built, by the model key it serves.
@@ -267,6 +368,7 @@ class RecordingSessionFactory:
         self.calls.append(
             SessionCall(
                 model_key=model_key,
+                thread_id=threading.get_ident(),
                 providers=tuple(providers),
                 execution_mode=execution_mode,
                 intra_op_num_threads=intra_op_num_threads,
@@ -275,12 +377,14 @@ class RecordingSessionFactory:
         )
         if self._failure is not None:
             raise self._failure
+        if self._delay_seconds:
+            time.sleep(self._delay_seconds)
         plan = self._plans.get(model_key)
         assert plan is not None, (
             f"the adapter built a session for {model_key!r}, which the spec scripted "
             f"nothing for: it must load exactly {sorted(self._plans)}"
         )
-        session = InferenceSessionDouble(
+        session = self._build(
             model_key=model_key,
             output_names=plan.output_names,
             script=plan.script,
@@ -288,6 +392,33 @@ class RecordingSessionFactory:
         )
         self.sessions[model_key] = session
         return session
+
+    def _build(
+        self,
+        *,
+        model_key: str,
+        output_names: Sequence[str],
+        script: Callable[[np.ndarray], Sequence[np.ndarray]],
+        providers: tuple[str, ...],
+    ) -> InferenceSessionDouble:
+        """Return the session one model key's plan describes.
+
+        Args:
+            model_key: The cache key this session was built from.
+            output_names: The output names the adapter must ask the session for.
+            script: The function that answers one input blob with the output arrays.
+            providers: The providers the session reports as active.
+
+        Returns:
+            The scripted session.
+
+        """
+        return InferenceSessionDouble(
+            model_key=model_key,
+            output_names=output_names,
+            script=script,
+            providers=providers,
+        )
 
     def session(self, model_key: str) -> InferenceSessionDouble:
         """Return the session one model key was built as.
@@ -300,6 +431,65 @@ class RecordingSessionFactory:
 
         """
         return self.sessions[model_key]
+
+
+class GatedSessionFactory(RecordingSessionFactory):
+    """The factory double that lets a spec hold one model key's single run.
+
+    Every key builds the plain scripted session except ``gated_key``, whose session
+    blocks inside its one ``run`` until the spec releases the gate (ADR-0015: one
+    run at a time on the engine's one executor, so a close that arrives mid-run must
+    wait for it).
+    """
+
+    def __init__(self, *, plans: Mapping[str, SessionPlan], gate: RunGate, gated_key: str) -> None:
+        """Bind the plans, the gate and the one model key whose run holds it.
+
+        Args:
+            plans: The script each model key is built with.
+            gate: The barrier the gated session's run holds on.
+            gated_key: The model key whose one run holds the gate.
+
+        """
+        super().__init__(plans=plans)
+        self._gate = gate
+        self._gated_key = gated_key
+
+    @override
+    def _build(
+        self,
+        *,
+        model_key: str,
+        output_names: Sequence[str],
+        script: Callable[[np.ndarray], Sequence[np.ndarray]],
+        providers: tuple[str, ...],
+    ) -> InferenceSessionDouble:
+        """Return a gated session for the named key and the plain double for the rest.
+
+        Args:
+            model_key: The cache key this session was built from.
+            output_names: The output names the adapter must ask the session for.
+            script: The function that answers one input blob with the output arrays.
+            providers: The providers the session reports as active.
+
+        Returns:
+            The gated session, or the plain scripted one.
+
+        """
+        if model_key != self._gated_key:
+            return super()._build(
+                model_key=model_key,
+                output_names=output_names,
+                script=script,
+                providers=providers,
+            )
+        return GatedSession(
+            model_key=model_key,
+            output_names=output_names,
+            script=script,
+            providers=providers,
+            gate=self._gate,
+        )
 
 
 @dataclass(frozen=True, slots=True)
