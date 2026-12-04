@@ -15,6 +15,8 @@ session factory is a seam and the vendor is reached only when a real load runs.
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import importlib
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Protocol, cast
@@ -201,6 +203,10 @@ class OnnxInferenceEngine:
         session exists (ADR-0017 §2): a promoted pack without a profile is a visible code
         change, never a silent guess.
 
+        The session init is blocking vendor work, so the factory call runs on the engine's
+        one executor instead of the event loop: a reload must leave the heartbeat and the
+        lease renewal running (ADR-0015, conventions §8).
+
         Args:
             model_set: The resolved set this process serves.
             cache: The model cache every sub-model is fetched through.
@@ -213,18 +219,25 @@ class OnnxInferenceEngine:
             role: select_profile(role=role, source=model_set.sources.get(role))
             for role in REQUIRED_ROLES
         }
-        factory = self._session_factory or _vendor_factory()
+        loop = asyncio.get_running_loop()
+        factory = self._session_factory
+        if factory is None:
+            factory = await loop.run_in_executor(self._executor, _vendor_factory)
         sessions: dict[FaceModelRole, Session] = {}
         try:
             for role in REQUIRED_ROLES:
                 model_key = cast("str", getattr(model_set, _KEY_ATTRIBUTES[role]))
                 path = await cache.ensure(model_key)
-                sessions[role] = factory(
-                    path,
-                    providers=self._providers(),
-                    execution_mode=_SEQUENTIAL,
-                    intra_op_num_threads=_INTRA_OP_THREADS,
-                    inter_op_num_threads=_INTER_OP_THREADS,
+                sessions[role] = await loop.run_in_executor(
+                    self._executor,
+                    functools.partial(
+                        factory,
+                        path,
+                        providers=self._providers(),
+                        execution_mode=_SEQUENTIAL,
+                        intra_op_num_threads=_INTRA_OP_THREADS,
+                        inter_op_num_threads=_INTER_OP_THREADS,
+                    ),
                 )
         except Exception as error:
             for session in sessions.values():
@@ -272,15 +285,19 @@ class OnnxInferenceEngine:
         return self._executor.submit(self._embed, image, detection).result()
 
     def close(self) -> None:
-        """Release every session and stop the one executor; idempotent."""
+        """Stop the one executor, then release every session; idempotent.
+
+        The executor is joined before a session is released, so an in-flight run leaves
+        the model first instead of having its session closed underneath it (M3).
+        """
         if self._closed:
             return
         self._closed = True
+        self._executor.shutdown(wait=True)
         for session in self._sessions.values():
             session.close()
         self._sessions.clear()
         self._reset_image_cache()
-        self._executor.shutdown(wait=True)
 
     def _reset_image_cache(self) -> None:
         """Forget the last image, its frame, its faces and their vectors.
