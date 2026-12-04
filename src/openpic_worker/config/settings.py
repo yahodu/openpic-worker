@@ -58,6 +58,9 @@ _INTEGER_BOUNDS: dict[str, tuple[int, int]] = {
     "LOG_SINK_QUEUE_MAX": (1, 100_000),
     "LOG_SINK_TIMEOUT_MS": (1, 300_000),
     "LOG_SINK_RETRY_BUDGET": (0, 10),
+    "COMPUTE_TIMEOUT_SECONDS": (1, 86_400),
+    "COMPUTE_RETRIES": (0, 10),
+    "COMPUTE_GRACE_SECONDS": (1, 3600),
     "INCREMENTAL_LOOKBACK_SECONDS": (0, 86_400),
     "THUMBNAIL_LONG_EDGE": (64, 4096),
     "THUMBNAIL_START_QUALITY": (1, 100),
@@ -113,6 +116,10 @@ def _normalized(name: str) -> str:
 
 # One module-level config, so the frozen contract is declared once.
 _MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid")
+
+#: The default operator-provisioned secret *name* (conventions §9): a name is not
+#: a credential, which is why it may carry a default where the value may not.
+_PROVISIONED_NAME = "openpic-worker-secrets"
 
 
 class Settings(BaseModel):
@@ -174,9 +181,18 @@ class Settings(BaseModel):
     log_sink_timeout_ms: Annotated[int, _range("LOG_SINK_TIMEOUT_MS")] = 5000
     log_sink_retry_budget: Annotated[int, _range("LOG_SINK_RETRY_BUDGET")] = 3
 
-    # Compute and inference
-    compute_provider: Literal["cuda", "cpu"] = "cuda"
+    # Compute and inference. `COMPUTE_PROVIDER` selects the runtime behind the
+    # compute port; the device is the separate `COMPUTE_GPU` question (ADR-0019).
+    compute_provider: Literal["local", "modal", "vastai"] = "local"
     compute_gpu: bool = True
+    compute_image_repository: str = "ghcr.io/yahodu/openpic-worker"
+    compute_gpu_class: str = "A10G"
+    compute_app_name: str = "openpic-worker"
+    compute_secret_name: str = _PROVISIONED_NAME
+    compute_token: SecretStr = SecretStr("")
+    compute_timeout_seconds: Annotated[int, _range("COMPUTE_TIMEOUT_SECONDS")] = 1800
+    compute_retries: Annotated[int, _range("COMPUTE_RETRIES")] = 2
+    compute_grace_seconds: Annotated[int, _range("COMPUTE_GRACE_SECONDS")] = 120
     model_cache_dir: Path = Path("/var/lib/openpic/model-cache")
     inference_backend: Literal["onnxruntime", "fake"] = "onnxruntime"
 

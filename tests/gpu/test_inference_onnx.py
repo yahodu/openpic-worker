@@ -16,6 +16,15 @@ that cannot host the backend. The vendor is reached through ``importlib`` inside
 fixture, and the case skips when the backend or its device is absent — the skip the
 card asks for, and the reason this module is not part of the merge gate.
 
+The layer measures two different things, and only the second one proves CUDA ran. The
+device assertion proves the engine obeyed the probe; a session opened with the engine's
+own options over the cached detection model then reports the providers it actually
+attached. A probe and the wheel's advertised provider list both answer ``cuda`` on a host
+whose CUDA libraries cannot load — the wheel lists ``CUDAExecutionProvider`` while
+``ldd`` cannot resolve ``libcudart.so`` — so ``get_providers()`` is the measurement that
+separates a GPU lane from a CPU lane that looks like one
+(``docs/GPU Runner Provisioning.md``, ADR-0016).
+
 The two prerequisites this module does not provision are the fixture image
 (``tests/gpu/assets/face.jpg``: one consenting face, no EXIF) and a warm model cache
 whose files are named by the fixture registry rows. A cold cache or a missing image
@@ -52,6 +61,10 @@ if TYPE_CHECKING:
 
 #: The provider the real engine must report to run this layer (card G1).
 CUDA_PROVIDER = "CUDAExecutionProvider"
+
+#: The fallback every onnxruntime build ships: a session that attaches only this one
+#: serves from the CPU while the wheel still advertises the CUDA provider.
+CPU_PROVIDER = "CPUExecutionProvider"
 
 #: The one faced image this layer reads; a GPU runner supplies it.
 FACE_IMAGE = "assets/face.jpg"
@@ -120,6 +133,45 @@ def _cuda_providers() -> tuple[str, ...]:
     return tuple(str(provider) for provider in runtime.get_available_providers())
 
 
+def _session_providers(model_path: Path) -> tuple[str, ...]:
+    """Open one session over a cached model and report the providers it attached.
+
+    ``get_available_providers()`` says what the wheel *advertises*, and it answers
+    ``CUDAExecutionProvider`` on a host where ``libcudart`` cannot load. Only
+    ``get_providers()`` on a session built from the engine's own options says what this
+    process can *execute*, so it is the measurement this layer needs: a runner with the
+    wrong CUDA/cuDNN major passes the preflight and then serves every request from the
+    CPU (`docs/GPU Runner Provisioning.md`, ADR-0016).
+
+    The options are the engine's pinned ones (ADR-0017 item 7), so the probe cannot pass
+    by opening an easier session than the engine opens, and they are reproduced here
+    because the adapter is still a stub.
+
+    Args:
+        model_path: The cached detection model, named by the fixture registry row.
+
+    Returns:
+        The attached providers, in the order the session will try them.
+
+    """
+    runtime = importlib.import_module("onnxruntime")
+    options = runtime.SessionOptions()
+    options.execution_mode = runtime.ExecutionMode.ORT_SEQUENTIAL
+    options.intra_op_num_threads = 1
+    options.inter_op_num_threads = 1
+    session = runtime.InferenceSession(
+        str(model_path),
+        sess_options=options,
+        providers=[CUDA_PROVIDER, CPU_PROVIDER],
+    )
+    try:
+        return tuple(str(provider) for provider in session.get_providers())
+    finally:
+        # Dropping the last reference releases the native session and its CUDA
+        # context, before the engine opens a session of its own.
+        del session
+
+
 @pytest.fixture
 def build(worker_environment: dict[str, str]) -> Callable[[], InferenceHarness]:
     """Build one real-engine harness over the runner's warm model cache.
@@ -142,7 +194,7 @@ def build(worker_environment: dict[str, str]) -> Callable[[], InferenceHarness]:
         {
             **worker_environment,
             "INFERENCE_BACKEND": "onnxruntime",
-            "COMPUTE_PROVIDER": "cuda",
+            "COMPUTE_GPU": "true",
         }
     )
     logger, sink = memory_logger()
@@ -189,6 +241,14 @@ async def test_g1_a_cuda_engine_embeds_a_face_as_a_normalised_float32_vector(
     async with build() as harness:
         assert harness.engine.device is Device.cuda, (
             f"the real engine must run on CUDA here, got {harness.engine.device!r}"
+        )
+        detection_model = await harness.cache.ensure(harness.model_set.detection_key)
+        attached = _session_providers(detection_model)
+        assert attached[:1] == (CUDA_PROVIDER,), (
+            f"a session over {detection_model.name} must attach {CUDA_PROVIDER} first, and "
+            f"the runtime attached {list(attached)}: the wheel advertises the provider even "
+            "when its libraries cannot load, so a CPU-only list means the host's CUDA/cuDNN "
+            "major does not match the wheel (docs/GPU Runner Provisioning.md)"
         )
         await harness.engine.load(harness.model_set, cache=harness.cache)
         detections = harness.engine.detect(harness.image)

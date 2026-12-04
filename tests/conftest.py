@@ -98,8 +98,11 @@ WORKER_ENVIRONMENT: dict[str, str] = {
     "LOG_SINK_TIMEOUT_MS": "5000",
     "LOG_SINK_RETRY_BUDGET": "3",
     # compute and inference
-    "COMPUTE_PROVIDER": "cuda",
+    # OP-170: COMPUTE_PROVIDER selects the runtime (local|modal|vastai), and the
+    # device is chosen by COMPUTE_GPU, so the two are separate questions.
+    "COMPUTE_PROVIDER": "local",
     "COMPUTE_GPU": "true",
+    "COMPUTE_TOKEN": "assigned-in-env",
     "MODEL_CACHE_DIR": "/var/lib/openpic/model-cache",
     "INFERENCE_BACKEND": "onnxruntime",
     # pipeline

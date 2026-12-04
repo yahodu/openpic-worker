@@ -778,6 +778,17 @@ ADR numbers live in `docs/adr/README.md`, a single table. The rules:
   ranges or `origin/main`; those stay review-time obligations.
 - **Citations of the webapp's records are qualified**: `openpic-webapp ADR-0318`,
   never a bare `ADR-0318`, because both repos have a number `0318`.
+- **A citation of a worker record that has not landed names its reserving
+  card.** A record sometimes has to point at a decision still in flight — another
+  card's `Consumes` number, not yet a file. Name the reserving card
+  (`t_xxxxxxxx`) at the citation, and where it matters say, dated, that the
+  number was a reservation when the citing record was written. A merged tree
+  never cites a worker record it does not hold without that qualification.
+  Prefer the dated statement to a file-absence claim (`the trunk holds no
+  ADR-NNNN`): the claim goes stale the moment another lane merges. Precedent:
+  `ADR-0018` cites the provisioning record as `ADR-0017 (t_d7d61982)`, in flight
+  when that record was written. The guard does not scan record cross-references;
+  this stays a review-time obligation.
 - **A typo in an accepted record stays the owner's call, case by case.** The
   prohibition stays absolute for a worker: a token-level typo is an edit of an
   accepted record, not an exception. The record is immutable **in substance**,

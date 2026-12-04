@@ -7,7 +7,10 @@ strip EXIF before any analysis) and §8.1 (a refusal is a taxonomy code), plus
 
 The order is the security property, not an implementation detail: the byte cap runs
 **before any parse**, the pixel cap runs on the measured header **before the pixel
-decode**, and only the stripped working copy is decoded. `ImageDecoder` is the seam
+decode**, and only the stripped working copy is decoded. A container the strip does
+not cover (TIFF, AVIF, HEIC/HEIF) is refused as ``unsupported_format`` right after
+the sniff, because no stripped working copy of it exists and its GPS fields must not
+reach the engine (conventions §9). `ImageDecoder` is the seam
 that lets a spec prove that order and inject a transient failure without a real
 bomb; a real 3-gigapixel payload is the attack, not a fixture.
 """
@@ -41,12 +44,19 @@ __all__ = [
 
 #: The one-line reasons the code mapping answers with (ADR-0018 D4).
 _UNSUPPORTED_CONTAINER = "the payload is not a container the upload allow-list names"
+_UNSTRIPPABLE_CONTAINER = "the container is allow-listed but its metadata cannot be stripped"
 _UNREADABLE_HEADER = "the image header cannot be read"
 _UNREADABLE_PIXELS = "the image pixels cannot be decoded"
 _HEADER_TIMEOUT = "the decoder timed out while measuring the image header"
 _HEADER_OOM = "the decoder ran out of memory while measuring the image header"
 _PIXEL_TIMEOUT = "the decoder timed out while decoding the image pixels"
 _PIXEL_OOM = "the decoder ran out of memory while decoding the image pixels"
+
+#: Allow-listed containers no stripped working copy exists for: the strip covers
+#: JPEG, PNG and WebP only, so their bytes are refused rather than handed on with GPS.
+_UNSTRIPPABLE_FORMATS = frozenset(
+    {MediaFormat.tiff, MediaFormat.avif, MediaFormat.heic, MediaFormat.heif}
+)
 
 
 class ImageDecoder(Protocol):
@@ -136,7 +146,8 @@ def decode_image(
 
     The byte cap runs before any parse, the pixel cap runs on the measured header
     before the pixel decode, and the strip runs before the decode, so the returned
-    bytes carry no metadata.
+    bytes carry no metadata. An allow-listed container the strip cannot cover is
+    refused instead, so it never yields a working copy.
 
     Args:
         raw: The untrusted payload.
@@ -149,15 +160,18 @@ def decode_image(
         The decoded working copy, with the stripped bytes the engine must receive.
 
     Raises:
-        MediaRefused: ``unsupported_format`` for a container outside the allow-list,
-            ``corrupt_image`` for an unreadable body or a cap breach,
-            ``inference_timeout`` for a timeout and ``oom`` for an exhausted memory.
+        MediaRefused: ``unsupported_format`` for a container outside the allow-list
+            or one the strip cannot cover, ``corrupt_image`` for an unreadable body
+            or a cap breach, ``inference_timeout`` for a timeout and ``oom`` for an
+            exhausted memory.
 
     """
     del declared_mime
     media_format = sniff_magic(raw)
     if media_format is None:
         raise MediaRefused(ErrorCode.unsupported_format, _UNSUPPORTED_CONTAINER)
+    if media_format in _UNSTRIPPABLE_FORMATS:
+        raise MediaRefused(ErrorCode.unsupported_format, _UNSTRIPPABLE_CONTAINER)
     enforce_limits(raw, 0, limits=limits)
     width, height = _measure(decoder, raw)
     enforce_limits(raw, width * height, limits=limits)
