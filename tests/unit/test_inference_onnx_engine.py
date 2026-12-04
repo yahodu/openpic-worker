@@ -1558,6 +1558,57 @@ class TestTheReload:
             f"{expected!r} from the engine's model_keys, got {observed!r}"
         )
 
+    async def test_a_reload_installs_the_promoted_session_set_before_the_release(
+        self, tmp_path: Path
+    ) -> None:
+        """Forbids installing ``self._sessions`` itself after the awaited release.
+
+        ``load`` installs five things before it releases the replaced set — the profiles,
+        the sessions, the model set, the image cache and the public ``model_keys`` — and
+        the ``model_keys`` pin observes only the last of them. An install that leaves
+        ``self._sessions = sessions`` until after the awaited release still reads the
+        promoted keys during the release, so that pin stays green while the release runs
+        on the engine's one executor with the old sessions installed: a ``detect``
+        queued behind it would then be served by the sessions being closed, which is the
+        defect ADR-0015 §Decision forbids. The probe here records the sessions the engine
+        actually serves at every close — the cache key of each session in the installed
+        set, which is the dict a queued ``detect`` reads — so each of the four releases
+        must already find the whole promoted set installed.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        current, promoted = _current_and_promoted()
+        harness = _harness(tmp_path, model_set=current, reload_sets=(promoted,))
+        await _loaded(harness)
+        replaced = [harness.factory.session(key) for key in _session_keys(harness)]
+
+        def served() -> tuple[str, ...]:
+            """Return the model keys of the sessions the engine serves right now.
+
+            Returns:
+                The cache key of every session in the engine's installed set, in the
+                order ``load`` built them.
+
+            """
+            key_of = {id(session): key for key, session in harness.factory.sessions.items()}
+            return tuple(key_of[id(session)] for session in harness.engine._sessions.values())
+
+        for session in replaced:
+            session.watch_model_keys(served)
+
+        await harness.engine.load(promoted, cache=harness.cache)
+
+        expected = _keys_of(promoted)
+        observed = [session.close_model_keys for session in replaced]
+        assert observed == [[expected]] * len(replaced), (
+            "a reload must install the promoted session set before it releases the "
+            "replaced sessions, otherwise a detect queued behind the release runs on the "
+            "sessions being closed: each release must already find the promoted set "
+            f"{expected!r} serving, got {observed!r}"
+        )
+
 
 class TestTheReleaseFailureWarn:
     """F2b — a failed release of a replaced session is one warn naming its role.
