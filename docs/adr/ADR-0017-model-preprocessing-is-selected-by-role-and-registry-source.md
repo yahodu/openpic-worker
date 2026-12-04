@@ -112,6 +112,30 @@ per image) and is not settled here.
   refusal to make a promotion load is the change this record exists to prevent,
   so reversal means deleting the refusal's test as well.
 
+### Amendment 2026-12-04 — the citation covers the crop scale, not the vendor's alignment
+
+Decision 4 requires a citation for every numeric constant, and the crop profiles
+cite `landmark.py`, `attribute.py` and `arcface_onnx.py` for
+`_scale = input_size / (max(w, h) * 1.5)`. In those modules `_scale` is an
+argument to `face_align.transform(img, landmark, image_size, _scale)`: a
+similarity transform driven by the detector's five keypoints, which also
+rotates the crop.
+
+The adapter delivered with this record (`adapters/inference/preprocess.py`)
+grows the detected rectangle by the same 1.5 margin and resizes the square
+crop. It does not align or rotate, because `FaceDetection` carries only the
+rectangle and `decode_detections` discards the detector's keypoint group. The
+citation therefore covers the scale alone, and the docstring that compares the
+crop path to `face_align.transform` overstates what the code does.
+
+Consequences while this holds: a vector from this adapter is not byte-identical
+to the vendor reference, and an off-axis face is normalised from an unaligned
+crop. G1 — the real-artifact measurement — is the check that settles whether
+that divergence changes a match, and G1 has not run. Until it does, no reader
+should assume the vendor transform is implemented. Adding it is a contract
+change (keypoints on `FaceDetection`, a decode that keeps them) and needs its
+own record, not a local edit inside this one.
+
 ## Alternatives
 
 ### Select the profile by model-key prefix
