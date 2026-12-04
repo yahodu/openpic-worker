@@ -35,19 +35,17 @@ is not what this file accepts.
 
 The GREEN landed in ADR-0022: the media layer applies the orientation to the stripped
 working copy with `ImageOps.exif_transpose`, so the pins below characterize the matrix
-instead of demanding code. They cover orientations 3, 5, 6, 7 and 8: 8 is the remaining
-quarter turn and 5 and 7 are the transpose/transverse pairs, so a literal map of the two
-rotations the first version pinned (3 and 6) reddens three of the five rows instead of
-passing.
+instead of demanding code. They cover every value a tag can name, 2 to 8: 3 is the half
+turn, 6 and 8 are the quarter turns, 5 and 7 are the transpose/transverse pairs, and 2
+and 4 are the mirror and the vertical flip. A literal map of the two rotations the first
+version pinned (3 and 6) therefore reddens the other five rows.
 
-The fixture is the one those first pins built, and its 8x8 marker block is symmetric about
-the frame's horizontal centreline. A row therefore proves the engine was handed an upright
-frame at that value; it cannot tell a flip pair from the quarter turn that differs from it
-by that symmetry, because both land on the same pixels here (measured: a hand-written
-table that turns 5 and 7 passes). Separating them needs a marker that is asymmetric about
-that line, which changes every row's fixture and is a separate decision. Orientation 4 is
-absent for the same symmetry — its stored pixels equal the twin's, so the row would assert
-nothing — and orientation 2 is outside this follow-up.
+The fixture's 8x8 marker block sits off both centre lines of the 32x16 frame, so no flip
+is a symmetry of it: each row pins the direction of its own transform, not merely "the
+frame is upright at this value". Measured against hand-written tables, substituting
+`ROTATE_90`/`ROTATE_270` for the 5 and 7 pairs reddens exactly those two rows, and
+dropping the flips reddens exactly the 2 and 4 rows, while `ImageOps.exif_transpose`
+keeps all seven green.
 """
 
 from __future__ import annotations
@@ -93,8 +91,10 @@ DISPLAY_WIDTH = 32
 DISPLAY_HEIGHT = 16
 
 #: Where the bright block sits in the displayed image: the "face" the double reports.
+#: It sits off both centre lines of the frame, so no flip of it is a symmetry of the
+#: frame and every orientation row pins the direction of its own transform.
 MARKER_LEFT = 20
-MARKER_TOP = 4
+MARKER_TOP = 2
 MARKER_SIDE = 8
 
 #: The pixel a channel at or above this value is the marker, not compression noise.
@@ -123,8 +123,10 @@ def _stored_pixels(orientation: int) -> Image.Image:
     the display rotated 90 degrees counter-clockwise. The map is the inverse of the
     table ``ImageOps.exif_transpose`` applies, which is why the rotation pair is
     ``ROTATE_90`` here for a tag ``6`` whose display rotation is ``ROTATE_270``, and
-    ``ROTATE_270`` here for a tag ``8``. The transpose (``5``) and transverse (``7``)
-    forms are their own inverse, so the stored image carries the same transform.
+    ``ROTATE_270`` here for a tag ``8``. The mirror (``2``), the half turn (``3``) and
+    the vertical flip (``4``) are their own inverse too, and so are the transpose
+    (``5``) and the transverse (``7``), so those stored images carry the same
+    transform their tag names.
 
     Args:
         orientation: The Exif orientation value, e.g. ``6``.
@@ -137,7 +139,9 @@ def _stored_pixels(orientation: int) -> Image.Image:
 
     """
     stored_rotation = {
+        2: Image.Transpose.FLIP_LEFT_RIGHT,
         3: Image.Transpose.ROTATE_180,
+        4: Image.Transpose.FLIP_TOP_BOTTOM,
         5: Image.Transpose.TRANSPOSE,
         6: Image.Transpose.ROTATE_90,
         7: Image.Transpose.TRANSVERSE,
@@ -408,6 +412,8 @@ def _floats(result: FaceResult) -> tuple[float, ...]:
         pytest.param(8, id="orientation-8"),
         pytest.param(5, id="orientation-5"),
         pytest.param(7, id="orientation-7"),
+        pytest.param(2, id="orientation-2"),
+        pytest.param(4, id="orientation-4"),
     ],
 )
 class TestTheOrientationAcrossTheStrip:
