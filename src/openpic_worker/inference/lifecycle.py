@@ -1,0 +1,194 @@
+"""The engine lifecycle: load the model set once per process, and run work off the loop.
+
+Contract: `docs/CONVENTIONS.md` §7 ("concurrency is one process per GPU"; the only
+local state is a bounded spool) and §8 ("no blocking call on the loop — decode,
+inference and file I/O go through ``asyncio.to_thread``"), §6.2 (a startup model-load
+failure is ``fatal``), §6.4 (``inference.model_loaded`` and
+``inference.model_load_failed`` are the documented events) and §8.1 (a model load
+failure, an inference timeout and an exhausted memory are retryable). `docs/API
+Contract.md` §10.3.2 carries the two model keys on the heartbeat.
+
+The host is the one object that owns the loaded models: it resolves the set once,
+loads it once, and moves every blocking call to a worker thread. A blocked detection
+therefore never stalls the event loop, and a failed item never costs the process its
+models.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import TYPE_CHECKING
+
+from openpic_worker.inference.registry import ModelSetIncomplete
+from openpic_worker.ports.inference import ModelLoadFailed
+
+if TYPE_CHECKING:
+    from openpic_worker.contracts.inference import FaceDetection, FaceEmbedding
+    from openpic_worker.contracts.work_items import ModelKeys
+    from openpic_worker.inference.model_cache import ModelCache
+    from openpic_worker.inference.registry import ModelResolver, ModelSet
+    from openpic_worker.logging.port import Logger
+    from openpic_worker.ports.inference import InferencePort
+
+__all__ = [
+    "MODEL_LOADED_EVENT",
+    "MODEL_LOAD_FAILED_EVENT",
+    "EngineHost",
+    "EngineStartupError",
+    "start_engine",
+]
+
+#: The one line a successful load writes (conventions §6.4).
+MODEL_LOADED_EVENT = "inference.model_loaded"
+
+#: The one line a load failure writes; ``fatal`` at startup, ``error`` mid-run.
+MODEL_LOAD_FAILED_EVENT = "inference.model_load_failed"
+
+
+class EngineStartupError(Exception):
+    """The process cannot serve inference: its model set did not load at startup."""
+
+
+class EngineHost:
+    """The owner of the loaded models: one resolve, one load, every call off the loop."""
+
+    def __init__(
+        self,
+        *,
+        engine: InferencePort,
+        resolver: ModelResolver,
+        cache: ModelCache,
+        logger: Logger,
+    ) -> None:
+        """Bind the engine, the resolver, the model cache and the lifecycle logger.
+
+        Args:
+            engine: The backend this process runs.
+            resolver: The registry that resolves the set to load.
+            cache: The model cache every sub-model is fetched through.
+            logger: The port the one load line is written on.
+
+        """
+        self._engine = engine
+        self._resolver = resolver
+        self._cache = cache
+        self._logger = logger
+        self._loaded = False
+
+    @property
+    def model_keys(self) -> ModelKeys:
+        """Return the keys of the loaded set, which the heartbeat and report carry.
+
+        Returns:
+            The detection and recognition model keys.
+
+        """
+        return self._engine.model_keys
+
+    async def load(self) -> None:
+        """Load the model set once; a second load of the same process is a no-op."""
+        if self._loaded:
+            return
+        await self._load(None)
+
+    async def reload(self, space_key: str) -> None:
+        """Load the set of a promoted space, keeping the previous one if it fails.
+
+        Args:
+            space_key: The space the control plane promoted the worker to.
+
+        Raises:
+            ModelLoadFailed: When the promoted set cannot be loaded; the engine then
+                keeps serving the previous set.
+
+        """
+        await self._load(space_key)
+
+    async def detect(self, image: bytes) -> tuple[FaceDetection, ...]:
+        """Detect the faces of one image on a worker thread.
+
+        Args:
+            image: The decoded image bytes.
+
+        Returns:
+            One detection per face; an empty image holds none.
+
+        """
+        return await asyncio.to_thread(self._engine.detect, image)
+
+    async def embed(self, image: bytes, detection: FaceDetection) -> FaceEmbedding:
+        """Embed one detected face on a worker thread.
+
+        Args:
+            image: The decoded image bytes the face was found in.
+            detection: The face the vector is measured for.
+
+        Returns:
+            The embedding for that face.
+
+        """
+        return await asyncio.to_thread(self._engine.embed, image, detection)
+
+    def close(self) -> None:
+        """Release the engine; idempotent, so the boot may close it twice."""
+        self._engine.close()
+
+    async def _load(self, space_key: str | None) -> None:
+        """Resolve the set, load it, and write the one lifecycle line.
+
+        Args:
+            space_key: The space to load, or ``None`` for the stored singleton's.
+
+        """
+        started = time.perf_counter()
+        model_set = await self._resolver.resolve(space_key)
+        await self._engine.load(model_set, cache=self._cache)
+        self._loaded = True
+        self._logger.info(
+            MODEL_LOADED_EVENT,
+            models=_model_keys_of(model_set),
+            device=self._engine.device.value,
+            dimensions=model_set.dimensions,
+            duration_ms=round((time.perf_counter() - started) * 1000),
+        )
+
+
+def _model_keys_of(model_set: ModelSet) -> dict[str, str]:
+    """Return the four role keys of a model set, for the lifecycle line.
+
+    Args:
+        model_set: The set that was loaded.
+
+    Returns:
+        The role name to model key mapping.
+
+    """
+    return {
+        "detection": model_set.detection_key,
+        "landmark": model_set.landmark_key,
+        "attribute": model_set.attribute_key,
+        "recognition": model_set.recognition_key,
+    }
+
+
+async def start_engine(host: EngineHost, logger: Logger) -> None:
+    """Load the model set before the first claim, and refuse to serve without it.
+
+    Args:
+        host: The engine host the process will serve from.
+        logger: The boot's logger, which the fatal line is written on.
+
+    Raises:
+        EngineStartupError: When the set cannot be resolved or loaded; the one
+            ``fatal`` line naming the failure has already been written.
+
+    """
+    try:
+        await host.load()
+    except (ModelLoadFailed, ModelSetIncomplete) as failure:
+        logger.fatal(
+            MODEL_LOAD_FAILED_EVENT,
+            err={"type": type(failure).__name__, "message": str(failure)},
+        )
+        raise EngineStartupError(str(failure)) from failure

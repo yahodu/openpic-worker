@@ -3,8 +3,10 @@
 Conventions §6 and §7 make configuration the first thing the process does. A bad
 value writes one ``fatal`` line naming every offending key and exits non-zero
 before a claim or a connection, so a half-configured worker can never touch an
-item. A valid environment writes one ``info`` line naming the resolved providers
-and exits 0.
+item. A valid environment runs the startup hook — which loads the model set once
+— and then writes one ``info`` line naming the resolved providers and exits 0.
+A startup hook that cannot load writes its own ``fatal`` line and exits non-zero
+without ever reporting the worker ready.
 
 Both lines go through the logger port, so both carry the process ``traceId`` and
 the ``workerId`` (conventions §6.3). ``WORKER_ID`` is optional: when the host does
@@ -14,6 +16,7 @@ boot-fatal line.
 
 from __future__ import annotations
 
+import importlib
 import os
 import uuid
 from typing import TYPE_CHECKING
@@ -22,11 +25,17 @@ from openpic_worker.config.settings import ConfigError, load_settings
 from openpic_worker.logging.get_logger import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Awaitable, Callable, Mapping
+
+    from openpic_worker.logging.port import Logger
 
 _FATAL_EVENT = "worker.boot.failed"
 _READY_EVENT = "worker.boot.ready"
 _WORKER_ID_VARIABLE = "WORKER_ID"
+#: The event loop module the startup hook runs on, imported when the hook runs.
+EVENT_LOOP_MODULE = "asyncio"
+#: The lifecycle module whose refusal the boot turns into a non-zero exit.
+LIFECYCLE_MODULE = "openpic_worker.inference.lifecycle"
 
 
 def resolve_worker_id(environ: Mapping[str, str]) -> str:
@@ -46,11 +55,27 @@ def resolve_worker_id(environ: Mapping[str, str]) -> str:
     return environ.get(_WORKER_ID_VARIABLE, "").strip() or uuid.uuid4().hex
 
 
-def main() -> int:
-    """Validate the environment, write one log line, and return the exit code.
+async def _awaited(hook: Awaitable[None]) -> None:
+    """Await one startup hook, so any awaitable can drive the loop's runner.
+
+    Args:
+        hook: The hook the boot was given; the contract types it as an
+            ``Awaitable``, which the loop's runner does not itself accept.
+
+    """
+    await hook
+
+
+def main(*, startup: Callable[[Logger], Awaitable[None]] | None = None) -> int:
+    """Validate the environment, run the startup hook, then write one log line.
+
+    Args:
+        startup: The hook that loads the model set before the first claim; ``None``
+            boots without one, so the environment alone is checked.
 
     Returns:
-        ``2`` when the environment is invalid, otherwise ``0``.
+        ``2`` when the environment is invalid or the startup hook cannot load the
+        model set, otherwise ``0``.
 
     """
     # The level is fixed so a bad LOG_LEVEL cannot crash the boot before the
@@ -64,6 +89,18 @@ def main() -> int:
     except ConfigError as error:
         logger.fatal(_FATAL_EVENT, error={"keys": list(error.keys), "message": str(error)})
         return 2
+    if startup is not None:
+        # Both imports are deferred: `asyncio` pulls in ssl and the lifecycle
+        # module pulls in asyncio, so a module-scope import would touch a socket
+        # before the worker starts (tests/unit/test_package_import.py).
+        event_loop = importlib.import_module(EVENT_LOOP_MODULE)
+        lifecycle = importlib.import_module(LIFECYCLE_MODULE)
+        try:
+            event_loop.run(_awaited(startup(logger)))
+        except lifecycle.EngineStartupError:
+            # The hook has already written its one fatal line; a worker that
+            # cannot serve inference must not report itself ready.
+            return 2
     logger.info(
         _READY_EVENT,
         providers={
