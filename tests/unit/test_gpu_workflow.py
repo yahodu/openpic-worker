@@ -1621,10 +1621,16 @@ _DOUBLE_CHOMPING_HEADERS: tuple[tuple[str, str], ...] = (
 #: Header-shaped ``run:`` values whose comment is separated from the header by a tab,
 #: with their own labels. YAML separates a block-scalar header from its comment with a
 #: space; a tab is content, so both PyYAML 6 and ruamel.yaml raise a ``ScannerError`` on
-#: every row and the body below it belongs to no header a parser accepts.
+#: every row and the body below it belongs to no header a parser accepts. Both indicator
+#: axes are crossed on purpose: a check keyed on the literal ``|`` leaves the folded
+#: ``>`` and the ``|2`` indentation-indicator spellings open, and those rows are the same
+#: defect half-closed.
 _TAB_SEPARATED_COMMENT_HEADERS: tuple[tuple[str, str], ...] = (
     ("literal-tab-commented", "|\t# c"),
     ("literal-space-tab-commented", "| \t# c"),
+    ("folded-tab-commented", ">\t# c"),
+    ("folded-space-tab-commented", "> \t# c"),
+    ("literal-indented-tab-commented", "|2\t# c"),
 )
 
 #: The spellings a block key may take; ``{}`` marks the key's own name and ``bare`` is
