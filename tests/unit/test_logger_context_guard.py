@@ -40,7 +40,9 @@ its own ``path:line`` and the two ways to repair it.
 from __future__ import annotations
 
 import ast
+import io
 import re
+import tokenize
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -154,7 +156,26 @@ def _reason(comment: str) -> str | None:
     return cast("str", match.group("reason")).strip()
 
 
-def exemption_reason(lines: list[str], lineno: int) -> str | None:
+def line_comments(source: str) -> dict[int, str]:
+    """Return each line's comment text, keyed by 1-based line number.
+
+    Args:
+        source: A module's source.
+
+    Returns:
+        The text after the ``#`` that opens a comment, per line that carries
+        one. A ``#`` inside a string literal opens no comment, so its line is
+        absent.
+
+    """
+    return {
+        token.start[0]: token.string[1:]
+        for token in tokenize.generate_tokens(io.StringIO(source).readline)
+        if token.type == tokenize.COMMENT
+    }
+
+
+def exemption_reason(comments: dict[int, str], lines: list[str], lineno: int) -> str | None:
     """Return the exemption reason a construction carries, or ``None``.
 
     The marker is the comment tail of the line that opens the construction, or
@@ -162,6 +183,7 @@ def exemption_reason(lines: list[str], lineno: int) -> str | None:
     string literal that spells the marker is not a comment.
 
     Args:
+        comments: Each line's comment text, keyed by 1-based line number.
         lines: The module's physical lines, zero-based.
         lineno: The 1-based line of the ``Logger`` token.
 
@@ -170,12 +192,11 @@ def exemption_reason(lines: list[str], lineno: int) -> str | None:
         when no marker is present.
 
     """
-    if lineno <= len(lines):
-        opening = lines[lineno - 1]
-        if "#" in opening:
-            reason = _reason(opening.split("#", 1)[1])
-            if reason is not None:
-                return reason
+    opening = comments.get(lineno)
+    if opening is not None:
+        reason = _reason(opening)
+        if reason is not None:
+            return reason
     if lineno >= 2:
         previous = lines[lineno - 2].strip()
         if previous.startswith("#"):
@@ -254,10 +275,11 @@ def logger_context_violations(sources: Iterable[tuple[str, str]]) -> list[str]:
         tree = ast.parse(source, filename=label)
         names = logger_names(tree)
         lines = source.splitlines()
+        comments = line_comments(source)
         for node in ast.walk(tree):
             if not (isinstance(node, ast.Call) and is_logger_construction(node, names)):
                 continue
-            reason = exemption_reason(lines, node.lineno)
+            reason = exemption_reason(comments, lines, node.lineno)
             if supplies_context(node):
                 if reason is not None:
                     found.append((label, node.lineno, _stale_marker(label, node.lineno)))
