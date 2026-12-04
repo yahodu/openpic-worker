@@ -338,8 +338,8 @@ class TestOpaqueHandle:
         second_handle = _reported_key(_body(second.transport.requests[0]))
         assert first_handle != second_handle
 
-    async def test_the_log_line_names_the_asset_and_the_variant_only(self) -> None:
-        """The key and the handle stay out of every line; the asset id and variant stay in."""
+    async def test_the_log_line_names_the_asset_the_variant_and_the_size(self) -> None:
+        """The key and the handle stay out of every line; the three facts stay in."""
         harness = derivative_harness()
         harness.transport.answer(httpx.Response(200))
 
@@ -364,6 +364,7 @@ class TestOpaqueHandle:
         assert reported[0].model_extra == {
             "assetId": ASSET_ID,
             "derivative": DerivativeKind.thumbnail.value,
+            "bytes": BYTE_COUNT,
         }
 
         lines = logged_text(harness.sink)

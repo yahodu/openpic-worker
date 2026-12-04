@@ -117,7 +117,12 @@ FIELD_CASES: tuple[tuple[str, str, object], ...] = (
     ("THUMBNAIL_MIN_QUALITY", "45", 45),
     ("THUMBNAIL_QUALITY_STEP", "10", 10),
     ("THUMBNAIL_TARGET_MAX_BYTES", "51200", 51200),
+    ("THUMBNAIL_PROCESSOR_VERSION", "7", 7),
     ("WATERMARK_MODE", "none", "none"),
+    ("WATERMARK_ANCHOR", "center", "center"),
+    ("WATERMARK_OPACITY", "35", 35),
+    ("WATERMARK_SCALE", "25", 25),
+    ("WATERMARK_VERSION", "4", 4),
     ("WATERMARK_ASSET_PATH", "/srv/openpic/watermark.png", Path("/srv/openpic/watermark.png")),
 )
 
@@ -185,7 +190,12 @@ DEFAULT_CASES: tuple[tuple[str, object], ...] = (
     ("thumbnail_min_quality", 40),
     ("thumbnail_quality_step", 5),
     ("thumbnail_target_max_bytes", 71_680),
+    ("thumbnail_processor_version", 1),
     ("watermark_mode", "event"),
+    ("watermark_anchor", "bottom-right"),
+    ("watermark_opacity", 50),
+    ("watermark_scale", 20),
+    ("watermark_version", 1),
     ("watermark_asset_path", None),
 )
 
@@ -240,16 +250,23 @@ NUMERIC_ENVIRONMENT_NAMES = (
     "THUMBNAIL_MIN_QUALITY",
     "THUMBNAIL_QUALITY_STEP",
     "THUMBNAIL_TARGET_MAX_BYTES",
+    "THUMBNAIL_PROCESSOR_VERSION",
+    "WATERMARK_OPACITY",
+    "WATERMARK_SCALE",
+    "WATERMARK_VERSION",
 )
 
-#: U5 — the five closed provider selectors and their complete legal set. An
-#: unknown value must be a boot error that lists every one of these.
+#: U5 — the six closed selectors and their complete legal set. An unknown value
+#: must be a boot error that lists every one of these. The watermark anchor is the
+#: one non-provider entry: it is a closed placement vocabulary, and an unknown
+#: anchor would otherwise reach the renderer as a runtime surprise.
 PROVIDER_CASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("LOG_SINK", ("stdout", "betterstack", "memory", "null")),
     ("QUEUE_PROVIDER", ("upstash", "memory")),
     ("STORAGE_PROVIDER", ("s3", "memory")),
     ("COMPUTE_PROVIDER", ("local", "modal", "vastai")),
     ("INFERENCE_BACKEND", ("onnxruntime", "fake")),
+    ("WATERMARK_ANCHOR", ("bottom-right", "bottom-left", "top-right", "top-left", "center")),
 )
 
 #: One accepted value per provider selector, expanded so no test loops.
@@ -695,7 +712,7 @@ class TestSecretRendering:
 
 
 class TestProviderSelectors:
-    """U5 — the five provider selectors are closed enums."""
+    """U5 — the six closed selectors are enums with one complete legal set."""
 
     @pytest.mark.parametrize(("env_name", "legal_value"), PROVIDER_VALUE_CASES)
     def test_every_legal_provider_value_is_accepted(
