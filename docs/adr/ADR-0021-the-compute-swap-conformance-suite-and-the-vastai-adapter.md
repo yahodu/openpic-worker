@@ -75,10 +75,11 @@ Three facts drive the decisions:
    control-plane change, not an adapter's decision.
 5. **The plan's GPU class follows the selected device.**
    `resolve_plan(settings, provider, *, device=None)` takes the device the engine
-   selected and carries `CPU_GPU_CLASS = "cpu"` when it is the CPU; with no device
-   argument the configured `COMPUTE_GPU` decides. A degraded host therefore logs
-   exactly one `inference.cpu_fallback` (through the existing `select_device`) and
-   reports a plan that does not name an accelerator class it does not have.
+   selected and carries the CPU class, `Device.cpu.value` (`"cpu"`), when it is the
+   CPU; with no device argument the configured `COMPUTE_GPU` decides. A degraded
+   host therefore logs exactly one `inference.cpu_fallback` (through the existing
+   `select_device`) and reports a plan that does not name an accelerator class it
+   does not have.
 6. **The plan is a digest.** `compute/digest.py::plan_digest(plan)` is
    `sha256(plan.model_dump_json())`, so two deployments compare as one short value and
    a reordered or re-spelled plan cannot hide in a JSON diff.
