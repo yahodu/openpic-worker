@@ -59,6 +59,9 @@ jobs:
           license-check: true
           # typing-extensions 4.16 declares PSF-2.0 as Python-2.0.1 in its
           # classifiers, so GitHub's scanner reports Python-2.0.1.
+          # MIT-CMU is Pillow's licence, and protobuf declares
+          # `BSD-3-Clause AND LicenseRef-scancode-protobuf`; both arrive with the
+          # inference extras (ADR-0016), so the list carries them.
           allow-licenses: >-
             0BSD,
             Apache-2.0,
@@ -67,7 +70,9 @@ jobs:
             BSL-1.0,
             CC0-1.0,
             ISC,
+            LicenseRef-scancode-protobuf,
             MIT,
+            MIT-CMU,
             MPL-2.0,
             PSF-2.0,
             Python-2.0,
