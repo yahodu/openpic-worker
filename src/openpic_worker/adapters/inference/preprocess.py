@@ -130,8 +130,11 @@ def crop_batch(frame: Frame, detections: Sequence[FaceDetection], profile: CropP
     """Return one normalised crop per face, as the batch a crop model takes.
 
     Each crop is the detection's long side times the profile's margin, centred on the
-    detection, resized to the profile's input and normalised like the vendor's
-    ``face_align.transform`` call (`landmark.py`, `attribute.py`).
+    detection, resized to the profile's input and normalised with the profile's own mean
+    and standard deviation (`landmark.py`, `attribute.py`, `arcface_onnx.py` for the
+    scale and the normalisation). The vendor's ``face_align.transform`` also aligns and
+    rotates the crop from the detector's five keypoints; this path does not, because the
+    contract carries no keypoints (ADR-0017, amendment 2026-12-04).
 
     Args:
         frame: The decoded RGB frame.

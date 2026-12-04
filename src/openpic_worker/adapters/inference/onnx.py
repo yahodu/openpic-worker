@@ -192,10 +192,7 @@ class OnnxInferenceEngine:
         self._profiles: dict[FaceModelRole, DetectionProfile | CropProfile] = {}
         self._model_set: ModelSet | None = None
         self._closed = False
-        self._image: bytes | None = None
-        self._frame: Frame | None = None
-        self._detections: tuple[FaceDetection, ...] = ()
-        self._vectors: tuple[tuple[float, ...], ...] | None = None
+        self._reset_image_cache()
 
     async def load(self, model_set: ModelSet, *, cache: ModelCache) -> None:
         """Select every role's profile, fetch its model and build its one session.
@@ -237,10 +234,7 @@ class OnnxInferenceEngine:
         self._profiles = dict(profiles)
         self._sessions = sessions
         self._model_set = model_set
-        self._image = None
-        self._frame = None
-        self._detections = ()
-        self._vectors = None
+        self._reset_image_cache()
         self.model_keys = ModelKeys(
             detection=model_set.detection_key,
             recognition=model_set.recognition_key,
@@ -285,11 +279,20 @@ class OnnxInferenceEngine:
         for session in self._sessions.values():
             session.close()
         self._sessions.clear()
-        self._image = None
-        self._frame = None
-        self._detections = ()
-        self._vectors = None
+        self._reset_image_cache()
         self._executor.shutdown(wait=True)
+
+    def _reset_image_cache(self) -> None:
+        """Forget the last image, its frame, its faces and their vectors.
+
+        One decode, one crop batch and one set of vectors live only as long as the
+        image they belong to (ADR-0017 §5, §6), so every place that ends that image
+        drops all four together.
+        """
+        self._image: bytes | None = None
+        self._frame: Frame | None = None
+        self._detections: tuple[FaceDetection, ...] = ()
+        self._vectors: tuple[tuple[float, ...], ...] | None = None
 
     def _detect(self, image: bytes) -> tuple[FaceDetection, ...]:
         """Run the detector once over one letterboxed image.
