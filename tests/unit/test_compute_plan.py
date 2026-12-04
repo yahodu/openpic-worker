@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+from fakes.inference_engine import ProbeDevice
 from fakes.modal_sdk import FakeModalSdk
 from fixtures.inference_contract import memory_logger
 from fixtures.log_records import logged_text, records_for
@@ -37,7 +38,10 @@ from openpic_worker.adapters.compute.get_provider import get_compute_provider
 from openpic_worker.adapters.compute.local import LocalComputeProvider
 from openpic_worker.adapters.compute.modal import ModalComputeProvider
 from openpic_worker.compute.plan import resolve_plan
+from openpic_worker.config.errors import ConfigError
 from openpic_worker.config.settings import Settings, load_settings
+from openpic_worker.contracts.inference import Device
+from openpic_worker.inference.device import CPU_FALLBACK_EVENT, NO_DEVICE_REASON, select_device
 from openpic_worker.ports.compute import (
     CONTAINER_USER,
     ENTRYPOINT,
@@ -512,8 +516,12 @@ class TestTheProviderFactory:
 
     @pytest.mark.parametrize(
         ("provider_name", "expected_adapter"),
-        (("local", "LocalComputeProvider"), ("modal", "ModalComputeProvider")),
-        ids=["local", "modal"],
+        (
+            ("local", "LocalComputeProvider"),
+            ("modal", "ModalComputeProvider"),
+            ("vastai", "VastaiComputeProvider"),
+        ),
+        ids=["local", "modal", "vastai"],
     )
     def test_the_factory_builds_the_configured_provider(
         self,
@@ -535,16 +543,21 @@ class TestTheProviderFactory:
         assert provider.name == provider_name
         assert isinstance(provider, ComputeProvider)
 
-    def test_an_unimplemented_provider_is_refused_rather_than_served_locally(
+    def test_a_provider_outside_the_closed_set_is_a_boot_error(
         self, worker_environment: dict[str, str]
     ) -> None:
-        """A provider with no adapter must fail loudly, not fall back to local."""
-        logger, _sink = memory_logger()
+        """An unknown runtime fails at the settings door, naming every legal value."""
+        with pytest.raises(ConfigError) as error:
+            _settings(worker_environment, COMPUTE_PROVIDER="aws")
 
-        with pytest.raises(NotImplementedError, match="vastai"):
-            get_compute_provider(
-                _settings(worker_environment, COMPUTE_PROVIDER="vastai"), logger=logger
-            )
+        assert "COMPUTE_PROVIDER" in error.value.keys, (
+            f"the boot error must name COMPUTE_PROVIDER, got {sorted(error.value.keys)}"
+        )
+        rendered = str(error.value)
+
+        assert {"'local'", "'modal'", "'vastai'"} <= set(rendered.replace(",", " ").split()), (
+            f"the refusal must name every legal provider, got {rendered!r}"
+        )
 
     def test_the_factory_logs_the_provider_the_gpu_class_and_the_function(
         self, worker_environment: dict[str, str]
@@ -596,4 +609,104 @@ class TestTheProviderFactory:
         assert "https://" not in rendered, "no signed URL or endpoint may be logged"
         assert "app_id" not in rendered and "appId" not in rendered, (
             f"the app id must not be logged, only the function name: {rendered!r}"
+        )
+
+
+class TestTheDeviceDegradesToTheCpu:
+    """U7 — a plan never claims a GPU the host does not have.
+
+    `docs/API Contract.md` §10.3.2 reports the device as ``gpu.present``, so a host
+    that silently believed it had an accelerator would report a lie to the control
+    plane and would rent, or request, a machine it cannot use. The device decision is
+    `inference.device.select_device`'s (one ``warn`` and no other line, conventions
+    §6.2/§6.4); the plan's half is that the degraded decision reaches the plan's GPU
+    class instead of the configured one.
+    """
+
+    #: The configured class the degraded plan must not carry.
+    CONFIGURED_CLASS = "A10G"
+
+    def test_a_cpu_configuration_claims_no_gpu_class(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """``COMPUTE_GPU=false`` is a deployment without an accelerator, not a smaller one."""
+        plan = resolve_plan(
+            _settings(
+                worker_environment, COMPUTE_GPU="false", COMPUTE_GPU_CLASS=self.CONFIGURED_CLASS
+            ),
+            MODAL,
+        )
+
+        assert plan.gpu == Device.cpu.value, (
+            f"a CPU deployment must not claim {self.CONFIGURED_CLASS!r}, got {plan.gpu!r}"
+        )
+
+    def test_a_gpu_configuration_carries_the_configured_class(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """The control row: a host that was given an accelerator keeps its class."""
+        plan = resolve_plan(
+            _settings(
+                worker_environment, COMPUTE_GPU="true", COMPUTE_GPU_CLASS=self.CONFIGURED_CLASS
+            ),
+            MODAL,
+        )
+
+        assert plan.gpu == self.CONFIGURED_CLASS
+
+    def test_an_explicit_cpu_device_overrides_the_gpu_knob(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """A probe that found no device decides the plan, whatever the knob asked for."""
+        plan = resolve_plan(
+            _settings(
+                worker_environment, COMPUTE_GPU="true", COMPUTE_GPU_CLASS=self.CONFIGURED_CLASS
+            ),
+            MODAL,
+            device=Device.cpu,
+        )
+
+        assert plan.gpu == Device.cpu.value
+
+    def test_an_explicit_cuda_device_carries_the_configured_class(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """The device the engine selected is the class the plan requests."""
+        plan = resolve_plan(
+            _settings(worker_environment, COMPUTE_GPU_CLASS=self.CONFIGURED_CLASS),
+            MODAL,
+            device=Device.cuda,
+        )
+
+        assert plan.gpu == self.CONFIGURED_CLASS
+
+    def test_a_host_without_a_device_warns_once_and_claims_no_gpu(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """The degraded device reaches the plan, with exactly one ``inference.cpu_fallback``."""
+        logger, sink = memory_logger()
+        settings = _settings(
+            worker_environment,
+            COMPUTE_PROVIDER="vastai",
+            COMPUTE_GPU="true",
+            COMPUTE_GPU_CLASS=self.CONFIGURED_CLASS,
+        )
+
+        selected = select_device(
+            Device.cuda, probe=ProbeDevice(available=frozenset()), logger=logger
+        )
+        plan = resolve_plan(settings, "vastai", device=selected)
+
+        records = records_for(sink, CPU_FALLBACK_EVENT)
+
+        assert selected is Device.cpu
+        assert len(records) == 1, (
+            f"a degraded host owes exactly one {CPU_FALLBACK_EVENT} line, got {len(records)}"
+        )
+        assert records[0].model_dump().get("reason") == NO_DEVICE_REASON
+        assert plan.gpu == Device.cpu.value, (
+            f"the plan must carry the device it will run on, got {plan.gpu!r}"
+        )
+        assert self.CONFIGURED_CLASS not in plan.model_dump_json(), (
+            "a degraded host must not report the accelerator class it does not have"
         )

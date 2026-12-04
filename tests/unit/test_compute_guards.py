@@ -29,6 +29,9 @@ import sys
 from typing import TYPE_CHECKING
 
 import pytest
+from fixtures.inference_contract import memory_logger
+from openpic_worker.adapters.compute.get_provider import get_compute_provider
+from openpic_worker.config.settings import load_settings
 from openpic_worker.ports.compute import ENTRYPOINT, ComputeProvider
 
 if TYPE_CHECKING:
@@ -669,4 +672,416 @@ class TestTheSdkImportIsDeferred:
         assert vendor == {"modal"}, (
             "the audit must report an eager vendor import, so a clean result means "
             f"something; got {sorted(vendor)}"
+        )
+
+
+# --- The provider vocabulary and the domain vocabulary (OP-171) --------------
+
+#: The closed set of runtime names the compute port is closed over.
+PROVIDER_NAMES = frozenset({"local", "modal", "vastai"})
+
+#: The two modules that *define* the closed set: the port's ``Providers`` literal and
+#: the ``Settings`` field. Every other module reaches a provider through the factory.
+PROVIDER_VOCABULARY_MODULES = frozenset(
+    {"openpic_worker/ports/compute.py", "openpic_worker/config/settings.py"}
+)
+
+#: The one module that may branch on the configured provider.
+FACTORY_MODULE = "openpic_worker/adapters/compute/get_provider.py"
+
+#: The domain packages, root-relative: the vocabulary the rest of the system speaks.
+DOMAIN_PREFIXES = ("openpic_worker/contracts/", "openpic_worker/pipeline/")
+
+#: The vendor vocabulary a domain module may not carry, by the family it belongs to.
+VENDOR_VOCABULARY: dict[str, tuple[str, ...]] = {
+    "provider": ("modal", "vastai"),
+    "queue": ("upstash", "redis"),
+    "storage": ("minio", "cloudflare", "r2", "s3", "aws"),
+    "log-sink": ("betterstack", "better_stack"),
+    "gpu": ("nvidia", "geforce", "rtx", "a10g", "a100", "h100"),
+}
+
+
+def _docstring_values(tree: ast.Module) -> set[int]:
+    """Return the ``id`` of every docstring constant in a module.
+
+    Args:
+        tree: The parsed module.
+
+    Returns:
+        The identity of each docstring node, so prose can be told from code.
+
+    """
+    values: set[int] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        body = getattr(node, "body", [])
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            values.add(id(body[0].value))
+    return values
+
+
+def _string_values(tree: ast.Module) -> list[tuple[int, str]]:
+    """Return every string constant that is not a docstring, with its line.
+
+    Args:
+        tree: The parsed module.
+
+    Returns:
+        One ``(lineno, value)`` pair per string literal in code.
+
+    """
+    docstrings = _docstring_values(tree)
+    return [
+        (node.lineno, node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and id(node) not in docstrings
+    ]
+
+
+def _identifiers(tree: ast.Module) -> list[tuple[int, str]]:
+    """Return every identifier a module writes, with its line.
+
+    Args:
+        tree: The parsed module.
+
+    Returns:
+        One ``(lineno, name)`` pair per name, attribute, argument, keyword, class
+        and function, so a field named after a vendor is read as the vocabulary it is.
+
+    """
+    names: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            names.append((node.lineno, node.id))
+        elif isinstance(node, ast.Attribute):
+            names.append((node.lineno, node.attr))
+        elif isinstance(node, (ast.arg, ast.keyword)):
+            name = node.arg
+            if name is not None:
+                names.append((node.lineno, name))
+        elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            names.append((node.lineno, node.name))
+    return names
+
+
+def provider_name_violations(
+    root: Path,
+    *,
+    allowed_prefix: str = ADAPTER_PREFIX,
+    allowed_modules: frozenset[str] = PROVIDER_VOCABULARY_MODULES,
+) -> list[str]:
+    """Report every provider name a module outside the vocabulary writes.
+
+    Args:
+        root: The imported package's root (``src`` for ``src/openpic_worker``).
+        allowed_prefix: The adapter directory, where each provider is implemented.
+        allowed_modules: The modules that define the closed set.
+
+    Returns:
+        ``<relpath>:<line> names the provider '<name>'`` per violation, ordered.
+
+    """
+    violations: list[str] = []
+    for relpath, path in _modules(root):
+        if relpath.startswith(allowed_prefix) or relpath in allowed_modules:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for lineno, value in _string_values(tree):
+            if value in PROVIDER_NAMES:
+                violations.append(f"{relpath}:{lineno} names the provider {value!r}")
+    return sorted(violations)
+
+
+def _reads_the_configured_provider(node: ast.AST) -> bool:
+    """Report whether a subtree reads ``settings.compute_provider``.
+
+    Args:
+        node: The statement or expression to inspect.
+
+    Returns:
+        True when the attribute is read anywhere in the subtree.
+
+    """
+    return any(
+        isinstance(child, ast.Attribute) and child.attr == "compute_provider"
+        for child in ast.walk(node)
+    )
+
+
+def provider_dispatch_modules(root: Path) -> list[str]:
+    """Report every module that branches on the configured provider.
+
+    Args:
+        root: The imported package's root.
+
+    Returns:
+        The root-relative paths that compare or match ``settings.compute_provider``.
+
+    """
+    modules: set[str] = set()
+    for relpath, path in _modules(root):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.If, ast.IfExp, ast.Match, ast.While)) and (
+                _reads_the_configured_provider(node)
+            ):
+                modules.add(relpath)
+    return sorted(modules)
+
+
+def _vendor_family(value: str) -> str | None:
+    """Return the vendor family a name belongs to, if any.
+
+    Args:
+        value: One string literal or identifier.
+
+    Returns:
+        The family name, or ``None`` when the value names no vendor.
+
+    """
+    lowered = value.lower()
+    for family, tokens in VENDOR_VOCABULARY.items():
+        for token in tokens:
+            if re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", lowered):
+                return family
+    return None
+
+
+def domain_vendor_violations(
+    root: Path, *, prefixes: tuple[str, ...] = DOMAIN_PREFIXES
+) -> list[str]:
+    """Report every vendor name a domain module writes in code or in a field name.
+
+    Args:
+        root: The imported package's root.
+        prefixes: The domain packages, root-relative.
+
+    Returns:
+        ``<relpath>:<line> names the <family> vendor in <value>`` per violation.
+
+    """
+    violations: list[str] = []
+    for relpath, path in _modules(root):
+        if not relpath.startswith(prefixes):
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for lineno, value in (*_string_values(tree), *_identifiers(tree)):
+            family = _vendor_family(value)
+            if family is not None:
+                violations.append(f"{relpath}:{lineno} names the {family} vendor in {value!r}")
+    return sorted(violations)
+
+
+class TestTheProviderNameIsAdapterVocabulary:
+    """U3 — one environment variable switches the provider, and one module branches.
+
+    Conventions §7 makes a backing service a port selected by env, and the value of
+    that rule is that the *rest* of the package never learns which vendor won. The
+    set is closed in two places only — the port's ``Providers`` literal and the
+    ``Settings`` field — and the factory is the only module that reads it.
+    """
+
+    @pytest.mark.parametrize("provider_name", sorted(PROVIDER_NAMES))
+    def test_every_provider_value_has_an_adapter(
+        self, worker_environment: dict[str, str], provider_name: str
+    ) -> None:
+        """``COMPUTE_PROVIDER=<name>`` builds an adapter that answers to that name."""
+        logger, _sink = memory_logger()
+        settings = load_settings({**worker_environment, "COMPUTE_PROVIDER": provider_name})
+
+        provider = get_compute_provider(settings, logger=logger)
+
+        assert provider.name == provider_name
+        assert provider.plan().provider == provider_name
+
+    def test_a_provider_literal_outside_the_vocabulary_is_reported(self, tmp_path: Path) -> None:
+        """A pipeline module that names a provider is named with its file and line."""
+        _write(
+            tmp_path,
+            "openpic_worker/pipeline/arm.py",
+            'PROVIDER = "vastai"\n\n\ndef arm() -> None:\n    """Do nothing."""\n',
+        )
+
+        assert provider_name_violations(tmp_path) == [
+            "openpic_worker/pipeline/arm.py:1 names the provider 'vastai'"
+        ]
+
+    def test_a_second_switch_is_reported(self, tmp_path: Path) -> None:
+        """A second module branching on the knob is how two adapters drift apart."""
+        _write(
+            tmp_path,
+            "openpic_worker/pipeline/arm.py",
+            "\n\ndef uses_local(settings: object) -> bool:\n"
+            '    """Report whether the local runtime is selected."""\n'
+            '    return getattr(settings, "compute_provider") == "local"\n'
+            "\n\ndef branch(settings: object) -> str:\n"
+            '    """Branch on the configured runtime."""\n'
+            '    if settings.compute_provider == "modal":\n'
+            '        return "modal"\n'
+            '    return "other"\n',
+        )
+
+        assert provider_dispatch_modules(tmp_path) == ["openpic_worker/pipeline/arm.py"], (
+            "a second module comparing settings.compute_provider must be reported"
+        )
+
+    def test_the_adapter_directory_may_name_its_provider(self, tmp_path: Path) -> None:
+        """The sanctioned shape: an adapter writes its own name and nothing else does."""
+        _write(
+            tmp_path,
+            "openpic_worker/adapters/compute/vastai.py",
+            'NAME = "vastai"\n',
+        )
+        _write(
+            tmp_path,
+            "openpic_worker/adapters/compute/get_provider.py",
+            "def get(settings: object) -> str:\n"
+            '    """Return the adapter name."""\n'
+            '    return "localhost" if settings else "vastai"\n',
+        )
+
+        assert provider_name_violations(tmp_path) == []
+
+    def test_the_vocabulary_modules_may_define_the_closed_set(self, tmp_path: Path) -> None:
+        """The port and the settings are the two definitions, so both stay quiet."""
+        _write(
+            tmp_path,
+            "openpic_worker/ports/compute.py",
+            'Providers = Literal["local", "modal", "vastai"]\n',
+        )
+        _write(
+            tmp_path,
+            "openpic_worker/config/settings.py",
+            'compute_provider: Literal["local", "modal", "vastai"] = "local"\n',
+        )
+
+        assert provider_name_violations(tmp_path) == []
+
+    def test_prose_that_names_a_provider_is_not_vocabulary(self, tmp_path: Path) -> None:
+        """A docstring explaining the port names a provider without becoming one."""
+        _write(
+            tmp_path,
+            "openpic_worker/pipeline/arm.py",
+            '"""Run the arm; the vastai adapter is one host behind the port."""\n',
+        )
+
+        assert provider_name_violations(tmp_path) == []
+
+    def test_the_shipped_package_names_a_provider_in_the_adapters_only(
+        self, repo_root: Path
+    ) -> None:
+        """A provider name anywhere else fails here, by path and line."""
+        source = repo_root / "src"
+        scanned = len(_modules(source))
+
+        assert scanned >= MINIMUM_SOURCE_MODULES, (
+            f"the guard must scan the shipped package, found {scanned} modules under {source}"
+        )
+        assert provider_name_violations(source) == [], (
+            "a provider name belongs to the adapter directory and the two vocabulary "
+            f"modules (conventions §7, §8): {provider_name_violations(source)}"
+        )
+
+    def test_the_factory_is_the_only_switch(self, repo_root: Path) -> None:
+        """One module compares the knob, so a swap cannot have two answers."""
+        assert provider_dispatch_modules(repo_root / "src") == [FACTORY_MODULE], (
+            "exactly one module may branch on COMPUTE_PROVIDER, and it is the factory: "
+            f"{provider_dispatch_modules(repo_root / 'src')}"
+        )
+
+
+#: The domain shapes a vendor name could take, one per family it belongs to.
+PLANTED_VENDOR_CASES: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "provider-in-a-field",
+        "openpic_worker/contracts/compute.py",
+        'def plan(modal_app: str) -> None:\n    """Describe the deployment."""\n',
+        "provider",
+    ),
+    (
+        "queue-in-a-value",
+        "openpic_worker/pipeline/arm.py",
+        'QUEUE = "upstash"\n',
+        "queue",
+    ),
+    (
+        "storage-in-a-value",
+        "openpic_worker/contracts/storage.py",
+        'BUCKET = "r2-originals"\n',
+        "storage",
+    ),
+    (
+        "log-sink-in-a-value",
+        "openpic_worker/pipeline/outcome.py",
+        'SINK = "betterstack"\n',
+        "log-sink",
+    ),
+    (
+        "gpu-in-a-value",
+        "openpic_worker/contracts/inference.py",
+        'ACCELERATOR = "nvidia-a10g"\n',
+        "gpu",
+    ),
+)
+
+
+class TestTheDomainVocabularyIsVendorFree:
+    """U10 — a domain field or a domain vocabulary names no vendor.
+
+    Conventions §8: "``StoragePort``, not ``R2Client``; ``LogSink``, not
+    ``BetterStackLogger``". The rule is a scan rather than a review comment because a
+    vendor name in a contract outlives the adapter that chose it: the schema, the
+    report and the next provider all inherit it.
+    """
+
+    @pytest.mark.parametrize(
+        ("case", "module", "source", "family"),
+        PLANTED_VENDOR_CASES,
+        ids=[case[0] for case in PLANTED_VENDOR_CASES],
+    )
+    def test_a_vendor_name_in_a_domain_module_is_reported(
+        self, tmp_path: Path, case: str, module: str, source: str, family: str
+    ) -> None:
+        """Every family of vendor literal is reported by family, not only by path."""
+        _write(tmp_path, module, source)
+
+        violations = domain_vendor_violations(tmp_path)
+
+        assert len(violations) == 1, f"{case}: expected exactly one violation, got {violations}"
+        assert family in violations[0], (
+            f"{case}: {violations[0]!r} does not name the {family} family"
+        )
+
+    def test_prose_that_names_a_vendor_is_not_a_vocabulary(self, tmp_path: Path) -> None:
+        """A docstring may explain which adapter sits behind the port."""
+        _write(
+            tmp_path,
+            "openpic_worker/contracts/compute.py",
+            '"""The port; the modal and vastai adapters both render this plan."""\n',
+        )
+
+        assert domain_vendor_violations(tmp_path) == []
+
+    def test_the_shipped_domain_carries_no_vendor_name(self, repo_root: Path) -> None:
+        """A vendor name in ``contracts/`` or ``pipeline/`` fails here, by path and line."""
+        source = repo_root / "src"
+        scanned = [
+            relpath for relpath, _path in _modules(source) if relpath.startswith(DOMAIN_PREFIXES)
+        ]
+
+        assert len(scanned) >= 10, (
+            f"the guard must scan the domain packages, found {sorted(scanned)}"
+        )
+        assert domain_vendor_violations(source) == [], (
+            "no domain field or domain vocabulary may name a vendor (conventions §8): "
+            f"{domain_vendor_violations(source)}"
         )
