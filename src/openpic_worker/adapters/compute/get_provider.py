@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from openpic_worker.adapters.compute.local import LocalComputeProvider
 from openpic_worker.adapters.compute.modal import ModalComputeProvider
+from openpic_worker.adapters.compute.vastai import VastaiComputeProvider
 
 if TYPE_CHECKING:
     from openpic_worker.config.settings import Settings
@@ -34,20 +35,13 @@ def get_compute_provider(settings: Settings, *, logger: Logger) -> ComputeProvid
     Returns:
         The adapter for the configured provider.
 
-    Raises:
-        NotImplementedError: When the provider has no adapter yet (OP-171 adds it).
-
     """
     if settings.compute_provider == "local":
         provider: ComputeProvider = LocalComputeProvider(settings)
     elif settings.compute_provider == "modal":
         provider = ModalComputeProvider(settings)
     else:
-        message = (
-            f"no adapter for compute provider {settings.compute_provider!r}; "
-            "OP-171 adds the vastai one"
-        )
-        raise NotImplementedError(message)
+        provider = VastaiComputeProvider(settings)
     logger.info(
         PROVIDER_READY_EVENT,
         provider=provider.name,

@@ -44,6 +44,7 @@ _ABSOLUTE_PATH_REASON = "must be an absolute container path"
 _IMMUTABLE_IMAGE_REASON = "must be a non-empty image reference with an immutable tag"
 _MOUNT_COUNT_REASON = "must declare exactly two writable mounts"
 _DUPLICATE_MOUNT_REASON = "must not mount two volumes at the same path"
+_NESTED_MOUNT_REASON = "must not mount one writable path inside the other"
 _READ_ONLY_MOUNT_REASON = "the delivered contract has no read-only mount"
 _NAME_ONLY_REASON = "must be the name of an operator-provisioned value, not the value"
 _GPU_CLASS_REASON = "must name an accelerator class"
@@ -184,6 +185,8 @@ class ComputePlan(BaseModel):
             raise ValueError(_MOUNT_COUNT_REASON)
         if len({mount.path for mount in value}) != len(value):
             raise ValueError(_DUPLICATE_MOUNT_REASON)
+        if _mounts_nest(value):
+            raise ValueError(_NESTED_MOUNT_REASON)
         if any(mount.read_only for mount in value):
             raise ValueError(_READ_ONLY_MOUNT_REASON)
         return value
@@ -283,6 +286,25 @@ class ComputePlan(BaseModel):
         if not value:
             raise ValueError(_READ_ONLY_ROOT_REASON)
         return value
+
+
+def _mounts_nest(mounts: tuple[ComputeMount, ...]) -> bool:
+    """Report whether one mount path sits inside another.
+
+    Args:
+        mounts: The declared mounts, already known to have distinct paths.
+
+    Returns:
+        True when one path is a prefix of another, which would let the spool and
+        the cache write into each other at runtime.
+
+    """
+    paths = [mount.path for mount in mounts]
+    return any(
+        first.is_relative_to(second) or second.is_relative_to(first)
+        for index, first in enumerate(paths)
+        for second in paths[index + 1 :]
+    )
 
 
 @runtime_checkable
