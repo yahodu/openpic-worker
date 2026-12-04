@@ -7,11 +7,13 @@ strip EXIF before any analysis) and §8.1 (a refusal is a taxonomy code), plus
 
 The order is the security property, not an implementation detail: the byte cap runs
 **before any parse**, the pixel cap runs on the measured header **before the pixel
-decode**, and only the stripped working copy is decoded. The two containers the
-strip cannot cover (HEIC/HEIF, whose metadata needs a HEIF plugin to strip) are
-refused as ``unsupported_format`` right after the sniff, because no stripped
-working copy of them exists and their GPS fields must not reach the engine
-(conventions §9, ADR-0016 D6). `ImageDecoder` is the seam
+decode**, and only the stripped working copy is decoded. An allow-listed container
+the strip cannot cover (HEIC/HEIF, whose metadata needs a HEIF plugin to strip) is
+refused as ``unsupported_format`` once the byte cap has admitted it, because no
+stripped working copy of it exists and its GPS fields must not reach the engine
+(conventions §9, ADR-0016 D6 and its amendment of 2026-12-04); one over the byte cap
+is a ``corrupt_image`` cap breach before its container is consulted. Every refusal
+raised after the sniff carries the container it identified. `ImageDecoder` is the seam
 that lets a spec prove that order and inject a transient failure without a real
 bomb; a real 3-gigapixel payload is the attack, not a fixture.
 """
@@ -20,7 +22,7 @@ from __future__ import annotations
 
 import io
 from dataclasses import dataclass
-from typing import Protocol
+from typing import NoReturn, Protocol
 
 from PIL import Image
 
@@ -144,11 +146,12 @@ def decode_image(
 ) -> DecodedImage:
     """Turn untrusted bytes into a stripped, bounded working copy.
 
-    The byte cap runs before any parse, the pixel cap runs on the measured header
-    before the pixel decode, and the strip runs before the decode, so the returned
-    bytes carry no metadata. A HEIC/HEIF payload is refused instead, because its
-    metadata cannot be stripped without a HEIF plugin, so it never yields a
-    working copy (ADR-0016 D6).
+    The byte cap runs before any parse, so it classifies an over-cap payload before
+    its container is consulted; the pixel cap runs on the measured header before the
+    pixel decode, and the strip runs before the decode, so the returned bytes carry
+    no metadata. A HEIC/HEIF payload the caps admit is refused instead, because its
+    metadata cannot be stripped without a HEIF plugin, so it never yields a working
+    copy (ADR-0016 D6 and its amendment of 2026-12-04).
 
     Args:
         raw: The untrusted payload.
@@ -162,23 +165,38 @@ def decode_image(
 
     Raises:
         MediaRefused: ``unsupported_format`` for a container outside the allow-list
-            or a HEIC/HEIF payload, ``corrupt_image`` for an unreadable body
-            or a cap breach, ``inference_timeout`` for a timeout and ``oom`` for an
-            exhausted memory.
+            or an in-cap HEIC/HEIF payload, ``corrupt_image`` for an unreadable body
+            or a cap breach (an over-cap HEIC/HEIF included), ``inference_timeout``
+            for a timeout and ``oom`` for an exhausted memory. A refusal raised after
+            the sniff carries the container it identified in ``format``.
 
     """
     del declared_mime
     media_format = sniff_magic(raw)
     if media_format is None:
         raise MediaRefused(ErrorCode.unsupported_format, _UNSUPPORTED_CONTAINER)
-    if media_format in _UNSTRIPPABLE_FORMATS:
-        raise MediaRefused(ErrorCode.unsupported_format, _UNSTRIPPABLE_CONTAINER)
-    enforce_limits(raw, 0, limits=limits)
-    width, height = _measure(decoder, raw)
-    enforce_limits(raw, width * height, limits=limits)
-    working_copy = strip_exif(raw)
-    _decode(decoder, working_copy)
+    try:
+        enforce_limits(raw, 0, limits=limits)
+        if media_format in _UNSTRIPPABLE_FORMATS:
+            _refuse_unstrippable()
+        width, height = _measure(decoder, raw)
+        enforce_limits(raw, width * height, limits=limits)
+        working_copy = strip_exif(raw)
+        _decode(decoder, working_copy)
+    except MediaRefused as refusal:
+        refusal.format = media_format
+        raise
     return DecodedImage(format=media_format, width=width, height=height, data=working_copy)
+
+
+def _refuse_unstrippable() -> NoReturn:
+    """Refuse an allow-listed container no byte-level strip can sanitise.
+
+    Raises:
+        MediaRefused: ``unsupported_format`` with the contracted one-line reason.
+
+    """
+    raise MediaRefused(ErrorCode.unsupported_format, _UNSTRIPPABLE_CONTAINER)
 
 
 def _measure(decoder: ImageDecoder, raw: bytes) -> tuple[int, int]:
