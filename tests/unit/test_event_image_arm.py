@@ -1,4 +1,4 @@
-"""U1, U5, U7, U9, U11, U12 — the arm's order, outcomes, verdicts and its one line.
+"""U1, U5, U7, U9, U11, U12, F3 — the arm's order, outcomes, verdicts and its one line.
 
 Contract: `docs/API Contract.md` §10.3.1 (the claim, the lease renewal, the
 idempotent upsert and "the message is a pointer"), §10.3.2 (the report item shape
@@ -445,6 +445,20 @@ class TestTheRetryBudget:
             "emits one claim and one flush and no ``pipeline.image.done`` for a queued "
             f"item; the retry run emitted {sorted(set(info_events))}"
         )
+        assert info_events.count(CLAIMED_EVENT) == 1, (
+            "one claim line per item, however many attempts the delivery spends: a retry "
+            "must not claim a second time, so a duplicate ``pipeline.item.claimed`` is a "
+            f"second lifecycle fact; the retry run emitted {info_events.count(CLAIMED_EVENT)}"
+        )
+        assert info_events.count(FLUSHED_EVENT) == 1, (
+            "one flush line per posted batch, never one per attempt: a retry must not "
+            "report a second flush, so a duplicate ``pipeline.report.flushed`` is a second "
+            f"lifecycle fact; the retry run emitted {info_events.count(FLUSHED_EVENT)}"
+        )
+        assert info_events.count(DONE_EVENT) == 0, (
+            "a queued item is not done, so no completion line survives the retry path; the "
+            f"run emitted {info_events.count(DONE_EVENT)}"
+        )
         item = _item(harness)
         error = item["error"]
         assert isinstance(error, dict)
@@ -560,6 +574,16 @@ class TestTheCompletionLine:
         assert set(info_events) == {CLAIMED_EVENT, DONE_EVENT, FLUSHED_EVENT}, (
             "an info line is a lifecycle fact, never a stage: a per-stage info line is the "
             f"noise conventions §6.2 forbids; the batch emitted {sorted(set(info_events))}"
+        )
+        claimed = records_for(harness.sink, CLAIMED_EVENT)
+        assert len(claimed) == BATCH_SIZE, (
+            f"one claim line per item, so {BATCH_SIZE} items make {BATCH_SIZE} claims; got "
+            f"{len(claimed)}"
+        )
+        flushed = records_for(harness.sink, FLUSHED_EVENT)
+        assert len(flushed) == BATCH_SIZE, (
+            f"one flush line per item's report, so {BATCH_SIZE} items make {BATCH_SIZE} "
+            f"flushes; got {len(flushed)}"
         )
         assert len(harness.faces()) == BATCH_SIZE
 
