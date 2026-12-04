@@ -9,12 +9,23 @@ requires-python = ">=3.12,<3.13"
 dynamic = ["version"]
 dependencies = [
     "httpx>=0.29.0",
+    # The decoder and the tensor maths the inference adapter imports on every host,
+    # whatever runtime it installs (ADR-0016).
+    "numpy>=2.5",
+    "pillow>=13",
     "pydantic>=2.11",
     # The document store's driver: the client adapter and the repository package
     # import it at runtime, so it belongs to the wheel's dependencies, not to the
     # toolchain group.
     "pymongo>=4.9",
 ]
+
+# The ONNX runtime is one import (``onnxruntime``) and two distributions that must
+# never be installed together, so it is an extra the host picks and never a
+# dependency (ADR-0016). Never sync with ``--all-extras``: that installs both.
+[project.optional-dependencies]
+inference = ["onnxruntime>=1.32,<1.33"]
+inference-gpu = ["onnxruntime-gpu>=1.32,<1.33"]
 
 [dependency-groups]
 # The toolchain the gates of conventions §8 and §10 pin. `ty` is Astral's

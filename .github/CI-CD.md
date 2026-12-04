@@ -1,6 +1,6 @@
 # CI/CD
 
-Six workflows, one job each per concern. Everything is triggered by the
+Seven workflows, one job each per concern. Everything is triggered by the
 branch model this repo runs on: `main` is the only long-lived branch, work
 lands there through a PR, and `main` is what deploys.
 
@@ -12,6 +12,7 @@ lands there through a PR, and `main` is what deploys.
 | `security.yml` | PR, push to `main`, weekly, branch-protection changes | yes (dependency review) | dependency review on PRs, OpenSSF Scorecard |
 | `cd.yml` | push to `main`, manual | — | image build/scan/attest, Modal deploy, smoke test |
 | `pr-closure-notifier.yml` | PR closed | — | Discord embed on merge, or on a close without merging |
+| `gpu.yml` | manual | no | G1: the real ONNX engine on a CUDA device, on a self-hosted GPU runner |
 
 ## Current state: the gates are live
 
@@ -94,10 +95,22 @@ worth designing around:
   pipeline.
 - Container builds are CPU-only. A CUDA *base image* is fine; running a kernel
   in CI is not.
-- Real GPU validation happens after deploy (the smoke test) or on a GPU runner
-  you provision yourself. If you add a self-hosted GPU runner later, a manual
-  `workflow_dispatch` workflow with `runs-on: [self-hosted, gpu]` is the right
-  shape — do not put it on `pull_request`, or an arbitrary PR gets a GPU.
+- Real GPU validation happens after deploy (the smoke test) or in `gpu.yml`, the
+  manual lane that runs on a self-hosted runner. `gpu.yml` is `workflow_dispatch`
+  only — never put it on `pull_request`, or an arbitrary PR gets a GPU. It is
+  not a required check and must never be added to branch protection.
+
+### GPU validation (manual)
+
+`gpu.yml` is the only real-engine measurement: it syncs the `inference-gpu`
+extra, checks the runner's CUDA driver, fixture image and warm model cache in a
+preflight that **fails** rather than skips, runs `pytest -m gpu`, and then
+asserts the run carried all eight cases with zero skips. It stays idle until an
+operator registers a `[self-hosted, gpu]` runner and provisions it — measured at
+decision time: `gh api repos/yahodu/openpic-worker/actions/runners` →
+`total_count: 0`. Run it with `gh workflow run gpu.yml`; provisioning steps,
+the required CUDA/cuDNN pairing and the cache keys are in
+[`docs/GPU Runner Provisioning.md`](../docs/GPU%20Runner%20Provisioning.md).
 
 ## What deploying requires
 

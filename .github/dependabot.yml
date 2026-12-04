@@ -48,6 +48,9 @@ updates:
       - dependency-name: "torch"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       - dependency-name: "nvidia-*"
+      # Same reason as torch: the CUDA-linked wheel must match the GPU host's
+      # driver and CUDA runtime, so the bump is deliberate (ADR-0016).
+      - dependency-name: "onnxruntime-gpu"
 
   # The workflow files themselves hold production credentials.
   - package-ecosystem: "github-actions"

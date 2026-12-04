@@ -31,7 +31,17 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 
 COPY src ./src
-RUN uv sync --frozen --no-dev
+
+# Which inference runtime the image installs (ADR-0016). `cpu` is the default so a
+# local or compose build stays small; `cd.yml` passes `gpu`. One extra per build,
+# never `--all-extras`: the two distributions share the `onnxruntime` module and
+# must never be installed together.
+ARG INFERENCE_RUNTIME=cpu
+RUN case "${INFERENCE_RUNTIME}" in \
+      cpu) uv sync --frozen --no-dev --extra inference ;; \
+      gpu) uv sync --frozen --no-dev --extra inference-gpu ;; \
+      *) echo "INFERENCE_RUNTIME must be 'cpu' or 'gpu', got '${INFERENCE_RUNTIME}'" >&2; exit 2 ;; \
+    esac
 
 ENV PATH="/app/.venv/bin:$PATH"
 

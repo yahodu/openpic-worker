@@ -155,6 +155,10 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          # The deployed image is the GPU one, because the fleet serves from one
+          # process per GPU (ADR-0016). A local or compose build keeps the default
+          # `cpu` and its smaller layer.
+          build-args: INFERENCE_RUNTIME=gpu
           # BuildKit SBOM attestation travels with the image; the provenance
           # attestation below is generated separately so it can be verified by
           # digest after the push.

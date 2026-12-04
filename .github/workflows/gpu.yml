@@ -1,0 +1,163 @@
+# G1 — the real ONNX engine on a CUDA device (conventions §3, ADR-0016).
+#
+# Dispatch-only on purpose. A GitHub-hosted runner has no CUDA device, and a
+# `pull_request` trigger would hand an arbitrary PR a GPU, so this workflow runs
+# only when an operator asks and only on a runner registered with the `gpu`
+# label. It is not a required check and must never be added to branch
+# protection: `docs/GPU Runner Provisioning.md` records that rule.
+#
+# Everything on the runner that this job cannot create is checked before the
+# tests run. The preflight FAILS rather than skipping, because a lane that
+# reports green while every case skipped is worse than one that reports red.
+name: GPU
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One validation at a time per ref, and never cancel a run mid-flight: a GPU
+# host is a scarce, provisioned resource.
+concurrency:
+  group: gpu-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # The warm model cache the runner mounts. Set the `MODEL_CACHE_DIR` repository
+  # variable for a non-default mount; the fallback is the compose default.
+  MODEL_CACHE_DIR: ${{ vars.MODEL_CACHE_DIR || '/var/lib/openpic/model-cache' }}
+
+jobs:
+  gpu:
+    name: G1 (onnxruntime on CUDA)
+    runs-on: [self-hosted, gpu]
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      # One extra only. `--all-extras` would install the CPU wheel beside the
+      # CUDA one, and both provide the `onnxruntime` module (ADR-0016).
+      - name: Sync the GPU runtime
+        run: uv sync --frozen --extra inference-gpu
+
+      # After this point every command uses `.venv/bin/python`. `uv run` would
+      # re-sync without `--extra inference-gpu` and remove the CUDA wheel.
+      - name: Preflight (fails, never skips)
+        env:
+          PYTHONPATH: tests
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/gpu_preflight.py" <<'PY'
+          """Assert the runner's four prerequisites, naming the one that is absent."""
+
+          import importlib
+          import os
+          import shutil
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          from factories.inference import (
+              ATTRIBUTE_KEY,
+              DETECTION_KEY,
+              LANDMARK_KEY,
+              RECOGNITION_KEY,
+          )
+
+          MODEL_KEYS = (DETECTION_KEY, LANDMARK_KEY, ATTRIBUTE_KEY, RECOGNITION_KEY)
+          FACE_IMAGE = Path("tests/gpu/assets/face.jpg")
+
+
+          def missing(what: str, detail: str) -> None:
+              """Fail the job, naming the item the runner lacks."""
+              print(f"::error::the GPU runner is not provisioned: {what} — {detail}")
+              sys.exit(1)
+
+
+          def main() -> None:
+              """Check every prerequisite and print the measured values."""
+              try:
+                  runtime = importlib.import_module("onnxruntime")
+              except ModuleNotFoundError:
+                  missing("onnxruntime", "the GPU extra is not installed in .venv")
+              providers = [str(provider) for provider in runtime.get_available_providers()]
+              if "CUDAExecutionProvider" not in providers:
+                  missing(
+                      "CUDAExecutionProvider",
+                      f"onnxruntime {runtime.__version__} offers {providers}; install the "
+                      "CUDA wheel and a matching driver (docs/GPU Runner Provisioning.md)",
+                  )
+
+              driver = shutil.which("nvidia-smi")
+              if driver is None:
+                  missing("nvidia-smi", "no CUDA driver is installed on this runner")
+              probe = subprocess.run([driver, "--query-gpu=name,driver_version", "--format=csv,noheader"], capture_output=True, text=True, check=False)
+              if probe.returncode != 0:
+                  missing("nvidia-smi", f"it exited {probe.returncode}: {probe.stderr.strip()}")
+
+              if not FACE_IMAGE.is_file():
+                  missing(
+                      str(FACE_IMAGE),
+                      "the fixture photo is supplied by the operator, not committed "
+                      "(docs/GPU Runner Provisioning.md)",
+                  )
+
+              cache_dir = Path(os.environ["MODEL_CACHE_DIR"])
+              absent = [key for key in MODEL_KEYS if not (cache_dir / key).is_file()]
+              if absent:
+                  missing(
+                      str(cache_dir),
+                      f"a warm model cache must hold {list(MODEL_KEYS)}; absent: {absent}",
+                  )
+
+              print(f"onnxruntime {runtime.__version__} providers {providers}")
+              print(f"gpu {probe.stdout.strip()}")
+              print(f"face image {FACE_IMAGE} ({FACE_IMAGE.stat().st_size} bytes)")
+              print(f"model cache {cache_dir} holds {list(MODEL_KEYS)}")
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+          .venv/bin/python "$RUNNER_TEMP/gpu_preflight.py"
+
+      - name: Run the GPU layer
+        run: .venv/bin/python -m pytest -m gpu -q --junitxml="$RUNNER_TEMP/gpu.xml"
+
+      # A green run must carry all eight cases. Seven come from the shared
+      # `InferencePortConformance` class and one is `test_g1_…`; a nonzero skip
+      # count would let an unprovisioned runner report success.
+      - name: Assert the lane measured what it claims
+        run: |
+          set -euo pipefail
+          .venv/bin/python - "$RUNNER_TEMP/gpu.xml" <<'PY'
+          """Fail the job when the GPU layer skipped or lost a case."""
+
+          import sys
+          import xml.etree.ElementTree as ElementTree
+
+          EXPECTED_TESTS = 8
+
+          root = ElementTree.parse(sys.argv[1]).getroot()
+          suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+          tests = sum(int(suite.get("tests", "0")) for suite in suites)
+          skipped = sum(int(suite.get("skipped", "0")) for suite in suites)
+          failures = sum(int(suite.get("failures", "0")) for suite in suites)
+          errors = sum(int(suite.get("errors", "0")) for suite in suites)
+          print(f"gpu lane: tests={tests} skipped={skipped} failures={failures} errors={errors}")
+          if tests != EXPECTED_TESTS:
+              sys.exit(f"the GPU layer ran {tests} case(s), expected {EXPECTED_TESTS}")
+          if skipped != 0:
+              sys.exit(f"the GPU layer skipped {skipped} case(s); a skip here is a missing prerequisite")
+          PY
