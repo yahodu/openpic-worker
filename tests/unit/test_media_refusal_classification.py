@@ -15,12 +15,14 @@ Two defects are pinned here, both measured on the merged trunk:
 1. **The order.** `decode_image` consults `_UNSTRIPPABLE_FORMATS` before
    `enforce_limits`, so a HEIC/HEIF payload one byte over the cap answers
    `unsupported_format` — an upload-guard gap, logged `warn
-   media.validation_gap` — instead of `corrupt_image`. D3 makes the cap the first
-   classification, so a payload over the cap is not a container question at all.
-   An over-cap PNG and an over-cap TIFF are the controls: both answer
-   `corrupt_image` today, so the cap is the discriminator and the container is
-   not. (The TIFF control also proves the refusal set no longer contains TIFF,
-   which ADR-0020 D2 made a supported container.)
+   media.validation_gap` — instead of `corrupt_image`. D3 puts the cap before
+   any parse of the container, so for an allow-listed payload a byte-cap breach
+   answers `corrupt_image`; an unrecognised magic is still `unsupported_format`
+   whatever its size, because the sniff — the container question — is what runs
+   first. An over-cap PNG and an over-cap TIFF are the controls: both answer
+   `corrupt_image` today, so within the allow-list the cap is the discriminator
+   and the container is not. (The TIFF control also proves the refusal set no
+   longer contains TIFF, which ADR-0020 D2 made a supported container.)
 
 2. **The signal.** The refusal does not name the container, and the gap line
    carries only `code` (`src/openpic_worker/pipeline/faces.py`), so "not
@@ -186,10 +188,11 @@ async def _refuse_at_the_stage(
 
 
 class TestTheByteCapClassifiesBeforeTheContainerIsConsulted:
-    """D3 — a payload over the byte cap is a cap breach, whatever container it is.
+    """D3 — for an allow-listed container, a payload over the byte cap is a cap breach.
 
     The two HEIC/HEIF rows are the defect; the PNG and TIFF rows are the controls
-    that prove the cap, not the container, is what the answer discriminates on.
+    that prove that, within the allow-list, the cap and not the container is what
+    the answer discriminates on.
     """
 
     def test_an_over_cap_heic_is_refused_as_corrupt_image(self) -> None:
