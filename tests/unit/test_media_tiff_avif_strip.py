@@ -111,6 +111,7 @@ XMP_TAG = 0x02BC
 _TAG_MAKE = 0x010F
 _TAG_MODEL = 0x0110
 _TAG_STRIP_OFFSETS = 0x0111
+_TAG_STRIP_BYTE_COUNTS = 0x0117
 _TAG_GPS_LATITUDE_REF = 0x0001
 _TAG_GPS_LATITUDE = 0x0002
 _TAG_GPS_PROCESSING_METHOD = 0x001B
@@ -120,6 +121,20 @@ _TYPE_SHORT = 3
 _TYPE_LONG = 4
 _TYPE_RATIONAL = 5
 _TYPE_UNDEFINED = 7
+
+#: The IFD0 tags a TIFF strip drops whole: Make, Model, the XMP packet and the Exif
+#: and GPS pointers (ADR-0020 D2). Every other tag is the input's own entry.
+_TIFF_DROPPED_TAGS = frozenset({_TAG_MAKE, _TAG_MODEL, XMP_TAG, EXIF_INFO_TAG, GPS_INFO_TAG})
+
+#: The IFD0 tags whose value is an offset the rebuild moves with the payload it names,
+#: so their four value bytes are the one place a byte-level strip must differ.
+_TIFF_RELOCATED_TAGS = frozenset({_TAG_STRIP_OFFSETS, 0x0144, 0x0201})
+
+#: The struct codes of the inline integer field types a strip offset or count uses.
+_INLINE_INTEGER_CODES = {3: "H", 4: "I"}
+
+#: One TIFF IFD entry is 12 bytes: tag, field type, value count, four value bytes.
+_TIFF_ENTRY_BYTES = 12
 
 #: The 2x2 grey strip both TIFF fixtures carry, so pixel equality has four values.
 _PIXELS = bytes((16, 64, 96, 200))
@@ -544,6 +559,86 @@ def _decoded_pixels(data: bytes) -> tuple[tuple[int, int], bytes]:
         return image.size, image.tobytes()
 
 
+@dataclass(frozen=True)
+class _Ifd0Entry:
+    """One 12-byte IFD0 entry, kept as the file stores it.
+
+    Args:
+        tag: The TIFF tag id.
+        kind: The TIFF field type.
+        count: The number of values the entry declares.
+        field: The entry's four value bytes: an inline value or an offset.
+        raw: The whole 12-byte entry, so the pin can compare the input's own bytes.
+
+    """
+
+    tag: int
+    kind: int
+    count: int
+    field: bytes
+    raw: bytes
+
+
+def _ifd0_entries(data: bytes) -> tuple[str, list[_Ifd0Entry]]:
+    """Return one TIFF's IFD0 entries in the order the file stores them.
+
+    Args:
+        data: The TIFF payload to re-parse.
+
+    Returns:
+        The struct byte-order character the header declares, and the entry list.
+
+    """
+    order = "<" if data[:2] == b"II" else ">"
+    offset = struct.unpack(order + "I", data[4:8])[0]
+    count = struct.unpack(order + "H", data[offset : offset + 2])[0]
+    entries: list[_Ifd0Entry] = []
+    for index in range(count):
+        position = offset + 2 + index * _TIFF_ENTRY_BYTES
+        raw = data[position : position + _TIFF_ENTRY_BYTES]
+        tag, kind, value_count = struct.unpack(order + "HHI", raw[:8])
+        entries.append(_Ifd0Entry(tag=tag, kind=kind, count=value_count, field=raw[8:12], raw=raw))
+    return order, entries
+
+
+def _inline_integer(entry: _Ifd0Entry, order: str) -> int:
+    """Return the integer one IFD0 entry holds inline.
+
+    Args:
+        entry: The entry, whose value must fit the four value bytes.
+        order: The struct byte-order character the file declares.
+
+    Returns:
+        The value the entry's four value bytes hold.
+
+    """
+    code = _INLINE_INTEGER_CODES.get(entry.kind)
+    assert code is not None, (
+        f"tag {entry.tag:#06x} must hold an inline integer, got field type {entry.kind}"
+    )
+    value = struct.unpack(order + code, entry.field[: struct.calcsize(code)])[0]
+    assert isinstance(value, int), f"tag {entry.tag:#06x} must hold an integer value"
+    return value
+
+
+def _located_strip(data: bytes, order: str, entries: list[_Ifd0Entry]) -> bytes:
+    """Return the strip payload one TIFF's IFD0 offset and byte count locate.
+
+    Args:
+        data: The TIFF payload the offset indexes in, stripped or not.
+        order: The struct byte-order character the file declares.
+        entries: The payload's IFD0 entries.
+
+    Returns:
+        The strip bytes a decoder reads, so two files can be compared by payload.
+
+    """
+    by_tag = {entry.tag: entry for entry in entries}
+    offset = _inline_integer(by_tag[_TAG_STRIP_OFFSETS], order)
+    length = _inline_integer(by_tag[_TAG_STRIP_BYTE_COUNTS], order)
+    return data[offset : offset + length]
+
+
 @dataclass
 class _RecordingDecoder:
     """The decode seam that records the bytes it is handed, so the guard order shows.
@@ -946,9 +1041,11 @@ class TestTheStripDoesNotReEncodeThePixels:
 
     ADR-0018 §Alternatives bars re-encoding the pixels: it needs a full decode
     before the strip and it destroys the digest the report and the storage key are
-    built on. Both pins therefore require the working copy to be **shorter** than
-    the input and to decode to the same pixels, which a metadata drop satisfies and
-    a lossy re-encode does not.
+    built on. The parametrized pair therefore requires the working copy to be
+    **shorter** than the input and to decode to the same pixels. That pair alone
+    does not bar a *lossless* re-encode — the crafted TIFF shrinks to 126 bytes
+    either way — so the TIFF also carries the IFD0 pin below, which a
+    `Pillow.save()` cannot pass.
     """
 
     @pytest.mark.parametrize(
@@ -967,6 +1064,58 @@ class TestTheStripDoesNotReEncodeThePixels:
             f"the {subject} strip must remove bytes, got {len(stripped)} from {len(raw)}"
         )
         _assert_same_pixels(raw, stripped, subject=f"the stripped {subject}")
+
+    def test_a_tiff_strip_keeps_every_surviving_ifd0_entry_byte_for_byte(self) -> None:
+        """A byte-level TIFF strip re-serialises IFD0; a `Pillow.save()` rewrites it.
+
+        The pair above cannot tell the two apart on this fixture:
+        ``Image.frombytes("L", (2, 2), _PIXELS).save(format="TIFF")`` also answers
+        126 bytes from 362 with the same four pixels, yet it drops tag ``0x0115``,
+        retypes four entries and adds the Predictor tag ``0x011C``. The tag order
+        and the surviving entry bytes are the discriminator (ADR-0018
+        §Alternatives, ADR-0020).
+        """
+        raw = _tiff_with_metadata()
+        working = strip_exif(raw)
+
+        source_order, source = _ifd0_entries(raw)
+        target_order, target = _ifd0_entries(working)
+        source_tags = [entry.tag for entry in source]
+        for tag in sorted(_TIFF_DROPPED_TAGS):
+            assert tag in source_tags, (
+                f"the crafted TIFF must carry tag {tag:#06x}, or the pin measures nothing"
+            )
+
+        expected = [tag for tag in source_tags if tag not in _TIFF_DROPPED_TAGS]
+        assert [entry.tag for entry in target] == expected, (
+            "a byte-level strip keeps the input's IFD0 order and adds no tag, a re-encode "
+            f"rewrites it; expected {[f'{tag:#06x}' for tag in expected]}, got "
+            f"{[f'{entry.tag:#06x}' for entry in target]}"
+        )
+
+        source_by_tag = {entry.tag: entry for entry in source}
+        for entry in target:
+            original = source_by_tag[entry.tag]
+            assert (entry.kind, entry.count) == (original.kind, original.count), (
+                f"tag {entry.tag:#06x} must keep the input's field type and value count, "
+                f"expected {(original.kind, original.count)}, got {(entry.kind, entry.count)}"
+            )
+            if entry.tag in _TIFF_RELOCATED_TAGS:
+                # The rebuild moves the payload, so its offset must change; the pixel
+                # run asserted below proves the entry still names the input's bytes.
+                continue
+            assert entry.raw == original.raw, (
+                f"the surviving {entry.tag:#06x} entry must be the input's own twelve "
+                f"bytes, expected {original.raw.hex()}, got {entry.raw.hex()}"
+            )
+
+        before = _located_strip(raw, source_order, source)
+        after = _located_strip(working, target_order, target)
+        assert before == _PIXELS, f"the crafted TIFF must locate its four pixels, got {before!r}"
+        assert after == before, (
+            "the relocated strip must still name the input's own pixel bytes, a re-encode "
+            f"rewrites them; expected {before!r}, got {after!r}"
+        )
 
 
 class TestATiffOrAvifWithoutMetadataIsNeverCorrupt:
