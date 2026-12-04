@@ -39,6 +39,7 @@ from fakes.mongo import FakeClient, FakeUpdateResult, _matches
 
 __all__ = [
     "StoreCollection",
+    "StoreCursor",
     "StoreDatabase",
     "WriteRecord",
     "touched_paths",
@@ -212,6 +213,56 @@ class StoreBulkResult:
     upserted_count: int
 
 
+class StoreCursor:
+    """The driver's async cursor, over the rows an aggregation answered."""
+
+    def __init__(self, rows: list[Mapping[str, Any]]) -> None:
+        """Bind the rows the search answered.
+
+        Args:
+            rows: The projected decision rows, in answer order.
+
+        """
+        self._rows = [copy.deepcopy(dict(row)) for row in rows]
+
+    async def to_list(self, length: int | None = None) -> list[dict[str, Any]]:
+        """Return the rows, as ``AsyncCursor.to_list`` does.
+
+        Args:
+            length: The maximum number of rows, or ``None`` for all of them.
+
+        Returns:
+            The answered rows, in order.
+
+        """
+        if length is None:
+            return list(self._rows)
+        return self._rows[:length]
+
+    def __aiter__(self) -> StoreCursor:
+        """Return this cursor, positioned before its first row.
+
+        Returns:
+            This cursor.
+
+        """
+        return self
+
+    async def __anext__(self) -> dict[str, Any]:
+        """Return the next row, or stop.
+
+        Returns:
+            The next answered row.
+
+        Raises:
+            StopAsyncIteration: When every row has been answered.
+
+        """
+        if not self._rows:
+            raise StopAsyncIteration
+        return self._rows.pop(0)
+
+
 class StoreCollection:
     """One collection that applies every write and records it."""
 
@@ -235,6 +286,77 @@ class StoreCollection:
         self.timeline: list[str] = timeline if timeline is not None else []
         self.writes: list[WriteRecord] = writes if writes is not None else []
         self.failure: BaseException | None = None
+        #: Every aggregation this collection was asked to run, as the caller built it.
+        self.aggregates: list[list[dict[str, Any]]] = []
+        #: Every ``find_one`` filter this collection answered, so a spec can prove a
+        #: candidate set was never read into Python.
+        self.reads: list[Mapping[str, Any]] = []
+        #: The rows an aggregation answers, in order.
+        self.aggregate_answers: list[Mapping[str, Any]] = []
+        #: Failures one aggregation call spends, first one first; the last repeats.
+        self.aggregate_failures: list[BaseException | None] = []
+        #: Failures one ``bulk_write`` call spends, first one first; the last repeats.
+        self.bulk_failures: list[BaseException | None] = []
+        #: How many ``bulk_write`` calls this collection was asked to run.
+        self.bulk_calls = 0
+
+    def answer_aggregate(self, *rows: Mapping[str, Any]) -> StoreCollection:
+        """Seed the rows the next aggregation answers.
+
+        Args:
+            *rows: The documents the search returns, already projected.
+
+        Returns:
+            This collection, so a seed chains.
+
+        """
+        self.aggregate_answers.extend(copy.deepcopy(dict(row)) for row in rows)
+        return self
+
+    def fail_aggregate(self, *failures: BaseException | None) -> StoreCollection:
+        """Bind the failures aggregation calls spend, one per call.
+
+        The last failure repeats, so a spec can fail every attempt or only the
+        first one: a ``None`` entry binds a call that answers normally.
+
+        Args:
+            *failures: The failures, in call order.
+
+        Returns:
+            This collection, so a binding chains.
+
+        """
+        self.aggregate_failures.extend(failures)
+        return self
+
+    def fail_bulk(self, *failures: BaseException | None) -> StoreCollection:
+        """Bind the failures ``bulk_write`` calls spend, one per call.
+
+        Args:
+            *failures: The failures, in call order.
+
+        Returns:
+            This collection, so a binding chains.
+
+        """
+        self.bulk_failures.extend(failures)
+        return self
+
+    def _spent(self, queued: list[BaseException | None]) -> BaseException | None:
+        """Return the failure one call spends, leaving the last one in place.
+
+        Args:
+            queued: The failures the caller bound.
+
+        Returns:
+            The failure for this call, or ``None`` when none was bound.
+
+        """
+        if not queued:
+            return None
+        if len(queued) > 1:
+            return queued.pop(0)
+        return queued[0]
 
     def seed(self, *documents: Mapping[str, Any]) -> StoreCollection:
         """Add documents the reads and the upserts answer.
@@ -308,6 +430,7 @@ class StoreCollection:
 
         """
         del session
+        self.reads.append(dict(criteria))
         self.timeline.append("read" if self.name == "event_images" else f"read:{self.name}")
         self._raise_if_failing()
         index = self._matching_index(criteria)
@@ -401,7 +524,11 @@ class StoreCollection:
         """
         del session
         self.timeline.append("upsert")
+        self.bulk_calls += 1
         self._raise_if_failing()
+        failure = self._spent(self.bulk_failures)
+        if failure is not None:
+            raise failure
         matched = 0
         inserted = 0
         for request in cast("list[object] | tuple[object, ...]", requests):
@@ -425,6 +552,31 @@ class StoreCollection:
         return StoreBulkResult(
             matched_count=matched, modified_count=matched, upserted_count=inserted
         )
+
+    async def aggregate(self, pipeline: object, session: object | None = None) -> StoreCursor:
+        """Answer a seeded aggregation and record the pipeline it was given.
+
+        A spec reads the recorded pipeline to judge the stage shape, and reads
+        ``reads`` to prove no candidate document was loaded into Python: the
+        search is the only data path this double offers.
+
+        Args:
+            pipeline: The aggregation stages the caller built.
+            session: The transaction session, when one was passed.
+
+        Returns:
+            The cursor over the seeded answer rows.
+
+        """
+        del session
+        stages = cast("list[Mapping[str, Any]]", pipeline)
+        self.aggregates.append(copy.deepcopy([dict(stage) for stage in stages]))
+        self.timeline.append("search")
+        self._raise_if_failing()
+        failure = self._spent(self.aggregate_failures)
+        if failure is not None:
+            raise failure
+        return StoreCursor(self.aggregate_answers[:])
 
     async def count_documents(
         self, criteria: Mapping[str, Any], session: object | None = None

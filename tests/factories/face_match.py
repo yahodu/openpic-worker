@@ -5,12 +5,17 @@ match row is built from the two documents it references instead of a hand-writte
 graph: the profile supplies the scope and the subject, the image supplies its id,
 and a pair whose tenant or event disagree is refused because the schema cannot
 hold such a row.
+
+``build_decision_row`` is the other half of the same boundary: it builds one row
+as the match pipeline's ``$project`` stage answers it, so a spec that stubs a
+search answer never writes that mapping by hand (conventions §4).
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from bson import ObjectId
 from openpic_worker.contracts.face_match import FaceMatchDoc, MatchConfidence
 from polyfactory.factories.pydantic_factory import ModelFactory
 
@@ -18,11 +23,16 @@ from ._common import DEFAULT_SEED, absent, build, instant, object_id, provide, s
 from .work_items import build_subject
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from openpic_worker.contracts.work_items import (
         AttendeeEventProfileDoc,
         EventImageDoc,
         Subject,
     )
+
+#: The bounding box every stubbed decision row carries unless a spec overrides it.
+DEFAULT_BOX: Mapping[str, float] = {"x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4}
 
 
 class FaceMatchDocFactory(ModelFactory[FaceMatchDoc]):
@@ -118,3 +128,34 @@ def build_face_match(
         overrides.setdefault("event_id", image.event_id)
         overrides.setdefault("image_id", image.id)
     return build(FaceMatchDocFactory, seed=seed, **overrides)
+
+
+def build_decision_row(
+    *,
+    image_id: str,
+    cosine: float,
+    face_index: int = 0,
+    box: Mapping[str, float] | None = None,
+) -> dict[str, object]:
+    """Build one projected decision row, as the ``$project`` stage answers it.
+
+    The four fields are exactly what the aggregation's last stage keeps, so a
+    stubbed search answer carries no vector and no document (contract §10.3.1,
+    constraint C3).
+
+    Args:
+        image_id: The 24-hex id of the event image the face was found in.
+        cosine: The recovered cosine the pipeline computed.
+        face_index: The face's index within that image.
+        box: The bounding box, ``{x, y, w, h}``; the documented one when unset.
+
+    Returns:
+        The projected row: ``imageId``, ``faceIndex``, ``cosine`` and ``bbox``.
+
+    """
+    return {
+        "imageId": ObjectId(image_id),
+        "faceIndex": face_index,
+        "cosine": cosine,
+        "bbox": dict(DEFAULT_BOX if box is None else box),
+    }
