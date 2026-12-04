@@ -71,6 +71,29 @@ Measured on the pinned Pillow 13.0.0 with the OP-169 fixtures
 362 B → 126 B and the crafted AVIF 535 B → 314 B, both with byte-identical decoded
 pixels; a clean TIFF and a clean AVIF decode unchanged.
 
+**D2 addendum — the WebP chunk set (2026-12-04).** D2 above lists the TIFF tag ids
+and the AVIF `Exif`/`XMP ` items; the WebP arm shipped ahead of this record (PR
+#242, `cfc6a55`) and its chunk set is recorded here, in the same shape. A WebP
+loses its `EXIF` chunk and its `XMP ` chunk, and a surviving `VP8X` chunk clears
+its two metadata announcement bits — `0x08` for EXIF and `0x04` for XMP — because
+a `VP8X` must not announce a chunk that is gone. The `VP8X` chunk itself and every
+other flag bit survive, so the canvas size and the feature flags stay as the
+encoder wrote them; dropping the chunk or zeroing the whole flags byte would
+misstate both. The strip is a RIFF chunk rewrite with no re-encode, per D4: the
+`VP8 `/`VP8L` bitstream is copied byte for byte, the `ALPH` chunk is untouched, an
+odd-length chunk's pad byte is stepped over rather than counted, and the RIFF size
+field is repacked to the shorter body. Measured on the pinned Pillow 13.0.0: the
+RGBA fixture — 538 B, `VP8X` flags `0x1c`, chunks `VP8X`, `ALPH`, `VP8 `, `EXIF`,
+`XMP ` — becomes 102 B with flags exactly `0x10`, alpha kept and both metadata bits
+clear, and the 1x1 RGB fixture — 520 B, flags `0x0c` — becomes 84 B with flags
+`0x00`; both decode to the same pixels and the strip is idempotent. The pins are
+`tests/unit/test_media_webp_strip.py` (`TestTheWebpStripCoversXmp`, PR #249, which
+also pins the odd-length pad) and the follow-up `t_35986eed`, which pins the
+`VP8X` chunk and that `0x10` flags byte against a strip that drops or zeroes them.
+ADR-0018 D3 names the JPEG `APP1` segment and the PNG chunks only, so this
+addendum is what makes the recorded chunk set cover all five supported containers.
+It records the landed fact and decides nothing new: D1–D4 above stand unchanged.
+
 ## Consequences
 
 - RAW uploads accepted as `image/tiff` and AVIF uploads work again; the advertised
