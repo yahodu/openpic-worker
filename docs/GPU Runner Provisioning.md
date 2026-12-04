@@ -73,10 +73,10 @@ Populate them from the antelopev2 pack's four ONNX artifacts (detection,
 
 ```bash
 install -d -m 0755 /var/lib/openpic/model-cache
-install -m 0644 scrfd.onnx      /var/lib/openpic/model-cache/spec_scrfd_detection
-install -m 0644 landmark2d.onnx /var/lib/openpic/model-cache/spec_landmark_2d
-install -m 0644 attribute.onnx  /var/lib/openpic/model-cache/spec_attribute_net
-install -m 0644 arcface.onnx    /var/lib/openpic/model-cache/spec_arcface_recognition
+install -m 0644 <detection>.onnx  /var/lib/openpic/model-cache/spec_scrfd_detection
+install -m 0644 <landmark2d>.onnx /var/lib/openpic/model-cache/spec_landmark_2d
+install -m 0644 <attribute>.onnx  /var/lib/openpic/model-cache/spec_attribute_net
+install -m 0644 <recognition>.onnx /var/lib/openpic/model-cache/spec_arcface_recognition
 ```
 
 The keys are the *fixture* sentinels, not production keys: the layer measures
@@ -97,7 +97,7 @@ provisioning ticket:
 
 ```bash
 install -d -m 0755 tests/gpu/assets
-install -m 0644 face.jpg tests/gpu/assets/face.jpg
+install -m 0644 <the-consented-photo>.jpg tests/gpu/assets/face.jpg
 sha256sum tests/gpu/assets/face.jpg   # record this line with the ticket
 ```
 
