@@ -1,4 +1,4 @@
-"""U8-U11 — the AST guards that make an unbounded, untimed or swallowing call unmergeable.
+"""U8-U12 — the AST guards that keep a call bounded, timed, dispositioned, budgeted.
 
 Contract: `docs/CONVENTIONS.md` §8 (async discipline) — "bounded concurrency with a
 ``Semaphore``, never ``asyncio.gather`` over an unbounded input"; "every I/O call
@@ -35,7 +35,10 @@ reader does not mistake the green build for a proof:
   constant is not seen;
 - the handler rule judges a bare clause and a broad clause whose whole body is
   ``pass`` or ``...``. A broad clause that returns a value is legal, because
-  converting the failure is the requirement.
+  converting the failure is the requirement;
+- the stage-budget rule (U12, OP-168 F7) judges a construction call, so a
+  pipeline module that builds its own ``RetryPolicy`` is reported while the
+  sanctioned ``build_retry_policy`` call is not.
 
 The guards are RED-proven by a planted violation, per the card: the planted
 module's scan is pasted into the pull request, then the module is removed.
@@ -48,6 +51,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from fixtures.ast_guard import Violation, canonical_name, import_aliases
+from openpic_worker.runtime import retry as retry_module
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -1043,3 +1047,147 @@ class TestNoSwallowedException:
         _write(tmp_path, SAMPLE_NAME, source)
 
         assert exception_swallowing_violations(tmp_path) == []
+
+
+#: U12 — the stage budget is built in exactly one place (OP-168 F7). A pipeline arm
+#: calls the factory; it never constructs the policy itself, so no arm can spend a
+#: budget of its own.
+POLICY_CLASS = "RetryPolicy"
+
+#: The sanctioned factory a pipeline arm must reach instead.
+POLICY_FACTORY = "build_retry_policy"
+
+#: The package whose modules may not construct a policy directly.
+PIPELINE_DIRECTORY = ("src", "openpic_worker", "pipeline")
+
+#: The fewest shipped pipeline modules the rule must have scanned, so a wrong root
+#: cannot pass it vacuously.
+MINIMUM_PIPELINE_MODULES = 5
+
+
+def policy_construction_violations(root: Path) -> list[Violation]:
+    """Report every direct ``RetryPolicy(...)`` call under ``root``.
+
+    The canonical name is judged on its last segment, so the class is reported
+    whether it arrives through ``from ... import RetryPolicy``, an aliased import
+    (``import ... as budget``) or an aliased class name.
+
+    Args:
+        root: The tree to scan.
+
+    Returns:
+        One violation per construction, ordered by path and line.
+
+    """
+    violations: list[Violation] = []
+    for relpath, path in _modules(root):
+        module = ast.parse(path.read_text(encoding="utf-8"))
+        aliases = import_aliases(module)
+        for node in ast.walk(module):
+            if not isinstance(node, ast.Call):
+                continue
+            name = canonical_name(node.func, aliases)
+            if name is not None and name.rsplit(".", 1)[-1] == POLICY_CLASS:
+                violations.append(Violation(relpath, node.lineno, POLICY_CLASS))
+    return sorted(violations, key=lambda violation: (violation.relpath, violation.lineno))
+
+
+class TestNoLocalRetryPolicyInThePipeline:
+    """U12 — a pipeline arm calls the factory; it never builds its own stage budget.
+
+    The rule has the two-state shape of the module's other guards: a planted
+    construction is reported and the sanctioned call is not, so the guard cannot
+    pass by reporting everything or nothing. On the shipped tree the only row
+    that can be red before the factory exists is the reachability row — a rule
+    that forbids the direct construction is only followable while the alternative
+    is importable — and it is the row the RED head fails on.
+    """
+
+    def test_no_pipeline_module_constructs_a_retry_policy(self, repo_root: Path) -> None:
+        """A new per-arm policy in ``pipeline/`` must fail this build.
+
+        Args:
+            repo_root: The checkout under test.
+
+        """
+        root = repo_root.joinpath(*PIPELINE_DIRECTORY)
+
+        assert len(_modules(root)) >= MINIMUM_PIPELINE_MODULES, (
+            f"{root} holds too few modules to measure the rule"
+        )
+
+        violations = policy_construction_violations(root)
+
+        assert violations == [], (
+            "a pipeline arm must call runtime.retry.build_retry_policy(*, live, settings) "
+            "instead of constructing RetryPolicy, so every arm spends the same budget; got "
+            f"{[(violation.relpath, violation.lineno) for violation in violations]}"
+        )
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            (
+                "from openpic_worker.runtime.retry import RetryPolicy\n\n\n"
+                "def budget(live):\n"
+                "    return RetryPolicy(max_attempts=live.max_attempts, base_delay_ms=100)\n"
+            ),
+            (
+                "from openpic_worker.runtime.retry import RetryPolicy as Budget\n\n\n"
+                "def budget(live):\n"
+                "    return Budget(max_attempts=live.max_attempts, base_delay_ms=100)\n"
+            ),
+            (
+                "from openpic_worker.runtime import retry\n\n\n"
+                "def budget(live):\n"
+                "    return retry.RetryPolicy(max_attempts=live.max_attempts, base_delay_ms=100)\n"
+            ),
+            (
+                "import openpic_worker.runtime.retry as rt\n\n\n"
+                "def budget(live):\n"
+                "    return rt.RetryPolicy(max_attempts=live.max_attempts, base_delay_ms=100)\n"
+            ),
+        ],
+        ids=["imported-class", "aliased-class", "module-attribute", "aliased-module"],
+    )
+    def test_a_direct_construction_is_reported(self, tmp_path: Path, source: str) -> None:
+        """Every spelling an arm could use to build its own budget is caught.
+
+        Args:
+            tmp_path: The scanned root.
+            source: A pipeline module holding one construction.
+
+        """
+        _write(tmp_path, SAMPLE_NAME, source)
+
+        violations = policy_construction_violations(tmp_path)
+
+        assert [violation.call for violation in violations] == [POLICY_CLASS], (
+            f"the guard must report the construction once, got {violations!r}"
+        )
+
+    def test_the_sanctioned_factory_is_accepted(self, tmp_path: Path) -> None:
+        """The route the arms are told to take must stay legal.
+
+        Args:
+            tmp_path: The scanned root.
+
+        """
+        _write(
+            tmp_path,
+            SAMPLE_NAME,
+            "from openpic_worker.runtime.retry import build_retry_policy\n\n\n"
+            "def budget(live, settings):\n"
+            "    return build_retry_policy(live=live, settings=settings)\n",
+        )
+
+        assert policy_construction_violations(tmp_path) == []
+
+    def test_the_pipeline_can_reach_the_sanctioned_factory(self) -> None:
+        """A rule that forbids the direct construction needs the alternative to exist."""
+        factory = getattr(retry_module, POLICY_FACTORY, None)
+
+        assert factory is not None, (
+            f"openpic_worker.runtime.retry must expose {POLICY_FACTORY}, otherwise the "
+            "pipeline has no followable alternative to constructing RetryPolicy"
+        )
