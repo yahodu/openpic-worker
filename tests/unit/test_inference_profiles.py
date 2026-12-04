@@ -34,9 +34,11 @@ from openpic_worker.adapters.inference.preprocess import (
     letterbox,
 )
 from openpic_worker.adapters.inference.profiles import MODEL_PROFILES, select_profile
+from openpic_worker.contracts.errors import ErrorCode
 from openpic_worker.contracts.inference import BoundingBox
 from openpic_worker.contracts.work_items import FaceModelRole
 from openpic_worker.inference.registry import REQUIRED_ROLES
+from openpic_worker.media.guards import MediaRefused
 from openpic_worker.ports.inference import ModelLoadFailed
 
 if TYPE_CHECKING:
@@ -82,6 +84,11 @@ CITATION_TOKENS = ("insightface", "antelopev2", "scrfd", "landmark", "attribute"
 
 #: The source sizes the letterbox is measured over: portrait, landscape, square and odd.
 SOURCE_SIZES = ((720, 1280), (1280, 720), (800, 800), (1001, 667))
+
+#: The strips whose aspect-scaled short side rounds to zero. Both are legal images under
+#: the media pixel cap, and both reached ``PIL.Image.resize`` with a zero side. Portrait
+#: and landscape are both listed, so both branches of the short-side computation meet it.
+DEGENERATE_SIZES = ((4000, 1), (1, 4000), (20000, 2), (2, 20000))
 
 #: A cap far above any synthetic face count, so the cap itself is not what a decode case
 #: measures.
@@ -463,6 +470,49 @@ class TestTheLetterbox:
         assert actual == pytest.approx(expected), (
             "the first channel must carry the red value, normalised by the profile's own "
             f"mean and std: expected {expected}, got {actual}"
+        )
+
+    @pytest.mark.parametrize(
+        ("width", "height"),
+        DEGENERATE_SIZES,
+        ids=[f"{width}x{height}" for width, height in DEGENERATE_SIZES],
+    )
+    def test_a_degenerate_aspect_ratio_is_refused_naming_its_geometry(
+        self, width: int, height: int
+    ) -> None:
+        """A strip's short side rounds to zero, so the letterbox must refuse, not resize.
+
+        ADR-0017 §5 fits the target on the long side, which for a 4000x1 source leaves the
+        short side at zero pixels: ``PIL.Image.resize`` then raises a bare ``ValueError``
+        from inside the adapter, and the pipeline maps an unmodelled failure to the
+        retryable ``internal_error``, so the same image would be retried forever. The
+        honest answer is the media taxonomy's terminal refusal, naming the geometry no
+        square letterbox can fit.
+
+        Args:
+            width: The source width in pixels.
+            height: The source height in pixels.
+
+        """
+        profile = _detection_profile()
+
+        with pytest.raises(MediaRefused) as refusal:
+            _letterboxed(width, height, profile)
+
+        assert refusal.value.code is ErrorCode.corrupt_image, (
+            "a frame no letterbox can fit is a terminal image refusal, not a retryable "
+            f"failure; got {refusal.value.code!r}"
+        )
+        assert refusal.value.retryable is False, (
+            "a degenerate aspect ratio is a property of the bytes, so a retry cannot help: "
+            f"got retryable={refusal.value.retryable!r}"
+        )
+        message = str(refusal.value)
+        assert f"{width}x{height}" in message, (
+            f"the refusal must name the geometry it could not fit, got {message!r}"
+        )
+        assert "aspect" in message.lower(), (
+            f"the refusal must name its cause, the aspect ratio, got {message!r}"
         )
 
 
