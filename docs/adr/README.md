@@ -32,8 +32,9 @@ here, landing in the same pull request as the record.
 | `ADR-0021` | The provider swap is proved by one conformance suite, and a provider failure maps into the existing taxonomy | Accepted | 2026-12-04 |
 | `ADR-0022` | EXIF orientation is applied to the stripped working copy before the engine sees it | Accepted | 2026-12-04 |
 | `ADR-0023` | A degenerate aspect ratio is a terminal media refusal, and the load line names the pack it serves | Accepted | 2026-12-04 |
+| `ADR-0024` | An engine answer that breaks the port's contract is a terminal internal error | Accepted | 2026-12-04 |
 
-**Next free: 0024** — informational only. Never derive a number from this cell;
+**Next free: 0025** — informational only. Never derive a number from this cell;
 see *Allocation* below.
 
 ## Reserved numbers
