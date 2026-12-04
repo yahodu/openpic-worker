@@ -53,7 +53,7 @@ _PIXEL_TIMEOUT = "the decoder timed out while decoding the image pixels"
 _PIXEL_OOM = "the decoder ran out of memory while decoding the image pixels"
 
 #: Allow-listed containers no stripped working copy exists for: the strip covers
-#: JPEG and PNG only, so their bytes are refused rather than handed on with GPS.
+#: JPEG, PNG and WebP only, so their bytes are refused rather than handed on with GPS.
 _UNSTRIPPABLE_FORMATS = frozenset(
     {MediaFormat.tiff, MediaFormat.avif, MediaFormat.heic, MediaFormat.heif}
 )

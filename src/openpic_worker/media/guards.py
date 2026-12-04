@@ -63,6 +63,14 @@ _EXIF_IDENTIFIER = b"Exif\x00\x00"
 #: The PNG chunks that carry metadata, never pixels (ADR-0018 D3).
 _PNG_METADATA_CHUNKS = frozenset({b"eXIf", b"tEXt", b"zTXt", b"iTXt"})
 
+#: The WebP chunk codes that carry metadata, never pixels (WebP container spec).
+_WEBP_METADATA_CHUNKS = frozenset({b"EXIF", b"XMP "})
+
+#: The WebP ``VP8X`` chunk code and the flag bits that announce the metadata chunks.
+_WEBP_VP8X = b"VP8X"
+_WEBP_EXIF_FLAG = 0x08
+_WEBP_XMP_FLAG = 0x04
+
 
 class MediaFormat(StrEnum):
     """The supported containers, as sniffed from the bytes (contract §5.1.1)."""
@@ -198,13 +206,13 @@ def enforce_limits(
 
 
 def strip_exif(raw: bytes) -> bytes:
-    """Remove the JPEG Exif segment or the PNG metadata chunks, without decoding.
+    """Remove the JPEG Exif segment, the PNG metadata chunks or the WebP metadata.
 
     The working copy cannot carry GPS or camera fields into a derivative or an
     engine (conventions §9), and every other byte survives, so the image digest
     and the pixels are unchanged. A container this stripper does not cover
-    (WebP, TIFF, AVIF, HEIC, HEIF) is returned unchanged; `decode_image` refuses the
-    TIFF/AVIF/HEIC/HEIF bytes before this function is reached.
+    (TIFF, AVIF, HEIC, HEIF) is returned unchanged; `decode_image` refuses those
+    bytes before this function is reached.
 
     Args:
         raw: The untrusted payload.
@@ -218,6 +226,8 @@ def strip_exif(raw: bytes) -> bytes:
         return _strip_png(raw)
     if raw.startswith(_JPEG_SOI):
         return _strip_jpeg(raw)
+    if len(raw) >= _SNIFF_MIN_BYTES and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return _strip_webp(raw)
     return raw
 
 
@@ -284,4 +294,39 @@ def _strip_jpeg(raw: bytes) -> bytes:
         if not is_exif:
             out += segment
         position = end
+    return bytes(out)
+
+
+def _strip_webp(raw: bytes) -> bytes:
+    """Drop the WebP ``EXIF``/``XMP `` chunks and clear their ``VP8X`` flag bits.
+
+    This is a RIFF chunk rewrite, never a re-encode: every other byte survives, so
+    the pixels and the image are unchanged (ADR-0018 rejects re-encoding the pixels
+    to drop metadata).
+
+    Args:
+        raw: A RIFF/WEBP payload.
+
+    Returns:
+        The stripped WebP; the input unchanged when its RIFF walk is malformed, so a
+        corrupt body still reaches the decoder and is refused there.
+
+    """
+    out = bytearray(raw[:12])
+    position = len(out)
+    while position < len(raw):
+        if position + 8 > len(raw):
+            return raw
+        length = struct.unpack("<I", raw[position + 4 : position + 8])[0]
+        end = position + 8 + length + length % 2
+        if end > len(raw):
+            return raw
+        kind = raw[position : position + 4]
+        chunk = bytearray(raw[position:end])
+        if kind == _WEBP_VP8X and length >= 1:
+            chunk[8] &= ~(_WEBP_EXIF_FLAG | _WEBP_XMP_FLAG)
+        if kind not in _WEBP_METADATA_CHUNKS:
+            out += chunk
+        position = end
+    struct.pack_into("<I", out, 4, len(out) - 8)
     return bytes(out)
