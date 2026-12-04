@@ -194,7 +194,7 @@ def build(worker_environment: dict[str, str]) -> Callable[[], InferenceHarness]:
         {
             **worker_environment,
             "INFERENCE_BACKEND": "onnxruntime",
-            "COMPUTE_PROVIDER": "cuda",
+            "COMPUTE_GPU": "true",
         }
     )
     logger, sink = memory_logger()

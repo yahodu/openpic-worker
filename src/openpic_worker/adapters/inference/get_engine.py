@@ -34,7 +34,9 @@ def build_engine(settings: Settings, *, logger: Logger, probe: DeviceProbe) -> I
         The engine for ``INFERENCE_BACKEND``, reporting the selected device.
 
     """
-    device = select_device(Device(settings.compute_provider), probe=probe, logger=logger)
+    device = select_device(
+        Device.cuda if settings.compute_gpu else Device.cpu, probe=probe, logger=logger
+    )
     if settings.inference_backend == "fake":
         return FakeInferenceEngine(device=device)
     return OnnxInferenceEngine(device=device)
