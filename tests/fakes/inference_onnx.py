@@ -1,0 +1,381 @@
+"""The onnxruntime doubles: a scripted session, its factory and a synthetic detector result.
+
+Contract: `docs/CONVENTIONS.md` §3 (a unit spec substitutes an in-memory fake, never a
+backing service) and ADR-0017 — §6 pins one ``session.run`` per role per image, §7 the
+session options and the provider order, and §8 the lazy vendor import. ADR-0016 keeps the
+vendor runtime out of the merge gate, so the adapter takes its session from an injected
+factory and this module is that factory's double: it scripts the outputs, records every
+call, and needs no ONNX file and no vendor import.
+
+``scrfd_outputs`` builds a synthetic SCRFD result set — one score group, one distance group
+and one keypoint group per feature level, in the order the shipped ``scrfd_10g_bnkps``
+model emits them (`insightface/model_zoo/scrfd.py`: scores at ``idx``, scaled distances at
+``idx + fmc`` and keypoints at ``idx + fmc * 2``, with ``fmc == 3`` and two anchors per
+cell). A spec therefore measures the decode against the layout its profile declares rather
+than against one invented here.
+
+The thread a run happened on is recorded with the run: ADR-0017 §6 and ADR-0015 make the
+adapter's work happen on its one executor, and a thread id is the only way the outside
+world can observe that.
+"""
+
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, Sequence
+    from pathlib import Path
+
+__all__ = [
+    "INPUT_NAME",
+    "DetectionBox",
+    "InferenceSessionDouble",
+    "ModelInput",
+    "ModelMeta",
+    "ModelOutput",
+    "RecordingSessionFactory",
+    "RunRecord",
+    "SessionCall",
+    "SessionPlan",
+    "scrfd_outputs",
+]
+
+#: The one input name a double declares, as the shipped detector's does not matter: the
+#: adapter must ask the session for it instead of spelling one in source.
+INPUT_NAME = "images"
+
+#: The values one SCRFD keypoint group carries: five points, an ``x`` and a ``y`` each.
+KEYPOINT_VALUES = 10
+
+#: The corners one SCRFD distance group carries: left, top, right and bottom.
+DISTANCE_VALUES = 4
+
+
+@dataclass(frozen=True, slots=True)
+class ModelInput:
+    """One declared model input, shaped like ``onnxruntime.NodeArg``."""
+
+    name: str
+    shape: tuple[object, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ModelOutput:
+    """One declared model output, shaped like ``onnxruntime.NodeArg``."""
+
+    name: str
+    shape: tuple[object, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ModelMeta:
+    """The metadata block a session reports, which the adapter must not read constants from."""
+
+    producer_name: str = "openpic-spec"
+    custom_metadata_map: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class RunRecord:
+    """One ``run`` call: the thread that made it, the input it fed and the names it asked."""
+
+    thread_id: int
+    input_name: str
+    blob: np.ndarray
+    output_names: tuple[str, ...]
+
+
+class InferenceSessionDouble:
+    """A scripted stand-in for ``onnxruntime.InferenceSession``.
+
+    It answers the one input the adapter feeds with whatever the script returns for that
+    blob, so a spec controls the detector's geometry and each crop model's per-face rows.
+    """
+
+    def __init__(
+        self,
+        *,
+        model_key: str,
+        output_names: Sequence[str],
+        script: Callable[[np.ndarray], Sequence[np.ndarray]],
+        providers: Sequence[str] = (),
+        input_shape: tuple[object, ...] = (None, 3, None, None),
+    ) -> None:
+        """Bind the model, the script and the providers the session reports.
+
+        Args:
+            model_key: The cache key this session was built from.
+            output_names: The output names the adapter must ask the session for.
+            script: The function that answers one input blob with the output arrays.
+            providers: The providers the session reports as active.
+            input_shape: The declared input shape, batch and channels included.
+
+        """
+        self.model_key = model_key
+        self.input_name = INPUT_NAME
+        self.runs: list[RunRecord] = []
+        self.closes = 0
+        self._output_names = tuple(output_names)
+        self._script = script
+        self._providers = tuple(providers)
+        self._input_shape = input_shape
+
+    def run(
+        self, output_names: Sequence[str], input_feed: Mapping[str, np.ndarray]
+    ) -> list[np.ndarray]:
+        """Record the call and answer it from the script.
+
+        Args:
+            output_names: The outputs the caller asked for.
+            input_feed: The input name and its blob.
+
+        Returns:
+            The scripted output arrays.
+
+        """
+        input_name, blob = next(iter(input_feed.items()))
+        self.runs.append(
+            RunRecord(
+                thread_id=threading.get_ident(),
+                input_name=input_name,
+                blob=blob,
+                output_names=tuple(output_names),
+            )
+        )
+        return list(self._script(blob))
+
+    def get_inputs(self) -> list[ModelInput]:
+        """Return the one input the model declares.
+
+        Returns:
+            The declared input, named and shaped.
+
+        """
+        return [ModelInput(name=self.input_name, shape=self._input_shape)]
+
+    def get_outputs(self) -> list[ModelOutput]:
+        """Return the outputs the model declares.
+
+        Returns:
+            One entry per declared output.
+
+        """
+        return [ModelOutput(name=name, shape=()) for name in self._output_names]
+
+    def get_modelmeta(self) -> ModelMeta:
+        """Return the metadata block.
+
+        Returns:
+            The metadata; a profile never reads a constant from it (ADR-0017 §2).
+
+        """
+        return ModelMeta()
+
+    def get_providers(self) -> list[str]:
+        """Return the providers the session reports as active.
+
+        Returns:
+            The provider names, in the order they were asked for.
+
+        """
+        return list(self._providers)
+
+    def close(self) -> None:
+        """Release the session, counting the call so a spec can prove it happened once."""
+        self.closes += 1
+
+
+@dataclass(frozen=True, slots=True)
+class SessionPlan:
+    """The script one model key answers with."""
+
+    output_names: tuple[str, ...]
+    script: Callable[[np.ndarray], Sequence[np.ndarray]]
+
+
+@dataclass(frozen=True, slots=True)
+class SessionCall:
+    """One factory call: the model file, the providers and the pinned session options."""
+
+    model_key: str
+    providers: tuple[str, ...]
+    execution_mode: str
+    intra_op_num_threads: int
+    inter_op_num_threads: int
+
+
+class RecordingSessionFactory:
+    """The session factory double: one scripted session per model key, every call recorded.
+
+    The adapter is given this object instead of ``onnxruntime.InferenceSession``, so the
+    merge gate never imports the vendor runtime (ADR-0016) and a spec can assert the
+    options, the provider order, the call order and the session count.
+    """
+
+    def __init__(
+        self,
+        *,
+        plans: Mapping[str, SessionPlan],
+        failure: BaseException | None = None,
+    ) -> None:
+        """Bind one script per model key and an optional failure.
+
+        Args:
+            plans: The script each model key is built with.
+            failure: The failure every call raises instead of building a session.
+
+        """
+        self._plans = dict(plans)
+        self._failure = failure
+        #: Every call, in the order the adapter made it.
+        self.calls: list[SessionCall] = []
+        #: Every session built, by the model key it serves.
+        self.sessions: dict[str, InferenceSessionDouble] = {}
+
+    def __call__(
+        self,
+        path: Path,
+        *,
+        providers: Sequence[str],
+        execution_mode: str,
+        intra_op_num_threads: int,
+        inter_op_num_threads: int,
+    ) -> InferenceSessionDouble:
+        """Record the call and build the session the model key's plan describes.
+
+        Args:
+            path: The cached model file the session would be built from.
+            providers: The provider names, in the order they were requested.
+            execution_mode: The execution mode the adapter pinned.
+            intra_op_num_threads: The intra-op thread count the adapter pinned.
+            inter_op_num_threads: The inter-op thread count the adapter pinned.
+
+        Returns:
+            The scripted session for that model key.
+
+        Raises:
+            BaseException: The bound failure, unchanged.
+            AssertionError: When the adapter asks for a model key no plan covers.
+
+        """
+        model_key = path.name
+        self.calls.append(
+            SessionCall(
+                model_key=model_key,
+                providers=tuple(providers),
+                execution_mode=execution_mode,
+                intra_op_num_threads=intra_op_num_threads,
+                inter_op_num_threads=inter_op_num_threads,
+            )
+        )
+        if self._failure is not None:
+            raise self._failure
+        plan = self._plans.get(model_key)
+        assert plan is not None, (
+            f"the adapter built a session for {model_key!r}, which the spec scripted "
+            f"nothing for: it must load exactly {sorted(self._plans)}"
+        )
+        session = InferenceSessionDouble(
+            model_key=model_key,
+            output_names=plan.output_names,
+            script=plan.script,
+            providers=tuple(providers),
+        )
+        self.sessions[model_key] = session
+        return session
+
+    def session(self, model_key: str) -> InferenceSessionDouble:
+        """Return the session one model key was built as.
+
+        Args:
+            model_key: The cache key the session serves.
+
+        Returns:
+            The session, so a spec can read its runs.
+
+        """
+        return self.sessions[model_key]
+
+
+@dataclass(frozen=True, slots=True)
+class DetectionBox:
+    """One synthetic anchor: the level and cell it sits on, its distance and its score."""
+
+    level: int
+    cell: tuple[int, int]
+    distance: tuple[float, float, float, float]
+    score: float
+    anchor: int = 0
+
+
+def scrfd_outputs(
+    *,
+    input_height: int,
+    input_width: int,
+    strides: Sequence[int],
+    anchors_per_cell: int,
+    boxes: Sequence[DetectionBox],
+) -> tuple[np.ndarray, ...]:
+    """Build the nine SCRFD output arrays the profile's layout declares.
+
+    The layout is the shipped detector's: per feature level one score group shaped
+    ``(rows, 1)``, one distance group shaped ``(rows, 4)`` in stride units and one keypoint
+    group shaped ``(rows, 10)``, all concatenated level by level and each group in level
+    order, so the flat order is three score groups, three distance groups, three keypoint
+    groups (`insightface/model_zoo/scrfd.py`, ``fmc == 3``).
+
+    Args:
+        input_height: The letterboxed input height in pixels.
+        input_width: The letterboxed input width in pixels.
+        strides: The feature strides, one per level.
+        anchors_per_cell: How many anchors each grid cell carries.
+        boxes: The anchors that score above zero.
+
+    Returns:
+        The nine output arrays, every anchor not named in ``boxes`` scored zero.
+
+    """
+    cells = [(input_height // stride, input_width // stride) for stride in strides]
+    counts = [height * width * anchors_per_cell for height, width in cells]
+    score_groups = [np.zeros((count, 1), dtype=np.float32) for count in counts]
+    distance_groups = [np.zeros((count, DISTANCE_VALUES), dtype=np.float32) for count in counts]
+    keypoint_groups = [np.zeros((count, KEYPOINT_VALUES), dtype=np.float32) for count in counts]
+    for box in boxes:
+        _level_height, level_width = cells[box.level]
+        column, row = box.cell
+        index = row * level_width * anchors_per_cell + column * anchors_per_cell + box.anchor
+        score_groups[box.level][index, 0] = box.score
+        distance_groups[box.level][index, :] = box.distance
+    return (*score_groups, *distance_groups, *keypoint_groups)
+
+
+def detection_cell(
+    *, stride: int, level_height: int, level_width: int, x: float, y: float
+) -> tuple[int, int]:
+    """Return the grid cell whose anchor centre is nearest a letterboxed point.
+
+    The centres the shipped detector decodes against are ``cell * stride`` (no half-cell
+    offset), so a spec that wants a box at a known place asks for the cell that holds it.
+
+    Args:
+        stride: The feature stride of the level.
+        level_height: The cell rows of that level.
+        level_width: The cell columns of that level.
+        x: The letterboxed ``x`` the anchor should sit on.
+        y: The letterboxed ``y`` the anchor should sit on.
+
+    Returns:
+        The ``(column, row)`` cell.
+
+    """
+    column = round(x / stride)
+    row = round(y / stride)
+    assert 0 <= column < level_width and 0 <= row < level_height, (
+        f"the cell ({column}, {row}) is outside a {level_width}x{level_height} grid"
+    )
+    return column, row

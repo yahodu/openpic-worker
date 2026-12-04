@@ -21,10 +21,11 @@ from typing import TYPE_CHECKING, Protocol
 from openpic_worker.contracts.work_items import FaceModelRole, FaceModelStatus
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
 
     from openpic_worker.contracts.work_items import (
         FaceModelDoc,
+        ModelSource,
         PlatformSettingsDoc,
         SimilarityFunction,
     )
@@ -64,6 +65,7 @@ class ModelSet:
     dimensions: int
     similarity: SimilarityFunction
     vector_index_name: str
+    sources: Mapping[FaceModelRole, ModelSource | None]
 
 
 class ModelSetIncomplete(Exception):
@@ -136,6 +138,7 @@ def resolve_model_set(
         dimensions=recognition.dimensions,
         similarity=recognition.similarity,
         vector_index_name=recognition.vector_index_name,
+        sources={role: by_role[role].source for role in REQUIRED_ROLES},
     )
 
 

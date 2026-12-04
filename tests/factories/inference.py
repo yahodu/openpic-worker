@@ -20,6 +20,8 @@ specs that predate it.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from openpic_worker.contracts.inference import BoundingBox, FaceDetection, FaceEmbedding
 from openpic_worker.contracts.work_items import (
     FaceModelDoc,
@@ -33,12 +35,17 @@ from polyfactory.factories.pydantic_factory import ModelFactory
 from ._common import DEFAULT_SEED, build
 from .work_items import build_face_model, build_face_settings, build_platform_settings
 
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
 __all__ = [
     "ATTRIBUTE_KEY",
     "DETECTION_KEY",
     "DIMENSIONS",
     "INDEX_NAME",
     "LANDMARK_KEY",
+    "PACK_REPO",
+    "PACK_REVISION",
     "RECOGNITION_KEY",
     "SPACE_A",
     "SPACE_B",
@@ -79,6 +86,14 @@ DIMENSIONS = 512
 
 #: The suffix that moves every sentinel at once, so "read from data" is measurable.
 PROMOTED_SUFFIX = "_v2"
+
+#: The registry source every shipped ``faceModels`` row names (schema §17.2, ADR-0017 §1).
+#: The adapter selects its preprocessing by ``(role, source.repo)``, so this is the one
+#: repo string a model set must name to load.
+PACK_REPO = "hf://openpic/antelopev2"
+
+#: The revision the shipped rows name; provenance only, never a selector (ADR-0017 §3).
+PACK_REVISION = "a91f2c"
 
 
 class BoundingBoxFactory(ModelFactory[BoundingBox]):
@@ -142,7 +157,40 @@ def build_face_embedding(*, seed: int = DEFAULT_SEED, **overrides: object) -> Fa
     return build(FaceEmbeddingFactory, seed=seed, **overrides)
 
 
-def _role_key(*, role: FaceModelRole, space_key: str, suffix: str, seed: int) -> FaceModelDoc:
+def _with_source(document: FaceModelDoc, *, repo: str) -> FaceModelDoc:
+    """Attach the registry provenance ADR-0017 §1 makes part of the contract.
+
+    ``FaceModelDoc`` is a read model, so it ignores a field it does not know: on a head
+    that predates ``source`` this returns the same document, and on the head that carries
+    it the row names its pack. The row is built here rather than through an override
+    because the public factory refuses a field the model does not declare, and this
+    fixture package must import on both sides of that boundary (conventions §2).
+
+    Args:
+        document: The row the factory already validated.
+        repo: The pack repository the row's artifacts come from.
+
+    Returns:
+        The same row, with its provenance where the model accepts one.
+
+    """
+    return FaceModelDoc.model_validate(
+        {
+            **document.model_dump(by_alias=False),
+            "source": {"repo": repo, "revision": PACK_REVISION},
+        }
+    )
+
+
+def _role_key(
+    *,
+    role: FaceModelRole,
+    space_key: str,
+    suffix: str,
+    seed: int,
+    dimensions: int,
+    repo: str | None,
+) -> FaceModelDoc:
     """Build one active ``faceModels`` row for a role, from its sentinel.
 
     Args:
@@ -150,6 +198,9 @@ def _role_key(*, role: FaceModelRole, space_key: str, suffix: str, seed: int) ->
         space_key: The embedding space the row belongs to.
         suffix: The suffix every sentinel carries, so two spaces differ.
         seed: The generation seed.
+        dimensions: The embedding width the row declares.
+        repo: The pack repository the row's artifacts come from, or ``None`` for a row
+            that names no provenance at all.
 
     Returns:
         The validated registry row.
@@ -161,17 +212,20 @@ def _role_key(*, role: FaceModelRole, space_key: str, suffix: str, seed: int) ->
         FaceModelRole.attribute: ATTRIBUTE_KEY,
         FaceModelRole.recognition: RECOGNITION_KEY,
     }
-    return build_face_model(
+    document = build_face_model(
         seed=seed,
         model_key=f"{keys[role]}{suffix}",
         role=role,
         space_key=space_key,
         vector_path=f"{VECTOR_PATH}{suffix}",
-        dimensions=DIMENSIONS,
+        dimensions=dimensions,
         similarity=SimilarityFunction.dot_product,
         vector_index_name=f"{INDEX_NAME}{suffix}",
         status=FaceModelStatus.active,
     )
+    if repo is None:
+        return document
+    return _with_source(document, repo=repo)
 
 
 def build_model_documents(
@@ -180,6 +234,9 @@ def build_model_documents(
     suffix: str = "",
     seed: int = DEFAULT_SEED,
     seed_step: int = 1,
+    dimensions: int = DIMENSIONS,
+    repos: Mapping[FaceModelRole, str] | None = None,
+    unsourced: tuple[FaceModelRole, ...] = (),
 ) -> tuple[FaceModelDoc, ...]:
     """Build the four active registry rows the pipeline needs for one space.
 
@@ -187,12 +244,21 @@ def build_model_documents(
     and recognition (schema §17.2). ``landmark3d`` is deliberately absent: this
     worker loads no 3-D landmark model.
 
+    Every row names the shipped pack as its ``source``, because ADR-0017 selects the
+    preprocessing by ``(role, source.repo)``: a set without provenance cannot load, and a
+    set with an unknown repo must be refused. ``repos`` moves one role onto another pack
+    and ``unsourced`` leaves one role with no provenance, so both refusals are measurable
+    from data.
+
     Args:
         space_key: The embedding space the rows belong to.
         suffix: The suffix every sentinel carries, so a promoted space differs.
         seed: The generation seed of the first row.
         seed_step: How much each following row's seed advances, so the four rows
             are distinct documents rather than one repeated four times.
+        dimensions: The embedding width every row declares.
+        repos: The pack repo a role's row should name, overriding the shipped one.
+        unsourced: The roles whose row names no provenance at all.
 
     Returns:
         One active row per role, in the card's order.
@@ -204,8 +270,16 @@ def build_model_documents(
         FaceModelRole.attribute,
         FaceModelRole.recognition,
     )
+    overrides = repos or {}
     return tuple(
-        _role_key(role=role, space_key=space_key, suffix=suffix, seed=seed + index * seed_step)
+        _role_key(
+            role=role,
+            space_key=space_key,
+            suffix=suffix,
+            seed=seed + index * seed_step,
+            dimensions=dimensions,
+            repo=None if role in unsourced else overrides.get(role, PACK_REPO),
+        )
         for index, role in enumerate(roles)
     )
 
