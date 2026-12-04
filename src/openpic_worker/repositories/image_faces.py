@@ -20,7 +20,7 @@ from openpic_worker.repositories.base import _object_id, _Repository
 from openpic_worker.repositories.collections import IMAGE_FACES
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from datetime import datetime
 
     from bson import ObjectId
@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from openpic_worker.contracts.faces import FaceResult
     from openpic_worker.contracts.work_items import ModelKeys
 
-__all__ = ["ImageFacesRepository", "upsert_faces"]
+__all__ = ["ImageFacesRepository", "search_decisions", "upsert_faces"]
 
 
 class ImageFacesRepository(_Repository):
@@ -82,6 +82,28 @@ class ImageFacesRepository(_Repository):
             update,
             upsert=True,
         )
+
+
+async def search_decisions(
+    repository: ImageFacesRepository, pipeline: Sequence[Mapping[str, object]]
+) -> list[dict[str, object]]:
+    """Run the match run's one aggregation and answer its projected rows.
+
+    Contract §10.3.1 (constraint C3): the search runs inside MongoDB and answers
+    decisions, never a candidate set. The repository surface is enumerated by
+    ``tests/unit/test_repository_isolation.py``, so this is a module function, as
+    ``upsert_faces`` is; the handle adds no tenant predicate to the search,
+    because the index declares only the event and the watermark as filter fields.
+
+    Args:
+        repository: The image-faces repository the search runs through.
+        pipeline: The aggregation the match builder produced.
+
+    Returns:
+        The projected decision rows the search answered.
+
+    """
+    return await repository._handle.aggregate(IMAGE_FACES, pipeline)
 
 
 async def upsert_faces(

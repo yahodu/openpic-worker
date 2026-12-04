@@ -30,6 +30,7 @@ from bson import ObjectId
 from openpic_worker.adapters.mongo.errors import DRIVER_ERROR, DUPLICATE_KEY_ERROR
 from openpic_worker.adapters.mongo.writes import upsert_one
 from openpic_worker.contracts._base import ReadModel
+from openpic_worker.contracts.errors import ErrorCode
 from openpic_worker.contracts.work_items import ProcessingStatus
 from openpic_worker.repositories.collections import (
     PLATFORM_SCOPED_COLLECTIONS,
@@ -56,6 +57,9 @@ __all__ = [
 #: The caller-facing message of a classified driver failure; never a query text.
 _REPOSITORY_FAILURE = "the repository operation failed"
 
+#: The caller-facing message of a refused vector search; never the index text.
+_SEARCH_FAILURE = "the vector search failed"
+
 #: The one read model a generic read returns.
 ModelT = TypeVar("ModelT", bound=ReadModel)
 
@@ -65,6 +69,20 @@ class _UpdateResultPort(Protocol):
 
     matched_count: int
     upserted_id: object | None
+
+
+class _BulkResultPort(Protocol):
+    """The driver's ``BulkWriteResult`` field a bulk upsert answers with."""
+
+    upserted_count: int
+
+
+class _AsyncCursorPort(Protocol):
+    """The one cursor operation a search answer is read with."""
+
+    async def to_list(self, length: int | None = None) -> list[Mapping[str, object]]:
+        """Return every answered row, or the first ``length`` of them."""
+        ...
 
 
 class _AsyncCollectionPort(Protocol):
@@ -101,6 +119,12 @@ class _AsyncCollectionPort(Protocol):
         self, requests: object, *, session: ClientSessionPort | None = None
     ) -> object:
         """Apply one batch of writes and answer the driver's result."""
+        ...
+
+    async def aggregate(
+        self, pipeline: object, *, session: ClientSessionPort | None = None
+    ) -> object:
+        """Run one aggregation and answer the driver's cursor."""
         ...
 
 
@@ -379,17 +403,36 @@ class _ScopedCollection:
 
     async def bulk_upsert(
         self, pairs: Sequence[tuple[Mapping[str, object], Mapping[str, object]]]
-    ) -> None:
+    ) -> int:
         """Upsert many documents in one batch, every filter scoped to the tenant.
 
         Args:
             pairs: One ``(filter, update)`` pair per document; the tenant id is
                 prepended to each filter, so a batch cannot reach another tenant.
 
+        Returns:
+            How many rows the batch inserted, as the driver reports it.
+
         """
-        await self._collection.bulk_write(
+        result = await self._collection.bulk_write(
             [upsert_one(self._criteria(criteria), update) for criteria, update in pairs]
         )
+        return int(cast("_BulkResultPort", result).upserted_count)
+
+    async def aggregate(
+        self, pipeline: Sequence[Mapping[str, object]]
+    ) -> list[Mapping[str, object]]:
+        """Run one aggregation and read every row its cursor answers.
+
+        Args:
+            pipeline: The aggregation stages, as the caller built them.
+
+        Returns:
+            The answered rows, materialised from the driver's cursor.
+
+        """
+        cursor = cast("_AsyncCursorPort", await self._collection.aggregate(list(pipeline)))
+        return await cursor.to_list(length=None)
 
 
 class _Handle:
@@ -619,7 +662,7 @@ class TenantRepository(_Handle):
 
     async def bulk_upsert(
         self, name: str, pairs: Sequence[tuple[Mapping[str, object], Mapping[str, object]]]
-    ) -> None:
+    ) -> int:
         """Upsert many documents of one collection in a single batch.
 
         The scoped collection prepends this handle's tenant id to every filter, so
@@ -629,15 +672,48 @@ class TenantRepository(_Handle):
             name: The collection name.
             pairs: One ``(filter, update)`` pair per document.
 
+        Returns:
+            How many rows the batch inserted.
+
         Raises:
             ClassifiedError: When the driver refuses the batch; one error line is
                 logged and the failure is classified.
 
         """
         try:
-            await self.collection(name).bulk_upsert(pairs)
+            return await self.collection(name).bulk_upsert(pairs)
         except DRIVER_ERROR as failure:
             self._raise_classified(failure)
+
+    async def aggregate(
+        self, name: str, pipeline: Sequence[Mapping[str, object]]
+    ) -> list[dict[str, object]]:
+        """Run the one aggregation this worker issues and answer its rows.
+
+        The only aggregation this worker sends is the match vector search, so a
+        driver refusal is classified ``vector_search_failed`` directly: routing it
+        through ``to_taxonomy`` would log it as an unmapped exception and report
+        the wrong code (contract §10.3.1, §10.3.3).
+
+        Args:
+            name: The collection name the search runs on.
+            pipeline: The aggregation stages the builder produced.
+
+        Returns:
+            The projected rows the search answered.
+
+        Raises:
+            ClassifiedError: When the driver refuses the aggregation, carrying the
+                retryable ``vector_search_failed`` code the report shows.
+
+        """
+        try:
+            rows = await self.collection(name).aggregate(pipeline)
+        except DRIVER_ERROR as failure:
+            raise ClassifiedError(
+                ErrorCode.vector_search_failed, _SEARCH_FAILURE, retryable=True
+            ) from failure
+        return [dict(row) for row in rows]
 
     @asynccontextmanager
     async def transaction(self) -> AsyncGenerator[ClientSessionPort]:
@@ -864,12 +940,15 @@ class _Repository:
         self,
         collection: str,
         pairs: Sequence[tuple[Mapping[str, object], Mapping[str, object]]],
-    ) -> None:
+    ) -> int:
         """Upsert many documents in one tenant-scoped batch.
 
         Args:
             collection: The collection name.
             pairs: One ``(filter, update)`` pair per document.
 
+        Returns:
+            How many rows the batch inserted.
+
         """
-        await self._handle.bulk_upsert(collection, pairs)
+        return await self._handle.bulk_upsert(collection, pairs)
