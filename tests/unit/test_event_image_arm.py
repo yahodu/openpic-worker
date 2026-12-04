@@ -1,4 +1,4 @@
-"""U1, U5, U7, U9, U11, U12, F3, F4b — the arm's order, outcomes, verdicts and its lines.
+"""U1, U5, U7, U9, U11, U12, F3, F4b, F4c — the arm's order, outcomes, verdicts, lines.
 
 Contract: `docs/API Contract.md` §10.3.1 (the claim, the lease renewal, the
 idempotent upsert and "the message is a pointer"), §10.3.2 (the report item shape
@@ -66,6 +66,7 @@ from openpic_worker.pipeline.arms.event_image import run_event_image_item
 from openpic_worker.pipeline.derivative import DerivativeOutcome
 from openpic_worker.pipeline.outcome import PipelineStatus
 from openpic_worker.ports.inference import InferenceContractError
+from openpic_worker.repositories.event_images import EventImagesRepository
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -166,6 +167,26 @@ def _item(harness: ArmHarness) -> dict[str, object]:
     item = items[0]
     assert isinstance(item, dict)
     return {str(key): value for key, value in item.items()}
+
+
+async def _answer_absent(
+    repository: EventImagesRepository, image_id: str, *, event_id: str
+) -> None:
+    """Answer the arm's read as a row that vanished after a successful claim.
+
+    ``EventImagesRepository.get`` has one caller in ``src/`` — the arm's read
+    stage — so replacing the class method changes the read and nothing else.
+
+    Args:
+        repository: The repository the arm reads through; unused.
+        image_id: The id the arm asked for; unused.
+        event_id: The event the envelope names; unused.
+
+    Returns:
+        ``None``: the repository's documented answer for an absent or foreign row.
+
+    """
+    del repository, image_id, event_id
 
 
 class TestTheStageOrder:
@@ -278,11 +299,13 @@ class TestTheZeroFaceOutcome:
 class TestTheSkippedItem:
     """U7, F4b — a hidden or soft-deleted image is skipped, says why, and writes nothing.
 
-    The third reason ``_skip_reason`` can answer, ``absent``, is not reachable from
-    ``arm_harness``: the claim and the arm's read address the same row, so a row that
-    is gone by the read is already a lost claim — the claim's own ``debug`` line of
-    the same name — and never the arm's ``info`` one. The fixture seeds every row the
-    envelope names and cannot remove one, and this pin adds no fixture.
+    The third reason ``_skip_reason`` can answer, ``absent``, is a row the arm's
+    read answers ``None`` for: a row can vanish between a successful claim and the
+    read, or read as foreign because its ``eventId`` disagrees with the envelope,
+    and ``EventImagesRepository.get`` documents both as ``None``. The claim and the
+    read address the same row, so the fixture seeds every row the envelope names and
+    cannot seed that state — ``TestTheAbsentItem`` patches the repository's ``get``
+    instead of adding a fixture.
     """
 
     @pytest.mark.parametrize(
@@ -346,6 +369,92 @@ class TestTheSkippedItem:
         assert reason == expected_reason, (
             f"the line names the reason the item was skipped for, ``{expected_reason}``; "
             f"got {reason!r}"
+        )
+
+
+class TestTheAbsentItem:
+    """U7, F4c — a row the read answers ``None`` for is skipped as ``absent``.
+
+    ``EventImagesRepository.get`` answers ``None`` for a row that is absent *or*
+    foreign, so a row that vanishes between a successful claim and the arm's read
+    reaches ``_skipped(image=None)``. The fixture seeds every row the envelope
+    names and cannot seed that state, so this row replaces the repository's ``get``
+    with ``_answer_absent`` and adds no fixture; the behaviour is the trunk's own,
+    pinned as a characterization.
+    """
+
+    async def test_a_vanished_row_is_skipped_with_the_absent_reason(
+        self,
+        tmp_path: Path,
+        worker_environment: dict[str, str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The claim succeeds, the read answers ``None``, and one info line says ``absent``."""
+        harness = arm_harness(spool_dir=tmp_path, environ=worker_environment)
+        harness.transport.answer(answer(applied=1))
+        monkeypatch.setattr(EventImagesRepository, "get", _answer_absent)
+
+        await _run(harness)
+
+        assert records_for(harness.sink, CLAIMED_EVENT) != [], (
+            "this row is the post-claim path: the claim succeeded and the row vanished "
+            "afterwards, so the claim line precedes the arm's own skipped line"
+        )
+        skipped = records_for(harness.sink, SKIPPED_EVENT)
+        assert len(skipped) == 1, (
+            "a skipped item says why exactly once: one ``pipeline.item.skipped`` line "
+            f"per run; got {len(skipped)}"
+        )
+        line = skipped[0]
+        assert line.level == "info", (
+            "the absent skipped line is an ``info`` lifecycle fact, never a ``debug`` "
+            f"stage line; got {line.level!r}"
+        )
+        assert line.kind == "event_image"
+        assert line.item_id == harness.envelope.id, (
+            "the line names the item the envelope pointed at; got "
+            f"{line.item_id!r} for {harness.envelope.id!r}"
+        )
+        reason = (line.model_extra or {}).get("reason")
+        assert reason == "absent", (
+            "a read that answered None is skipped for being absent, not for a state "
+            f"the organizer set; got {reason!r}"
+        )
+
+    async def test_a_vanished_row_spends_no_inference_and_leaves_its_row_untouched(
+        self,
+        tmp_path: Path,
+        worker_environment: dict[str, str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The verdict is skipped, and no face row, no count and no completion line follow."""
+        harness = arm_harness(
+            spool_dir=tmp_path,
+            environ=worker_environment,
+            item_overrides={"faceCount": STALE_FACE_COUNT},
+        )
+        harness.transport.answer(answer(applied=1))
+        monkeypatch.setattr(EventImagesRepository, "get", _answer_absent)
+
+        outcome = await _run(harness)
+
+        assert harness.engine.detects == 0, (
+            "a row the read answered None cannot be measured; the engine saw "
+            f"{harness.engine.detects} attempts"
+        )
+        assert harness.faces() == (), "a skipped image produces no imageFaces row"
+        assert (EVENT_IMAGES, "faceCount") not in touched_paths(harness.store), (
+            "a skipped image writes no count at all; the write log was "
+            f"{sorted(touched_paths(harness.store))}"
+        )
+        assert harness.stored_item()["faceCount"] == STALE_FACE_COUNT, (
+            "a skipped image leaves its count untouched; got "
+            f"{harness.stored_item().get('faceCount')!r}"
+        )
+        assert outcome is not None
+        assert outcome.status is PipelineStatus.skipped
+        assert records_for(harness.sink, DONE_EVENT) == [], (
+            "a skipped item is not done, so no completion line follows the skip"
         )
 
 
