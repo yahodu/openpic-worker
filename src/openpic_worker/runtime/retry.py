@@ -17,7 +17,9 @@ up on the budget or on a code the taxonomy marks non-retryable:
 - ``asyncio.CancelledError`` is never caught: it propagates untouched on the
   first attempt, and no delay is awaited after it;
 - the escaped exception is always the ``ClassifiedError`` carrying the taxonomy
-  code, with the raw failure as its ``__cause__``.
+  code, with the raw failure as its ``__cause__``;
+- ``build_retry_policy`` is the one source of a stage budget: the live snapshot's
+  attempt cap plus the two host timing knobs (OP-168 F7).
 """
 
 from __future__ import annotations
@@ -34,10 +36,12 @@ if TYPE_CHECKING:
     import random
     from collections.abc import Awaitable, Callable
 
+    from openpic_worker.config.settings import Settings
     from openpic_worker.logging.port import Logger
     from openpic_worker.runtime.clock import Clock
+    from openpic_worker.runtime.config_channel import LiveConfig
 
-__all__ = ["RetryPolicy", "retry"]
+__all__ = ["RetryPolicy", "build_retry_policy", "retry"]
 
 #: The default growth of the delay per attempt.
 _DEFAULT_MULTIPLIER = 2.0
@@ -71,6 +75,29 @@ class RetryPolicy(BaseModel):
             )
             raise ValueError(message)
         return self
+
+
+def build_retry_policy(*, live: LiveConfig, settings: Settings) -> RetryPolicy:
+    """Build the one stage budget an item spends from the two legal sources.
+
+    The attempt cap is the control plane's: ``live.max_attempts`` comes from the
+    config channel (conventions §7). The delays are the host's: the two ``Settings``
+    timing knobs. ``multiplier`` keeps this class's documented default, and no
+    pipeline arm builds a policy another way.
+
+    Args:
+        live: The applied configuration, whose ``max_attempts`` is the cap.
+        settings: The boot settings carrying the two delay numbers.
+
+    Returns:
+        The stage budget every arm of the item shares.
+
+    """
+    return RetryPolicy(
+        max_attempts=live.max_attempts,
+        base_delay_ms=settings.retry_base_delay_ms,
+        jitter_ms=settings.retry_jitter_ms,
+    )
 
 
 def _delay_ms(policy: RetryPolicy, attempt: int, rng: random.Random) -> float:

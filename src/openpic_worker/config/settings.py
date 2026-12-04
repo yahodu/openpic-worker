@@ -54,6 +54,8 @@ _INTEGER_BOUNDS: dict[str, tuple[int, int]] = {
     "STORAGE_TIMEOUT_MS": (1, 300_000),
     "INTERNAL_API_TIMEOUT_MS": (1, 300_000),
     "HEARTBEAT_SECONDS": (1, 300),
+    "RETRY_BASE_DELAY_MS": (1, 60_000),
+    "RETRY_JITTER_MS": (0, 60_000),
     "LOG_SINK_BATCH_SIZE": (1, 1000),
     "LOG_SINK_QUEUE_MAX": (1, 100_000),
     "LOG_SINK_TIMEOUT_MS": (1, 300_000),
@@ -171,6 +173,11 @@ class Settings(BaseModel):
     internal_api_secret: SecretStr
     internal_api_timeout_ms: Annotated[int, _range("INTERNAL_API_TIMEOUT_MS")] = 10_000
     heartbeat_seconds: Annotated[int, _range("HEARTBEAT_SECONDS")] = 30
+
+    # Stage retry timing. Host timing, so it is a knob here; the attempt cap is a
+    # matching decision and arrives from the config channel (conventions §7).
+    retry_base_delay_ms: Annotated[int, _range("RETRY_BASE_DELAY_MS")] = 250
+    retry_jitter_ms: Annotated[int, _range("RETRY_JITTER_MS")] = 50
 
     # Logging
     log_sink: Literal["stdout", "betterstack", "memory", "null"] = "stdout"
@@ -374,6 +381,26 @@ def _overlap_problems(settings: Settings) -> list[tuple[str, str]]:
     return []
 
 
+def _retry_timing_problems(settings: Settings) -> list[tuple[str, str]]:
+    """Return both retry timing keys when the jitter could exceed the base delay.
+
+    The pair rule is stated here, not in a model validator, so the boot error can
+    name the two environment keys (``_reason``'s contract).
+
+    Args:
+        settings: The validated settings.
+
+    Returns:
+        Both timing keys when ``retry_jitter_ms > retry_base_delay_ms``, otherwise
+        an empty list.
+
+    """
+    if settings.retry_jitter_ms > settings.retry_base_delay_ms:
+        reason = "must not exceed the base delay"
+        return [("RETRY_JITTER_MS", reason), ("RETRY_BASE_DELAY_MS", reason)]
+    return []
+
+
 def load_settings(environ: Mapping[str, str]) -> Settings:
     """Validate one environment mapping and return the frozen settings.
 
@@ -411,6 +438,7 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
     except ValidationError as error:
         raise ConfigError([*problems, *_validation_problems(error)]) from error
     problems.extend(_overlap_problems(settings))
+    problems.extend(_retry_timing_problems(settings))
     if problems:
         raise ConfigError(problems)
     return settings
