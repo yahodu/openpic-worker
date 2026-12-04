@@ -203,8 +203,8 @@ def strip_exif(raw: bytes) -> bytes:
     The working copy cannot carry GPS or camera fields into a derivative or an
     engine (conventions §9), and every other byte survives, so the image digest
     and the pixels are unchanged. A container this stripper does not cover
-    (WebP, TIFF, AVIF, HEIC, HEIF) is returned unchanged: that is the recorded
-    gap in ADR-0018.
+    (WebP, TIFF, AVIF, HEIC, HEIF) is returned unchanged; `decode_image` refuses the
+    TIFF/AVIF/HEIC/HEIF bytes before this function is reached.
 
     Args:
         raw: The untrusted payload.
