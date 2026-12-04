@@ -609,3 +609,216 @@ class TestAWebpWithoutExifIsNeverBroken:
         assert decoded.format is MediaFormat.webp, (
             f"a clean WebP must decode as a WebP, got {decoded.format!r}"
         )
+
+
+# --- The XMP arm and the odd-length chunk pad -------------------------------
+
+#: The XMP packet a camera writes beside its Exif block: the same GPS latitude and
+#: the same make, inside RDF, which is the second metadata vector conventions §9
+#: names. ``XMP `` is a chunk code of its own, so dropping only ``EXIF`` leaves it.
+XMP_PACKET = (
+    b'<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+    b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+    b'<rdf:Description rdf:about=""'
+    b' xmlns:tiff="http://ns.adobe.com/tiff/1.0/"'
+    b' xmlns:exif="http://ns.adobe.com/exif/1.0/"'
+    b' tiff:Make="ACME Camera" exif:GPSLatitude="52,31.0N"/>'
+    b"</rdf:RDF></x:xmpmeta>"
+)
+
+#: The odd payload lengths the crafted fixture uses, so both metadata chunks force
+#: the one pad byte a RIFF chunk header does not count.
+_XMP_PAD_LENGTH = 53
+_EXIF_PAD_LENGTH = 29
+
+
+def _webp_with_exif_and_xmp() -> bytes:
+    """Return a decodable 1x1 WebP whose ``EXIF`` and ``XMP `` chunks both carry the leak.
+
+    The pinned wheel writes ``VP8X``, ``VP8 ``, ``EXIF`` and ``XMP `` when both
+    keyword arguments are given, and sets both metadata flag bits, so this is the
+    fixture the XMP chunk arm and the ``0x04`` bit need to be measurable at all.
+
+    Returns:
+        The crafted WebP, 508 bytes on the pinned Pillow 13.0.0 wheel.
+
+    """
+    buffer = io.BytesIO()
+    Image.new("RGB", (1, 1), (16, 64, 32)).save(
+        buffer,
+        format="WEBP",
+        exif=_exif_with_gps(),
+        xmp=XMP_PACKET,
+        quality=_FIXTURE_QUALITY,
+    )
+    return buffer.getvalue()
+
+
+def _vp8x_chunk(flags: int) -> bytes:
+    """Return one 10-byte ``VP8X`` chunk announcing a 1x1 canvas with the given flags.
+
+    Args:
+        flags: The metadata announcement bits the chunk carries.
+
+    Returns:
+        The chunk code, its length and its payload, as the container spec lays them out.
+
+    """
+    payload = bytes([flags, 0, 0, 0]) + (0).to_bytes(3, "little") + (0).to_bytes(3, "little")
+    return _VP8X + struct.pack("<I", len(payload)) + payload
+
+
+def _pixel_chunk(data: bytes) -> tuple[bytes, bytes]:
+    """Return the ``(kind, payload)`` pair of one WebP payload's pixel chunk.
+
+    Args:
+        data: A RIFF/WEBP payload.
+
+    Returns:
+        The ``VP8 `` or ``VP8L`` chunk, so a crafted file reuses a real bitstream
+        instead of inventing one.
+
+    """
+    for kind, payload in _riff_chunks(data):
+        if kind in _PIXEL_CHUNKS:
+            return kind, payload
+    message = f"a WebP payload must carry a pixel chunk, got the chunks {_chunk_kinds(data)}"
+    raise AssertionError(message)
+
+
+def _webp_with_padded_metadata_chunks() -> bytes:
+    """Return a 1x1 WebP whose odd-length metadata chunks precede the pixel chunk.
+
+    A RIFF payload pads every odd-length chunk with one byte the chunk length does
+    not count, so a walk that steps straight to the next header reads it one byte
+    early. Both metadata chunks here are odd-length and sit **before** the pixel
+    chunk, which is the only order in which that slip can misread the image.
+
+    Returns:
+        The crafted WebP, 184 bytes for the pinned wheel's 46-byte ``VP8 `` chunk.
+
+    """
+    pixel_kind, pixel_payload = _pixel_chunk(_webp_without_exif())
+    metadata = (
+        (b"XMP ", XMP_PACKET[:_XMP_PAD_LENGTH]),
+        (b"EXIF", _exif_with_gps()[:_EXIF_PAD_LENGTH]),
+    )
+    body = bytearray(b"WEBP")
+    body += _vp8x_chunk(_EXIF_FLAG | _XMP_FLAG)
+    for kind, payload in metadata:
+        body += kind + struct.pack("<I", len(payload)) + payload
+        body += b"\x00" * (len(payload) % 2)
+    body += pixel_kind + struct.pack("<I", len(pixel_payload)) + pixel_payload
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+class TestTheWebpStripCoversXmp:
+    """U9 — the XMP arm and the odd-length chunk pad are strip behaviour, not luck.
+
+    ``_strip_webp`` names two metadata chunks, ``EXIF`` and ``XMP ``, and clears two
+    ``VP8X`` bits, ``0x08`` and ``0x04``. The U6 fixture carries only ``EXIF`` and
+    announces only ``0x08``, so the XMP half of both rules was unmeasured: dropping
+    ``XMP `` from the chunk set left every U6 row green, and so did clearing only the
+    EXIF bit. A RIFF chunk whose length is odd is followed by a pad byte the header
+    does not count; no U6 row carried one before the pixel chunk, so a walk that
+    ignores the pad was unmeasured too. Each row here owns one of those properties.
+    """
+
+    def test_the_working_copy_drops_the_xmp_chunk_as_well_as_the_exif_chunk(self) -> None:
+        """XMP carries the same GPS and camera fields in RDF, so the strip must drop it."""
+        raw = _webp_with_exif_and_xmp()
+        assert GPS_MARKER in raw and CAMERA_MARKER in raw, (
+            "the fixture must carry the GPS and camera markers, or this row measures nothing"
+        )
+        input_kinds = _chunk_kinds(raw)
+        for metadata_chunk in _METADATA_CHUNKS:
+            assert metadata_chunk in input_kinds, (
+                f"the fixture must carry the {metadata_chunk!r} chunk, or this row measures "
+                f"nothing; got {input_kinds}"
+            )
+
+        decoded = _decoded(raw, subject="a WebP carrying Exif and XMP")
+
+        assert decoded.format is MediaFormat.webp, (
+            f"the bytes decide the container, got {decoded.format!r}"
+        )
+        assert (decoded.width, decoded.height) == (1, 1), (
+            "the decoded working copy must keep the 1x1 image, got "
+            f"{decoded.width}x{decoded.height}"
+        )
+        working = decoded.data
+        _assert_no_metadata(working, subject="the WebP working copy")
+        working_kinds = _chunk_kinds(working)
+        for metadata_chunk in _METADATA_CHUNKS:
+            assert metadata_chunk not in working_kinds, (
+                "the working copy must drop every metadata chunk the strip names, not only "
+                f"one of them; the {metadata_chunk!r} chunk survived in {working_kinds}"
+            )
+        with Image.open(io.BytesIO(working)) as image:
+            exif = image.getexif()
+            pointer = exif.get(GPS_INFO_TAG)
+            assert pointer is None, (
+                "the working copy must not carry the GPS IFD pointer "
+                f"0x{GPS_INFO_TAG:04x}, got {pointer!r}"
+            )
+            sub_ifd = exif.get_ifd(GPS_INFO_TAG)
+            assert sub_ifd == {}, f"the working copy must not carry a GPS sub-IFD, got {sub_ifd!r}"
+
+    def test_the_working_copy_clears_both_vp8x_metadata_bits(self) -> None:
+        """A ``VP8X`` chunk announces EXIF through ``0x08`` and XMP through ``0x04``."""
+        raw = _webp_with_exif_and_xmp()
+        input_flags = _vp8x_flags(raw)
+        assert input_flags is not None, "the fixture must carry a VP8X chunk"
+        for bit in (_EXIF_FLAG, _XMP_FLAG):
+            assert input_flags & bit, (
+                f"the fixture must set the 0x{bit:02x} metadata flag, or this row measures "
+                f"nothing; got the VP8X flags byte 0x{input_flags:02x}"
+            )
+
+        working = _decoded(raw, subject="a WebP carrying Exif and XMP").data
+
+        flags = _vp8x_flags(working)
+        announced = 0 if flags is None else flags & (_EXIF_FLAG | _XMP_FLAG)
+        shown = "absent" if flags is None else f"0x{flags:02x}"
+        assert announced == 0, (
+            "the working copy must clear both metadata bits the fixture set "
+            f"(0x{_EXIF_FLAG:02x} and 0x{_XMP_FLAG:02x}), got the VP8X flags byte {shown}"
+        )
+
+    def test_the_odd_length_pad_keeps_the_pixel_chunk_intact(self) -> None:
+        """A metadata chunk of odd length pads one byte; the walk must skip it."""
+        raw = _webp_with_padded_metadata_chunks()
+        pixel_kind = _pixel_chunk(raw)[0]
+        input_kinds = _chunk_kinds(raw)
+        assert input_kinds == [_VP8X, b"XMP ", b"EXIF", pixel_kind], (
+            "the fixture must put both metadata chunks before the pixel chunk, or a "
+            f"misread pad cannot corrupt the image; got {input_kinds}"
+        )
+        metadata_lengths = [
+            len(payload) for kind, payload in _riff_chunks(raw) if kind in _METADATA_CHUNKS
+        ]
+        assert len(metadata_lengths) == 2 and all(length % 2 for length in metadata_lengths), (
+            "both metadata chunks must be odd-length, or the pad path is not exercised; "
+            f"got the lengths {metadata_lengths}"
+        )
+
+        working = _decoded(raw, subject="a WebP with padded metadata chunks").data
+
+        working_kinds = _chunk_kinds(working)
+        for metadata_chunk in _METADATA_CHUNKS:
+            assert metadata_chunk not in working_kinds, (
+                f"the working copy must carry no {metadata_chunk!r} chunk, got {working_kinds}"
+            )
+        with Image.open(io.BytesIO(working)) as image:
+            assert image.size == (1, 1), (
+                f"the stripped payload must still open as 1x1, got {image.size}"
+            )
+        assert _pixel_bitstream(working) == _pixel_bitstream(raw), (
+            "a pad-blind walk misreads the chunk headers, so the pixel chunk must survive "
+            "byte-identical to the crafted input's"
+        )
+        declared = struct.unpack("<I", working[4:8])[0]
+        assert declared == len(working) - 8, (
+            "the working copy must rewrite the RIFF size field it shortened, got "
+            f"{declared} for a {len(working)}-byte payload"
+        )
