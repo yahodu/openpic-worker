@@ -19,6 +19,7 @@ import hashlib
 import math
 from typing import TYPE_CHECKING
 
+from openpic_worker.adapters.inference.onnx import providers_for
 from openpic_worker.contracts.inference import BoundingBox, FaceDetection, FaceEmbedding
 from openpic_worker.contracts.work_items import ModelKeys
 from openpic_worker.runtime.random import seeded_random
@@ -48,6 +49,7 @@ class FakeInferenceEngine:
 
         """
         self.device = device
+        self.requested_providers = providers_for(device)
         self.model_keys = ModelKeys(detection="", recognition="")
         self._model_set: ModelSet | None = None
         self._closed = False

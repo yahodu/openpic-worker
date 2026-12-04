@@ -47,11 +47,14 @@ if TYPE_CHECKING:
     from openpic_worker.inference.model_cache import ModelCache
     from openpic_worker.inference.registry import ModelSet
 
-__all__ = ["OnnxInferenceEngine"]
+__all__ = ["OnnxInferenceEngine", "providers_for"]
 
 #: The word the adapter pins for ``ORT_SEQUENTIAL``; the real factory maps it to the vendor
 #: constant, so no vendor value enters a spec or a caller (ADR-0017 §7).
 _SEQUENTIAL = "sequential"
+
+#: The other execution-mode word the adapter names; the factory maps it by name too.
+_PARALLEL = "parallel"
 
 #: The thread counts ADR-0017 §7 pins: one intra-op and one inter-op thread per session.
 _INTRA_OP_THREADS = 1
@@ -60,6 +63,9 @@ _INTER_OP_THREADS = 1
 #: The provider order ADR-0017 §7 pins per device.
 _CUDA_PROVIDERS = ("CUDAExecutionProvider", "CPUExecutionProvider")
 _CPU_PROVIDERS = ("CPUExecutionProvider",)
+
+#: The refusal a host without the optional extra gets; the fix is the one fact it names.
+_VENDOR_MISSING = "the inference runtime onnxruntime is not installed for this worker"
 
 #: The most faces one image may report.
 #: shortcut: a fixed decode bound until the config channel carries a cap, raise it there.
@@ -186,6 +192,7 @@ class OnnxInferenceEngine:
 
         """
         self.device = device
+        self.requested_providers = providers_for(device)
         self.model_keys = ModelKeys(detection="", recognition="")
         self._session_factory = session_factory
         self._max_faces = max_faces
@@ -226,7 +233,12 @@ class OnnxInferenceEngine:
         loop = asyncio.get_running_loop()
         factory = self._session_factory
         if factory is None:
-            factory = await loop.run_in_executor(self._executor, _vendor_factory)
+            try:
+                factory = await loop.run_in_executor(self._executor, _vendor_factory)
+            except ImportError as error:
+                # A host without the optional extra is a load failure like any other
+                # (ADR-0015, ADR-0016), so it stays inside the port's taxonomy.
+                raise ModelLoadFailed(_VENDOR_MISSING) from error
         sessions: dict[FaceModelRole, Session] = {}
         try:
             for role in REQUIRED_ROLES:
@@ -237,7 +249,7 @@ class OnnxInferenceEngine:
                     functools.partial(
                         factory,
                         path,
-                        providers=self._providers(),
+                        providers=self.requested_providers,
                         execution_mode=_SEQUENTIAL,
                         intra_op_num_threads=_INTRA_OP_THREADS,
                         inter_op_num_threads=_INTER_OP_THREADS,
@@ -379,15 +391,6 @@ class OnnxInferenceEngine:
             self._vectors = vectors
         return FaceEmbedding(vector=vectors[index], space_key=model_set.space_key)
 
-    def _providers(self) -> tuple[str, ...]:
-        """Return the provider order the bound device owes.
-
-        Returns:
-            CUDA first with a CPU fallback, or the CPU alone.
-
-        """
-        return _CUDA_PROVIDERS if self.device is Device.cuda else _CPU_PROVIDERS
-
     def _require_loaded(self) -> ModelSet:
         """Return the loaded set, refusing work on an engine that cannot serve it.
 
@@ -402,6 +405,43 @@ class OnnxInferenceEngine:
             message = "the onnxruntime engine is not loaded, or it is already closed"
             raise RuntimeError(message)
         return self._model_set
+
+
+def providers_for(device: Device) -> tuple[str, ...]:
+    """Return the execution-provider order ADR-0017 §7 pins for a device.
+
+    Args:
+        device: The device the engine runs on.
+
+    Returns:
+        CUDA first with a CPU fallback on an accelerator, or the CPU alone.
+
+    """
+    return _CUDA_PROVIDERS if device is Device.cuda else _CPU_PROVIDERS
+
+
+def _execution_mode(execution_mode: str) -> str:
+    """Return the adapter's execution-mode word, refusing one it does not name.
+
+    ADR-0017 §7 pins single-threading, so an unknown word is refused instead of
+    silently falling through to ``ORT_PARALLEL``.
+
+    Args:
+        execution_mode: The adapter's own word for the execution mode.
+
+    Returns:
+        The unchanged word: ``"sequential"`` or ``"parallel"``.
+
+    Raises:
+        ValueError: When the word is neither of the two the adapter names.
+
+    """
+    if execution_mode not in (_SEQUENTIAL, _PARALLEL):
+        message = (
+            f"unknown execution mode {execution_mode!r}: expected {_SEQUENTIAL!r} or {_PARALLEL!r}"
+        )
+        raise ValueError(message)
+    return execution_mode
 
 
 def _vendor_factory() -> SessionFactory:
@@ -425,10 +465,8 @@ def _vendor_factory() -> SessionFactory:
         inter_op_num_threads: int,
     ) -> Session:
         options = runtime.SessionOptions()
-        options.execution_mode = (
-            runtime.ExecutionMode.ORT_SEQUENTIAL
-            if execution_mode == _SEQUENTIAL
-            else runtime.ExecutionMode.ORT_PARALLEL
+        options.execution_mode = getattr(
+            runtime.ExecutionMode, f"ORT_{_execution_mode(execution_mode).upper()}"
         )
         options.intra_op_num_threads = intra_op_num_threads
         options.inter_op_num_threads = inter_op_num_threads
