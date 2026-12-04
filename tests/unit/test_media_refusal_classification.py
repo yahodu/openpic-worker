@@ -35,9 +35,11 @@ Scope note, so this module is not re-scoped by accident: ADR-0016 D6's live arm 
 pinned unchanged — an **in-cap** HEIC is `unsupported_format` with the exact
 reason below. This module reads that sentence as scoped to a payload the caps
 admit, because ADR-0018 D3/D4 (the later record) classify a payload over the byte
-cap as `corrupt_image` whatever container it is. A literal reading of D6 forbids
-the over-cap arm; the GREEN that lands this behaviour owes ADR-0016 a dated
-amendment. This module mints no record: the card carries `Consumes: none`.
+cap as `corrupt_image` whatever allow-listed container it sniffs as; an
+unrecognised magic is `unsupported_format` whatever its size (see defect 1). A
+literal reading of D6 forbids the over-cap arm; the GREEN that lands this
+behaviour owes ADR-0016 a dated amendment. This module mints no record: the card
+carries `Consumes: none`.
 
 The landed allow-list, WebP and TIFF/AVIF specs are not edited or duplicated
 here; this module only adds the arms those specs do not own.

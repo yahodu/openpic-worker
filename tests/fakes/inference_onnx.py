@@ -393,6 +393,19 @@ class RecordingSessionFactory:
         self.sessions[model_key] = session
         return session
 
+    def fail(self, error: BaseException) -> None:
+        """Make every later session build raise the given failure.
+
+        A reload spec needs a factory that succeeds once and fails afterwards: that is
+        the shape of a promoted pack whose artifact cannot be built, and the only way
+        to observe what the engine does with the sessions it was already serving.
+
+        Args:
+            error: The failure every later call raises, unchanged.
+
+        """
+        self._failure = error
+
     def _build(
         self,
         *,
