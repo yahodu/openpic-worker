@@ -16,7 +16,6 @@ session factory is a seam and the vendor is reached only when a real load runs.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import functools
 import importlib
 import math
@@ -48,6 +47,7 @@ if TYPE_CHECKING:
     from openpic_worker.contracts.inference import FaceDetection
     from openpic_worker.inference.model_cache import ModelCache
     from openpic_worker.inference.registry import ModelSet
+    from openpic_worker.logging.port import Logger
 
 __all__ = ["OnnxInferenceEngine", "providers_for"]
 
@@ -68,6 +68,9 @@ _CPU_PROVIDERS = ("CPUExecutionProvider",)
 
 #: The refusal a host without the optional extra gets; the fix is the one fact it names.
 _VENDOR_MISSING = "the inference runtime onnxruntime is not installed for this worker"
+
+#: The event one replaced session's failed release is reported under (ADR-0025).
+_RELEASE_FAILED_EVENT = "inference.session.release_failed"
 
 #: The most faces one image may report.
 #: shortcut: a fixed decode bound until the config channel carries a cap, raise it there.
@@ -184,13 +187,16 @@ class OnnxInferenceEngine:
         device: Device,
         session_factory: SessionFactory | None = None,
         max_faces: int = DEFAULT_MAX_FACES,
+        logger: Logger | None = None,
     ) -> None:
-        """Bind the device, the session seam and the decode bound; build the executor.
+        """Bind the device, the session seam, the decode bound and the logger; build the executor.
 
         Args:
             device: The device the host selected for this process.
             session_factory: The session seam; the vendor runtime is used when omitted.
             max_faces: The most faces one image may report.
+            logger: The port a failed release is warned on; ``None`` keeps the engine
+                silent (ADR-0025).
 
         """
         self.device = device
@@ -198,6 +204,7 @@ class OnnxInferenceEngine:
         self.model_keys = ModelKeys(detection="", recognition="")
         self._session_factory = session_factory
         self._max_faces = max_faces
+        self._logger = logger
         self._executor = ThreadPoolExecutor(max_workers=1)
         self._sessions: dict[FaceModelRole, Session] = {}
         self._profiles: dict[FaceModelRole, DetectionProfile | CropProfile] = {}
@@ -264,7 +271,7 @@ class OnnxInferenceEngine:
                 session.close()
             message = f"the model set for space {model_set.space_key!r} could not be loaded"
             raise ModelLoadFailed(message) from error
-        replaced = tuple(self._sessions.values())
+        replaced = tuple(self._sessions.items())
         self._profiles = dict(profiles)
         self._sessions = sessions
         self._model_set = model_set
@@ -276,22 +283,34 @@ class OnnxInferenceEngine:
         if replaced:
             await loop.run_in_executor(self._executor, functools.partial(self._release, replaced))
 
-    def _release(self, replaced: Sequence[Session]) -> None:
+    def _release(self, replaced: Sequence[tuple[FaceModelRole, Session]]) -> None:
         """Release every session the load replaced, one failure not stopping the rest.
 
         The promoted set is already installed when this runs, so a retired session whose
         vendor release raises is a degraded release, never a failed load: the promotion
-        stands, the engine keeps serving it and the failed session is the only leak.
+        stands, the engine keeps serving it and the failed session is the only leak. The
+        leak is named on one ``warn`` per failed close, carrying the role and the
+        failure's type only — never the vendor's text, which may hold the model path
+        (ADR-0025, conventions §6.5).
 
         Args:
-            replaced: The sessions this load replaced, in the order they were built.
+            replaced: The role and session of every session this load replaced, in the
+                order they were built.
 
         """
-        for session in replaced:
+        for role, session in replaced:
             # Best effort (ADR-0015): the promoted set already serves, so nothing here
             # may fail the load.
-            with contextlib.suppress(Exception):
+            try:
                 session.close()
+            except Exception as error:
+                if self._logger is not None:
+                    self._logger.log(
+                        "warn",
+                        _RELEASE_FAILED_EVENT,
+                        role=role.value,
+                        err={"type": type(error).__name__},
+                    )
 
     def detect(self, image: bytes) -> tuple[FaceDetection, ...]:
         """Return the faces one image holds, letterboxed and decoded in source pixels.
