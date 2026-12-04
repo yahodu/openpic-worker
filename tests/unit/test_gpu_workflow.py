@@ -118,8 +118,10 @@ _KEY_VALUE = re.compile(
     r"""^(?P<quote>["']?)(?P<key>[\w.-]+)(?P=quote)[ \t]*:[ \t]*(?P<value>.*)$"""
 )
 
-#: The block-scalar indicators a ``run:`` body may open with.
-_RUN_BLOCK_SCALARS = frozenset({"|", "|-", ">", ">-"})
+#: A block-scalar header: ``|`` or ``>``, then an optional chomping indicator and an
+#: optional indentation indicator, in either order. YAML states the grammar, not a list,
+#: so ``|2``, ``|+2``, ``>2-`` and ``|9`` all open the body.
+_BLOCK_SCALAR_HEADER = re.compile(r"[|>][+-]?[1-9]?[+-]?")
 
 #: A heredoc opener in a shell script: the tag alone, never a variable.
 _HEREDOC_OPEN = re.compile(r"<<'(?P<tag>[A-Za-z_][A-Za-z0-9_]*)'")
@@ -200,10 +202,28 @@ class _StepReader:
         self._read_body(content, indent)
 
     def _open_block(self, content: str, indent: int) -> None:
-        """Start reading a ``steps:`` block."""
-        if content == "steps:":
-            self.block = indent
-            self.item = None
+        """Start reading a ``steps:`` block, however its key is spelled.
+
+        A key is the same key quoted or padded, so the block opens on the normalised
+        name rather than on one spelling of the line.
+
+        Raises:
+            WorkflowShapeError: When the ``steps:`` key carries an inline value. A
+                line reader cannot see the steps of a flow sequence, so the file would
+                read as zero steps and every spec over them would judge nothing.
+
+        """
+        pair = _key_value(content)
+        if pair is None or pair[0] != "steps":
+            return
+        if pair[1] and not pair[1].startswith("#"):
+            message = (
+                f"line {self.number}: `steps:` carries the inline value {pair[1]!r}, "
+                "which a line reader cannot read as a block of steps"
+            )
+            raise WorkflowShapeError(message)
+        self.block = indent
+        self.item = None
 
     def _open_step(self, line: str, indent: int) -> bool:
         """Open a step for any list item at the block's list indentation.
@@ -287,9 +307,11 @@ class _StepReader:
         """Start collecting a ``run:`` body, inline or as a block scalar.
 
         Raises:
-            WorkflowShapeError: When the step already declared a ``run:`` key. The
-                first body is the shell the specs judge, and a later key would
-                replace it silently.
+            WorkflowShapeError: When the step already declared a ``run:`` key, or when
+                the value is header-shaped without being a header YAML allows. The
+                first body is the shell the specs judge, and a later key would replace
+                it silently; a header the reader cannot read would leave the real shell
+                unread, so it is reported rather than taken for the shell text.
 
         """
         if self.run_seen:
@@ -299,8 +321,16 @@ class _StepReader:
             )
             raise WorkflowShapeError(message)
         self.run_seen = True
-        if value in _RUN_BLOCK_SCALARS:
+        if _BLOCK_SCALAR_HEADER.fullmatch(value) is not None:
             self.floor = indent
+        elif value.startswith(("|", ">")):
+            message = (
+                f"line {self.number}: `run: {value}` is not a block-scalar header YAML "
+                "allows — `|` or `>`, then an optional chomping indicator and an optional "
+                "indentation indicator, in either order — so the body it opens cannot be "
+                "read and is never run as the shell"
+            )
+            raise WorkflowShapeError(message)
         else:
             self.body = [value]
 
@@ -333,6 +363,9 @@ def _read(repo_root: Path, relative: Path) -> str:
 def _block(text: str, key: str) -> list[str]:
     """Return one column-0 block's lines, dedented, without the key line itself.
 
+    The key is matched through the same normalisation every other key uses, so a
+    quoted key, a padded colon and a trailing comment all open the block they name.
+
     Args:
         text: The document to read.
         key: The block's key, as written at column 0.
@@ -341,9 +374,28 @@ def _block(text: str, key: str) -> list[str]:
         The block's lines with their common indentation removed, or an empty list when
         the document declares no such block.
 
+    Raises:
+        WorkflowShapeError: When the key carries an inline value. A line reader cannot
+            read a flow mapping or sequence as a block, so the entries would silently
+            read as none.
+
     """
     lines = text.splitlines()
-    start = next((index for index, line in enumerate(lines) if line.rstrip() == f"{key}:"), None)
+    start: int | None = None
+    for index, line in enumerate(lines):
+        if line.startswith(" "):
+            continue
+        pair = _key_value(line.strip())
+        if pair is None or pair[0] != key:
+            continue
+        if pair[1] and not pair[1].startswith("#"):
+            message = (
+                f"line {index + 1}: `{key}:` carries the inline value {pair[1]!r}, which a "
+                "line reader cannot read as a block"
+            )
+            raise WorkflowShapeError(message)
+        start = index
+        break
     if start is None:
         return []
     body: list[str] = []
