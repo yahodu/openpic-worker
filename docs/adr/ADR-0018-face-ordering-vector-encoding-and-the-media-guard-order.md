@@ -147,6 +147,27 @@ a violation reddens one file instead of the shared guard module.
 - **Reversal:** supersede this record with a new one that states the replacement
   rule; do not edit it.
 
+### Amendment 2026-12-04 — the unstrippable-container bullet above is history
+
+The bullet above states the tree before `49bde82` (OP-169 F1, PR #238). Since
+that squash, `decode_image` refuses an allow-listed TIFF, AVIF, HEIC or HEIF as
+`unsupported_format` (`src/openpic_worker/media/decode.py:173-174`), before
+`enforce_limits`, the strip and the decode, so those bytes never reach the
+engine; `strip_exif` (`src/openpic_worker/media/guards.py:200`) covers JPEG and
+PNG only. `sniff_magic` (`guards.py:144`) still allow-lists all seven containers,
+so the refusal is a code-level answer, not a narrowed allow-list.
+
+Two facts from that commit stay true as history. An allow-listed WebP was still
+uncovered: it was decoded with its Exif intact and handed to the engine, a leak
+pinned as TEST `t_95fdf65b` → GREEN `t_7075446b`. The TIFF and AVIF arm of the
+refusal was **transient**: decision card `t_bfb598e5` chose byte-level strips for
+WebP, TIFF and AVIF, so only HEIC/HEIF keep the refusal — the outcome `ADR-0016`
+D6 already records. That posture is recorded as `ADR-0020 (t_0cfefc90)`, whose
+number named a reservation and not a file when this amendment was written.
+
+This amendment records the landed fact only. It decides no format-support
+posture and pre-empts no record: D1–D9 above stand unchanged.
+
 ## Alternatives
 
 ### Read the ordering from the detector's own output
