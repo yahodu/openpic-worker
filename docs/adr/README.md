@@ -26,10 +26,10 @@ here, landing in the same pull request as the record.
 | `ADR-0015` | The face engine loads once per process and batches one call per image | Accepted | 2026-12-04 |
 | `ADR-0016` | The onnxruntime runtime is an optional extra and a CUDA image build | Accepted | 2026-12-04 |
 | `ADR-0017` | Model preprocessing is selected by role and registry source | Accepted | 2026-12-04 |
+| `ADR-0018` | The face stage orders by geometry, encodes the vector as BSON subtype 9, and batches one embedding call per image at the pipeline seam | Accepted | 2026-12-04 |
 
 **Next free: 0019** — informational only. Never derive a number from this cell;
-see *Allocation* below. (`0018` is in flight on the OP-169 lane, so the cell
-moves past it.)
+see *Allocation* below.
 
 ## Reserved numbers
 
