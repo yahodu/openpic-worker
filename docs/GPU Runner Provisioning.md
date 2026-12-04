@@ -37,15 +37,25 @@ human can start would hold every pull request open forever, and conventions
 | Item | Requirement |
 | ---- | ----------- |
 | GPU + driver | A CUDA device whose driver makes `nvidia-smi` exit 0; the preflight runs `nvidia-smi --query-gpu=name,driver_version --format=csv,noheader`. |
-| CUDA | 12.x, the major the 1.32 wheel is built against. |
-| cuDNN | The major `onnxruntime-gpu` 1.32 is built against. |
+| CUDA | 13.x. The 1.32.0 wheel is a CUDA 13.0 build: `onnxruntime/capi/build_and_package_info.py` reports `cuda_version = '13.0'`, and `libonnxruntime_providers_cuda.so` NEEDs `libcudart.so.13`, `libcublas.so.13` and `libcublasLt.so.13`. |
+| cuDNN | 9.x. The CUDA provider dlopens cuDNN instead of linking it, and its own version gates name 9.13–9.25, so the wheel runs against the cuDNN 9 series. |
 
-Neither pair was measured on this host — it has no GPU — so read the wheel's
-release notes before bumping `onnxruntime-gpu` in `pyproject.toml`, and move the
-host with it. The CUDA/cuDNN pair must match the wheel, not the other way round:
-a wheel built for one CUDA major cannot load its CUDA provider on a host with
-another and serves from the CPU instead, which looks like a slow worker rather
-than a broken install.
+The pair has not been exercised on a GPU host — this repository's host has no
+device — so read the wheel's release notes before bumping `onnxruntime-gpu` in
+`pyproject.toml`, and move the host with it. The CUDA/cuDNN pair must match the
+wheel, not the other way round: a wheel built for one CUDA major cannot load its
+CUDA provider on a host with another and serves from the CPU instead, which looks
+like a slow worker rather than a broken install.
+
+**The preflight's provider check does not prove the CUDA libraries load.** The
+CUDA build advertises `CUDAExecutionProvider` even where its CUDA runtime is
+absent: on this CPU-only host the GPU image reports
+`['TensorrtExecutionProvider', 'CUDAExecutionProvider', 'CPUExecutionProvider']`
+while `ldd libonnxruntime_providers_cuda.so` reports `libcudart.so.13 => not
+found`. A host with the wrong CUDA or cuDNN major therefore passes the preflight
+and falls back to CPU at session creation, with one warning in the log. Read the
+first dispatch's log for that warning — it is the only real check this lane has
+until the engine asserts its session's providers.
 
 Python needs no provisioning: `astral-sh/setup-uv` installs 3.12 and `uv sync`
 builds the environment.
@@ -111,6 +121,10 @@ it, because the file it would pin is not distributed here.
 gh workflow run gpu.yml --ref main
 gh run watch "$(gh run list --workflow gpu.yml --limit 1 --json databaseId -q '.[0].databaseId')"
 ```
+
+Dispatch `--ref main` and nothing else: `workflow_dispatch` executes the
+workflow file from the ref it is given, so another ref would hand the GPU host
+an unmerged branch's code on a runner that belongs to the owner.
 
 The run is green only when the preflight passes, `pytest -m gpu` runs, and the
 junit assertion reports `tests=8 skipped=0`: the seven
