@@ -79,6 +79,10 @@ class InferencePort(Protocol):
         Returns:
             One detection per face; an empty image holds none.
 
+        Raises:
+            InferenceContractError: When the engine answers something the port forbids,
+                such as a result that is not the profile's declared layout (ADR-0024).
+
         """
         ...
 
@@ -91,6 +95,11 @@ class InferencePort(Protocol):
 
         Returns:
             The vector, of the loaded set's width and naming its space.
+
+        Raises:
+            InferenceContractError: When the engine answers something the port forbids,
+                such as a degenerate recognition row or a face this image's ``detect``
+                did not return (ADR-0024).
 
         """
         ...

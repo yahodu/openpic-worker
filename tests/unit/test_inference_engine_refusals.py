@@ -125,7 +125,7 @@ class EngineHarness:
 def _anchor(column: int, row: int, score: float, *, size: float = 0.4) -> DetectionBox:
     """Return one synthetic anchor on the first feature level.
 
-    ``size`` is in stride units: 0.4 of the level's 8 px stride is a 6.4 px box, so two
+    ``size`` is in stride units: 0.4 of the level's 8 px stride is a 3.2 px box, so two
     anchors on neighbouring cells do not overlap and NMS keeps both.
 
     Args:

@@ -281,6 +281,11 @@ class OnnxInferenceEngine:
         Returns:
             One detection per face; an empty answer for an image with no face.
 
+        Raises:
+            MediaRefused: When the bytes do not decode to an image the engine can read.
+            InferenceContractError: When the detector's result is not the three groups
+                of ``len(profile.strides)`` arrays the profile declares (ADR-0024).
+
         """
         self._require_loaded()
         return self._executor.submit(self._detect, image).result()
@@ -298,6 +303,11 @@ class OnnxInferenceEngine:
 
         Returns:
             The vector, of the loaded set's width and naming its space.
+
+        Raises:
+            InferenceContractError: When the face did not come from this image's
+                ``detect`` call, or its recognition row is zero or non-finite (ADR-0024).
+            ModelLoadFailed: When the recognition result carries no vector at all.
 
         """
         self._require_loaded()
