@@ -154,7 +154,7 @@ logger = Logger(
 )
 OnnxInferenceEngine(device=Device.cpu, session_factory=ProbedSessionFactory())
 build_engine(
-    load_settings({**environment, "INFERENCE_BACKEND": "fake", "COMPUTE_PROVIDER": "cpu"}),
+    load_settings({**environment, "INFERENCE_BACKEND": "fake"}),
     logger=logger,
     probe=ProbedDevice(),
 )
