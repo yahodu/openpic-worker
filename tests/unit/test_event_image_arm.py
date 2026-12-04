@@ -48,8 +48,10 @@ import asyncio
 from typing import TYPE_CHECKING
 
 import pytest
+from fakes.mongo_store import touched_paths
 from fixtures.event_image_arm import (
     ARM_INSTANT,
+    LEASE_MINUTES,
     MAX_ATTEMPTS,
     RETRY_BASE_DELAY_MS,
     ArmHarness,
@@ -121,6 +123,12 @@ HIGHER_CAP = 4
 #: The batch size the one-line-per-item row asserts on.
 BATCH_SIZE = 50
 
+#: The collection whose write log is the closed write surface (conventions §1.2).
+EVENT_IMAGES = "event_images"
+
+#: A count already on the row, so "wrote zero" and "wrote nothing" differ.
+STALE_FACE_COUNT = 3
+
 
 async def _run(harness: ArmHarness) -> ItemOutcome | None:
     """Run the arm once over the harness's envelope and wiring.
@@ -190,6 +198,44 @@ class TestTheStageOrder:
         assert harness.faces() == ()
 
 
+class TestTheLeaseSupervision:
+    """F3 — the arm supervises the lease for the whole item and cleans the guard up."""
+
+    async def test_the_lease_cadence_wait_is_requested_for_a_normal_item(
+        self, tmp_path: Path, worker_environment: dict[str, str]
+    ) -> None:
+        """The guard awaits a third of the configured window on the injected clock."""
+        harness = arm_harness(spool_dir=tmp_path, environ=worker_environment)
+        harness.transport.answer(answer(applied=1))
+
+        await _run(harness)
+
+        assert harness.clock.entered.is_set(), (
+            "the renewal guard must park on the lease cadence while the item runs; the "
+            f"clock recorded the delays {harness.clock.sleeps}"
+        )
+        assert LEASE_MINUTES * 60 / 3 in harness.clock.sleeps, (
+            "the renewal cadence is ``leaseMinutes / 3`` awaited on the injected clock; "
+            f"the clock recorded the delays {harness.clock.sleeps}"
+        )
+
+    async def test_the_arm_leaves_no_supervised_task_behind(
+        self, tmp_path: Path, worker_environment: dict[str, str]
+    ) -> None:
+        """When the item ends, the parked renewal task is cancelled and awaited."""
+        harness = arm_harness(spool_dir=tmp_path, environ=worker_environment)
+        harness.transport.answer(answer(applied=1))
+
+        await _run(harness)
+
+        leftover = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+        assert leftover == [], (
+            "the arm cancels and awaits its supervised task before returning, so a "
+            f"finished item leaks no renewal; {len(leftover)} task(s) survived: "
+            f"{[task.get_name() for task in leftover]}"
+        )
+
+
 class TestTheZeroFaceOutcome:
     """U5 — zero faces is a done item with a count of zero, written not omitted."""
 
@@ -197,14 +243,23 @@ class TestTheZeroFaceOutcome:
         self, tmp_path: Path, worker_environment: dict[str, str]
     ) -> None:
         """No face row, a stored ``faceCount`` of 0, and a ``done`` item carrying 0."""
-        harness = arm_harness(spool_dir=tmp_path, environ=worker_environment, faces=0)
+        harness = arm_harness(
+            spool_dir=tmp_path,
+            environ=worker_environment,
+            faces=0,
+            item_overrides={"faceCount": STALE_FACE_COUNT},
+        )
         harness.transport.answer(answer(applied=1))
 
         outcome = await _run(harness)
 
         assert harness.faces() == (), "an image with no face produces no imageFaces row"
+        assert (EVENT_IMAGES, "faceCount") in touched_paths(harness.store), (
+            "zero is a measured result, so the run writes ``faceCount`` explicitly; the "
+            f"write log was {sorted(touched_paths(harness.store))}"
+        )
         assert harness.stored_item()["faceCount"] == 0, (
-            "zero is a measured result: the count is written as 0, never omitted; got "
+            "a count already on the row must be replaced by the measured zero; got "
             f"{harness.stored_item().get('faceCount')!r}"
         )
         item = _item(harness)
@@ -231,7 +286,9 @@ class TestTheSkippedItem:
     ) -> None:
         """No inference, no face rows, no face count, one ``skipped`` outcome."""
         harness = arm_harness(
-            spool_dir=tmp_path, environ=worker_environment, item_overrides=overrides
+            spool_dir=tmp_path,
+            environ=worker_environment,
+            item_overrides={**overrides, "faceCount": STALE_FACE_COUNT},
         )
         harness.transport.answer(answer(applied=1))
 
@@ -239,8 +296,13 @@ class TestTheSkippedItem:
 
         assert harness.engine.detects == 0, "an image the organizer hid spends no inference"
         assert harness.faces() == ()
-        assert harness.stored_item()["faceCount"] == 0, (
-            f"a skipped image's count is left alone; got {harness.stored_item().get('faceCount')!r}"
+        assert (EVENT_IMAGES, "faceCount") not in touched_paths(harness.store), (
+            "a skipped image writes no count at all; the write log was "
+            f"{sorted(touched_paths(harness.store))}"
+        )
+        assert harness.stored_item()["faceCount"] == STALE_FACE_COUNT, (
+            "a skipped image leaves its count untouched; got "
+            f"{harness.stored_item().get('faceCount')!r}"
         )
         item = _item(harness)
         assert item["outcome"] == ReportOutcome.skipped.value, (
@@ -377,6 +439,12 @@ class TestTheRetryBudget:
             f"one debug line per retry, never one per attempt; got {len(scheduled)} lines"
         )
         assert all(record.level == "debug" for record in scheduled)
+        info_events = [record.event for record in harness.sink.records if record.level == "info"]
+        assert set(info_events) == {CLAIMED_EVENT, FLUSHED_EVENT}, (
+            "a retry path adds no info line: an info line is a lifecycle fact, so the run "
+            "emits one claim and one flush and no ``pipeline.image.done`` for a queued "
+            f"item; the retry run emitted {sorted(set(info_events))}"
+        )
         item = _item(harness)
         error = item["error"]
         assert isinstance(error, dict)
