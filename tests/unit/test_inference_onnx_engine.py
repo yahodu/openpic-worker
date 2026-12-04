@@ -1,0 +1,1389 @@
+"""ADR-0017 U7-U14 — the engine: four sessions, one executor, one run per role per image.
+
+Contract: ADR-0017 §2 (the profile is selected per role before a session exists), §6 (one
+``session.run`` per role per image, the crops of one image in one call, and one
+single-thread executor built with the engine), §7 (``ORT_SEQUENTIAL``, one intra-op and one
+inter-op thread, and the provider order per device) and §8 (``onnxruntime`` is imported
+inside ``load``, never at module scope). ADR-0015 pins the port surface, so this is the
+adapter that satisfies it.
+
+The session is injected (``session_factory``), so the merge gate never imports the vendor
+runtime (ADR-0016) and every claim above is measurable through the double in
+``fakes/inference_onnx.py``: the options it was called with, the order the four sessions
+were built in, the shape of each blob and the thread that ran it.
+
+The frames and the synthetic detector result are built by the spec, so no ONNX file and no
+model cache are needed; G1 remains the real-artifact measurement.
+
+Two findings of the PR #235 review are pinned here: ``load`` built its four sessions
+inline on the event loop (H1), and ``close`` released a session before it joined the one
+executor (M3). The same double measures both — the factory records the thread it ran on
+and can hold one build, or one ``run``, on an event.
+
+Two findings of the PR #261 review are pinned here too: a successful reload dropped the
+four sessions it replaced without closing any of them (F1), and the vendor factory's own
+resolution ran off the loop with no spec observing it (F2). ``RecordingSessionFactory``
+therefore also counts the closes of the sessions it built and can be told to fail after a
+first successful load, which is what separates the two halves of a reload.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import math
+import os
+import struct
+import subprocess
+import sys
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, cast
+
+import numpy as np
+import pytest
+from factories.inference import PROMOTED_SUFFIX, SPACE_B
+from fakes.inference_engine import CountingDownloader
+from fakes.inference_onnx import (
+    INPUT_NAME,
+    RUN_EXITED,
+    SESSION_CLOSED,
+    DetectionBox,
+    GatedSessionFactory,
+    RecordingSessionFactory,
+    RunGate,
+    SessionPlan,
+    scrfd_outputs,
+)
+from fixtures.inference_contract import build_model_set, solid_image_png
+from openpic_worker.adapters.inference.onnx import OnnxInferenceEngine
+from openpic_worker.contracts.inference import Device
+from openpic_worker.contracts.work_items import FaceModelRole, ModelKeys
+from openpic_worker.inference.model_cache import ModelCache
+from openpic_worker.ports.inference import ModelLoadFailed
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from openpic_worker.inference.registry import ModelSet
+
+pytestmark = pytest.mark.unit
+
+#: The detector layout the synthetic result is built with: the shipped model's three
+#: feature levels and its two anchors per cell (the profiles spec pins the citation).
+DETECTION_STRIDES = (8, 16, 32)
+DETECTION_ANCHORS = 2
+
+#: The nine output names a SCRFD detector declares: scores, then distances, then keypoints.
+DETECTION_OUTPUT_NAMES = tuple(f"det_{index}" for index in range(9))
+
+#: The provider order ADR-0017 §7 pins per device.
+PROVIDERS_FOR = {
+    Device.cuda: ("CUDAExecutionProvider", "CPUExecutionProvider"),
+    Device.cpu: ("CPUExecutionProvider",),
+}
+
+#: The model-set attributes naming each role's key, in the order ``load`` builds sessions.
+SESSION_KEYS = (
+    "detection_key",
+    "landmark_key",
+    "attribute_key",
+    "recognition_key",
+)
+
+#: The token the adapter pins for ``ORT_SEQUENTIAL``. It is a word rather than the vendor's
+#: constant so the spec never imports the runtime; the real factory maps one to the other.
+SEQUENTIAL = "sequential"
+
+#: A face cap far above every synthetic face count, so only the cap spec measures one.
+UNCAPPED = 128
+
+#: The face cap the cap spec would enforce, below the number of boxes that spec feeds.
+#: Kept as one value so a reader sees it is not the engine's own default.
+CAPPED_FACES = 2
+
+#: The width the promoted set declares: its own, so a vector the engine serves names the
+#: set that produced it (schema §17.2, ``dimensions``).
+PROMOTED_DIMENSIONS = 768
+
+#: The side of every synthetic frame: the detector profile's own input side, so a decoded
+#: box is already in source pixels (the profiles spec pins that size).
+IMAGE_SIDE = 640
+
+#: How close to one an L2 norm must be, loose enough for a float32 round trip.
+NORM_TOLERANCE = 1e-5
+
+#: How close a vector component must be to the normalised synthetic row.
+VECTOR_TOLERANCE = 1e-5
+
+#: The probe's timeout, in seconds: a fresh interpreter imports the package and prints.
+PROBE_TIMEOUT_SECONDS = 60
+
+#: How long one scripted session build blocks its thread. A real session init is
+#: seconds; four builds only have to outlast the tick period of the measuring task.
+SESSION_BUILD_SECONDS = 0.05
+
+#: The tick period of the independent coroutine that measures the loop during a load.
+TICK_INTERVAL_SECONDS = 0.01
+
+#: The fewest ticks that must complete while load builds four 50 ms sessions. A
+#: blocked loop completes at most a handful, one per cache fetch; a free one completes
+#: nearly twenty.
+MINIMUM_TICKS_DURING_THE_BUILD = 5
+
+#: The bound on one spec thread. The spec releases the gate itself, so this only fires
+#: when the fake or the implementation deadlocks.
+THREAD_JOIN_SECONDS = 10.0
+
+#: The bound on the wait for a session close that must not happen at all. The current
+#: ordering reaches the session within microseconds of the thread starting; the bound
+#: only removes the race, so the spec never waits for a clock to say "not yet".
+CLOSE_ORDER_WINDOW_SECONDS = 2.0
+
+#: The mark the closing thread appends once ``close`` returns, completing the order.
+CLOSE_RETURNED = "close returned"
+
+#: The probe that imports every module on the adapter's import path and reports whether
+#: the vendor module loaded.
+PROBE_IMPORT = """
+import json
+import sys
+
+import openpic_worker.adapters.inference.onnx
+import openpic_worker.adapters.inference.preprocess
+import openpic_worker.adapters.inference.profiles
+
+print(
+    json.dumps(
+        sorted(
+            name
+            for name in sys.modules
+            if name == "onnxruntime" or name.startswith("onnxruntime.")
+        )
+    )
+)
+"""
+
+#: The probe that constructs the real adapter with an injected factory and builds the fake
+#: engine through the factory, then reports whether the vendor module loaded.
+PROBE_FACTORY = """
+import json
+import sys
+
+from openpic_worker.adapters.inference.get_engine import build_engine
+from openpic_worker.adapters.inference.onnx import OnnxInferenceEngine
+from openpic_worker.config.settings import load_settings
+from openpic_worker.contracts.inference import Device
+from openpic_worker.logging.memory_sink import MemorySink
+from openpic_worker.logging.port import Logger
+
+
+class ProbedDevice:
+    def available_devices(self):
+        return frozenset({Device.cpu})
+
+
+class ProbedSessionFactory:
+    def __call__(self, path, **options):
+        raise AssertionError("the probe never loads a model")
+
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    environment = json.load(handle)
+
+logger = Logger(
+    MemorySink(),
+    level="trace",
+    context={"traceId": "0" * 32, "workerId": "probe"},
+)
+OnnxInferenceEngine(device=Device.cpu, session_factory=ProbedSessionFactory())
+build_engine(
+    load_settings({**environment, "INFERENCE_BACKEND": "fake"}),
+    logger=logger,
+    probe=ProbedDevice(),
+)
+
+print(
+    json.dumps(
+        sorted(
+            name
+            for name in sys.modules
+            if name == "onnxruntime" or name.startswith("onnxruntime.")
+        )
+    )
+)
+"""
+
+
+@dataclass(frozen=True)
+class EngineHarness:
+    """The engine under test, with every seam it was built from."""
+
+    engine: OnnxInferenceEngine
+    factory: RecordingSessionFactory
+    model_set: ModelSet
+    cache: ModelCache
+    downloader: CountingDownloader
+
+
+@dataclass(frozen=True)
+class CloseHandshake:
+    """The record of one close that arrived while a detection was inside ``run``."""
+
+    events: tuple[str, ...]
+    closed_under_the_run: bool
+    failures: tuple[BaseException, ...]
+    unfinished: tuple[str, ...]
+
+
+def _box(column: int, row: int, score: float, *, size: float = 10.0) -> DetectionBox:
+    """Return one synthetic anchor on the first feature level.
+
+    Args:
+        column: The grid column the anchor sits on.
+        row: The grid row the anchor sits on.
+        score: The probability the detector reports for it.
+        size: The box's half-extent in stride units.
+
+    Returns:
+        The synthetic anchor.
+
+    """
+    return DetectionBox(level=0, cell=(column, row), distance=(0.0, 0.0, size, size), score=score)
+
+
+def _detection_script(
+    boxes: Sequence[DetectionBox],
+) -> Callable[[np.ndarray], Sequence[np.ndarray]]:
+    """Return the detector script that answers one blob with the bound anchors.
+
+    Args:
+        boxes: The anchors the synthetic result carries.
+
+    Returns:
+        The script, which sizes the grid from the blob it is fed.
+
+    """
+
+    def script(blob: np.ndarray) -> Sequence[np.ndarray]:
+        return scrfd_outputs(
+            input_height=int(blob.shape[2]),
+            input_width=int(blob.shape[3]),
+            strides=DETECTION_STRIDES,
+            anchors_per_cell=DETECTION_ANCHORS,
+            boxes=boxes,
+        )
+
+    return script
+
+
+def _recognition_script(model_set: ModelSet) -> Callable[[np.ndarray], Sequence[np.ndarray]]:
+    """Return the recognition script: one distinguishable row per face in the batch.
+
+    Args:
+        model_set: The set whose width the rows carry.
+
+    Returns:
+        The script.
+
+    """
+
+    def script(blob: np.ndarray) -> Sequence[np.ndarray]:
+        base = np.arange(model_set.dimensions, dtype=np.float32)
+        rows = np.stack([base + np.float32(index) for index in range(blob.shape[0])])
+        return (rows,)
+
+    return script
+
+
+def _plans(model_set: ModelSet, boxes: Sequence[DetectionBox]) -> dict[str, SessionPlan]:
+    """Return one scripted plan per model key, shaped as each model really answers.
+
+    Args:
+        model_set: The set whose keys name the plans.
+        boxes: The anchors the detector's result carries.
+
+    Returns:
+        The plan for each of the four model keys.
+
+    """
+    return {
+        model_set.detection_key: SessionPlan(
+            output_names=DETECTION_OUTPUT_NAMES,
+            script=_detection_script(boxes),
+        ),
+        model_set.landmark_key: SessionPlan(
+            output_names=("landmark_2d",),
+            script=lambda blob: (np.zeros((blob.shape[0], 212), dtype=np.float32),),
+        ),
+        model_set.attribute_key: SessionPlan(
+            output_names=("genderage",),
+            script=lambda blob: (np.zeros((blob.shape[0], 3), dtype=np.float32),),
+        ),
+        model_set.recognition_key: SessionPlan(
+            output_names=("embedding",),
+            script=_recognition_script(model_set),
+        ),
+    }
+
+
+def _current_and_promoted() -> tuple[ModelSet, ModelSet]:
+    """Return the set a process serves and the set a promotion moves it to.
+
+    The promoted set carries its own space key, its own suffix and its own width, so a
+    vector the engine serves after the reload names the set that produced it.
+
+    Returns:
+        The current set and the promoted one.
+
+    """
+    return (
+        build_model_set(),
+        build_model_set(
+            space_key=SPACE_B,
+            suffix=PROMOTED_SUFFIX,
+            dimensions=PROMOTED_DIMENSIONS,
+        ),
+    )
+
+
+def _harness(
+    tmp_path: Path,
+    *,
+    device: Device = Device.cpu,
+    boxes: Sequence[DetectionBox] = (),
+    model_set: ModelSet | None = None,
+    reload_sets: Sequence[ModelSet] = (),
+    factory_failure: BaseException | None = None,
+    max_faces: int = UNCAPPED,
+    delay_seconds: float = 0.0,
+    gate: RunGate | None = None,
+) -> EngineHarness:
+    """Build the engine over the session factory double and a throw-away model cache.
+
+    Args:
+        tmp_path: The one writable directory this cache may use.
+        device: The device the engine reports and configures for.
+        boxes: The anchors the detector's result carries.
+        model_set: The set to load; the shipped one when omitted.
+        reload_sets: The sets a later load in this spec will load, so the factory is
+            scripted for each of them too.
+        factory_failure: The failure the factory raises instead of building a session.
+        max_faces: The face cap the engine applies.
+        delay_seconds: How long one session build blocks its thread.
+        gate: The barrier the detection session's one run holds; when given, the
+            detection session is the gated double and ``delay_seconds`` is unused.
+
+    Returns:
+        The engine and every seam it was built from.
+
+    """
+    resolved = model_set if model_set is not None else build_model_set()
+    plans: dict[str, SessionPlan] = {}
+    for served in (resolved, *reload_sets):
+        plans.update(_plans(served, boxes))
+    factory: RecordingSessionFactory
+    if gate is None:
+        factory = RecordingSessionFactory(
+            plans=plans, failure=factory_failure, delay_seconds=delay_seconds
+        )
+    else:
+        factory = GatedSessionFactory(plans=plans, gate=gate, gated_key=resolved.detection_key)
+    downloader = CountingDownloader()
+    cache = ModelCache(cache_dir=tmp_path / "model-cache", downloader=downloader)
+    engine = OnnxInferenceEngine(device=device, session_factory=factory, max_faces=max_faces)
+    return EngineHarness(
+        engine=engine,
+        factory=factory,
+        model_set=resolved,
+        cache=cache,
+        downloader=downloader,
+    )
+
+
+def _keys_of(model_set: ModelSet) -> tuple[str, ...]:
+    """Return the four model keys of a set, in the order a load must create them.
+
+    Args:
+        model_set: The set to read.
+
+    Returns:
+        The four model keys.
+
+    """
+    return cast("tuple[str, ...]", tuple(getattr(model_set, name) for name in SESSION_KEYS))
+
+
+def _session_keys(harness: EngineHarness) -> tuple[str, ...]:
+    """Return the four model keys the harness's set is served by.
+
+    Args:
+        harness: The harness to read.
+
+    Returns:
+        The four model keys.
+
+    """
+    return _keys_of(harness.model_set)
+
+
+def _image(side: int = IMAGE_SIDE) -> bytes:
+    """Return one solid PNG at the given side.
+
+    Args:
+        side: The frame's width and height in pixels.
+
+    Returns:
+        The encoded PNG bytes.
+
+    """
+    return solid_image_png(side, side, (10, 20, 30))
+
+
+def _float32(value: float) -> float:
+    """Return the value as it survives a float32 round trip.
+
+    Args:
+        value: A vector component.
+
+    Returns:
+        The same value after being stored as one float32.
+
+    """
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def _expectation(index: int, dimensions: int) -> tuple[float, ...]:
+    """Return the unit vector the recognition script's row ``index`` normalises to.
+
+    Args:
+        index: The face's position in the crop batch.
+        dimensions: The set's embedding width.
+
+    Returns:
+        The expected components.
+
+    """
+    raw = np.arange(dimensions, dtype=np.float32) + np.float32(index)
+    unit = raw / np.linalg.norm(raw)
+    return tuple(float(value) for value in unit)
+
+
+async def _loaded(harness: EngineHarness) -> EngineHarness:
+    """Load the harness's model set.
+
+    Args:
+        harness: The harness to load.
+
+    Returns:
+        The same harness, loaded.
+
+    """
+    await harness.engine.load(harness.model_set, cache=harness.cache)
+    return harness
+
+
+async def _warmed(harness: EngineHarness) -> EngineHarness:
+    """Fetch every model once, so a later measurement sees only the session builds.
+
+    A cold load awaits the downloader once per model, which hands the loop control and
+    would let the ticker of an off-loop measurement count a fetch instead of a build.
+
+    Args:
+        harness: The harness whose cache is filled.
+
+    Returns:
+        The same harness, with its four model files present.
+
+    """
+    for name in SESSION_KEYS:
+        await harness.cache.ensure(cast("str", getattr(harness.model_set, name)))
+    return harness
+
+
+async def _tick(completed: list[int]) -> None:
+    """Count the ticks that complete while another task runs.
+
+    Args:
+        completed: The list one entry is appended to per tick.
+
+    """
+    while True:
+        await asyncio.sleep(TICK_INTERVAL_SECONDS)
+        completed.append(1)
+
+
+def _start(
+    name: str, target: Callable[[], object], failures: list[BaseException]
+) -> threading.Thread:
+    """Start one spec thread and keep the failure it raises instead of losing it.
+
+    Args:
+        name: The thread's name, so a thread that never finishes names itself.
+        target: The call the thread makes.
+        failures: The list the thread appends its failure to.
+
+    Returns:
+        The started thread.
+
+    """
+
+    def body() -> None:
+        try:
+            target()
+        except BaseException as error:
+            failures.append(error)
+
+    thread = threading.Thread(target=body, name=name, daemon=True)
+    thread.start()
+    return thread
+
+
+def _close_engine(engine: OnnxInferenceEngine, gate: RunGate) -> None:
+    """Close the engine and mark the gate's log, so the order stays readable.
+
+    Args:
+        engine: The engine the spec closes from the second thread.
+        gate: The barrier the gated run holds on, and the log it appends to.
+
+    """
+    engine.close()
+    gate.events.append(CLOSE_RETURNED)
+
+
+def _close_while_the_model_runs(
+    harness: EngineHarness, image: bytes, gate: RunGate
+) -> CloseHandshake:
+    """Close the engine from a second thread while a detection is inside ``run``.
+
+    The gate is released whether or not the close reached a session, so no spec leaves a
+    thread blocked behind a failed assertion.
+
+    Args:
+        harness: The loaded harness whose engine is closed.
+        image: The image the gated detection decodes.
+        gate: The barrier the scripted detection holds on.
+
+    Returns:
+        What the two threads and the gate recorded.
+
+    """
+    failures: list[BaseException] = []
+    detecting = _start("onnx-engine-detect", lambda: harness.engine.detect(image), failures)
+    assert gate.entered.wait(timeout=THREAD_JOIN_SECONDS), (
+        "the scripted detection never reached the model's run"
+    )
+    closing = _start("onnx-engine-close", lambda: _close_engine(harness.engine, gate), failures)
+    try:
+        closed_under_the_run = gate.closed.wait(timeout=CLOSE_ORDER_WINDOW_SECONDS)
+    finally:
+        gate.release.set()
+    for thread in (detecting, closing):
+        thread.join(timeout=THREAD_JOIN_SECONDS)
+    return CloseHandshake(
+        events=tuple(gate.events),
+        closed_under_the_run=closed_under_the_run,
+        failures=tuple(failures),
+        unfinished=tuple(thread.name for thread in (detecting, closing) if thread.is_alive()),
+    )
+
+
+class TestTheLoad:
+    """U7 — four sessions, four fetches, and the two keys the heartbeat reports."""
+
+    async def test_load_creates_one_session_per_role_in_pipeline_order(
+        self, tmp_path: Path
+    ) -> None:
+        """A mis-ordered load would serve one model's output as another's (ADR-0017 §6).
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        harness = _harness(tmp_path)
+
+        await _loaded(harness)
+
+        created = [call.model_key for call in harness.factory.calls]
+        assert created == list(_session_keys(harness)), (
+            "load must build one session per role, in detection/landmark/attribute/"
+            f"recognition order: got {created}"
+        )
+
+    async def test_load_fetches_each_of_the_four_models_through_the_cache(
+        self, tmp_path: Path
+    ) -> None:
+        """Every model is fetched once through the cache, in the role order.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        harness = _harness(tmp_path)
+
+        await _loaded(harness)
+
+        assert harness.downloader.downloads == list(_session_keys(harness)), (
+            "load must fetch each of the four models through the cache once, in role "
+            f"order; got {harness.downloader.downloads}"
+        )
+
+    async def test_load_reports_the_detection_and_recognition_keys(self, tmp_path: Path) -> None:
+        """The heartbeat and the report carry exactly those two keys (schema §18.2).
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        harness = _harness(tmp_path)
+
+        await _loaded(harness)
+
+        assert harness.engine.model_keys == ModelKeys(
+            detection=harness.model_set.detection_key,
+            recognition=harness.model_set.recognition_key,
+        ), f"load must report the loaded pair, got {harness.engine.model_keys!r}"
+
+    async def test_a_factory_failure_is_a_model_load_failed(self, tmp_path: Path) -> None:
+        """A session that cannot be built is retryable infrastructure, not a crash.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        harness = _harness(
+            tmp_path,
+            factory_failure=RuntimeError("the session could not be initialised"),
+        )
+
+        with pytest.raises(ModelLoadFailed):
+            await harness.engine.load(harness.model_set, cache=harness.cache)
+
+    async def test_an_unknown_source_is_refused_before_a_session_is_created(
+        self, tmp_path: Path
+    ) -> None:
+        """A promoted row no profile knows must fail the load, not load with a guess.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        model_set = build_model_set(repos={FaceModelRole.recognition: "hf://other/pack"})
+        harness = _harness(tmp_path, model_set=model_set)
+
+        with pytest.raises(ModelLoadFailed):
+            await harness.engine.load(harness.model_set, cache=harness.cache)
+
+        assert harness.factory.calls == [], (
+            "ADR-0017 §2 refuses an unknown source before any session exists, but the "
+            f"factory was called {len(harness.factory.calls)} times"
+        )
+
+    async def test_a_role_without_a_source_is_refused_before_a_session_is_created(
+        self, tmp_path: Path
+    ) -> None:
+        """A v1 row with no provenance is refused at load, naming the role.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        model_set = build_model_set(unsourced=(FaceModelRole.attribute,))
+        harness = _harness(tmp_path, model_set=model_set)
+
+        with pytest.raises(ModelLoadFailed) as refusal:
+            await harness.engine.load(harness.model_set, cache=harness.cache)
+
+        assert FaceModelRole.attribute.value in str(refusal.value), (
+            f"the refusal must name the unsourced role, got {str(refusal.value)!r}"
+        )
+        assert harness.factory.calls == [], (
+            "the missing source must be refused before any session exists"
+        )
+
+
+class TestTheLoadOffTheLoop:
+    """H1 — the four vendor session inits run on the engine's thread, never on the loop.
+
+    ADR-0015 pins one dedicated single-thread executor created with the engine, and the
+    vendor work runs there "never on the loop"; conventions §8 forbids a blocking call on
+    the loop. A ``load`` that builds four sessions inline freezes the heartbeat and the
+    lease renewal for the whole init, so both halves are pinned: the thread that builds,
+    and the loop that must keep ticking while it builds.
+    """
+
+    async def test_load_builds_the_sessions_off_the_event_loop_thread(self, tmp_path: Path) -> None:
+        """A session built on the loop's thread is a blocking call on the loop.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        harness = _harness(tmp_path)
+        loop_thread = threading.get_ident()
+
+        await _loaded(harness)
+
+        builders = {call.thread_id for call in harness.factory.calls}
+        assert builders, "load never asked the factory for a session"
+        assert loop_thread not in builders, (
+            "load must not build a session on the event loop's thread: the factory ran "
+            f"on {sorted(builders)} and the loop is thread {loop_thread}"
+        )
+
+    async def test_the_loop_keeps_ticking_while_load_builds_the_sessions(
+        self, tmp_path: Path
+    ) -> None:
+        """A reload mid-run must leave the heartbeat and the lease alive.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        harness = _harness(tmp_path, delay_seconds=SESSION_BUILD_SECONDS)
+        await _warmed(harness)
+        completed: list[int] = []
+        ticker = asyncio.create_task(_tick(completed))
+
+        try:
+            await _loaded(harness)
+            during_the_build = len(completed)
+        finally:
+            ticker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await ticker
+
+        assert during_the_build >= MINIMUM_TICKS_DURING_THE_BUILD, (
+            "building four "
+            f"{SESSION_BUILD_SECONDS * 1000:.0f} ms sessions must not hold the event loop: "
+            f"an independent coroutine completed only {during_the_build} ticks while load ran"
+        )
+
+
+class TestTheVendorFactory:
+    """F2 — resolving the vendor factory is blocking work, so it runs on the executor.
+
+    ``load`` imports ``onnxruntime`` through ``_vendor_factory`` on first use (ADR-0017
+    §8), which is the one blocking call no other spec reaches: they all inject a session
+    factory. This one replaces the module's own resolver with a recorder and reads the
+    thread it ran on, so no vendor runtime and no network are touched.
+    """
+
+    async def test_load_resolves_the_vendor_factory_off_the_event_loop_thread(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A vendor import on the loop stalls the heartbeat for the length of the import.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+            monkeypatch: The seam that replaces the module's own resolver.
+
+        """
+        model_set = build_model_set()
+        factory = RecordingSessionFactory(plans=_plans(model_set, ()))
+        threads: list[int] = []
+
+        def recorded_factory() -> RecordingSessionFactory:
+            """Record the thread the adapter resolves the vendor factory on.
+
+            Returns:
+                The scripted factory the adapter builds its four sessions with.
+
+            """
+            threads.append(threading.get_ident())
+            return factory
+
+        monkeypatch.setattr(
+            "openpic_worker.adapters.inference.onnx._vendor_factory", recorded_factory
+        )
+        cache = ModelCache(cache_dir=tmp_path / "model-cache", downloader=CountingDownloader())
+        engine = OnnxInferenceEngine(device=Device.cpu)
+
+        await engine.load(model_set, cache=cache)
+
+        built = [call.model_key for call in factory.calls]
+        assert built == list(_keys_of(model_set)), (
+            "load without an injected factory must build its four sessions through the "
+            f"resolved vendor factory, in role order; got {built}"
+        )
+        assert len(threads) == 1, (
+            f"load must resolve the vendor factory once, got {len(threads)} resolutions"
+        )
+        loop_thread = threading.get_ident()
+        assert threads[0] != loop_thread, (
+            "resolving the vendor factory imports the runtime, which is blocking work: it "
+            "must run on the engine's executor, never on the event loop's thread "
+            f"(ADR-0015, conventions §8); it ran on {threads[0]}, the loop is {loop_thread}"
+        )
+
+
+class TestTheSessionOptions:
+    """U8 — the options and the provider order ADR-0017 §7 pins."""
+
+    async def test_the_session_options_are_the_decided_ones(self, tmp_path: Path) -> None:
+        """One sequential session, one thread each way: the device is shared by processes.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        harness = _harness(tmp_path)
+
+        await _loaded(harness)
+
+        options = {
+            (call.execution_mode, call.intra_op_num_threads, call.inter_op_num_threads)
+            for call in harness.factory.calls
+        }
+        assert options == {(SEQUENTIAL, 1, 1)}, (
+            "every session must be sequential with one intra-op and one inter-op thread; "
+            f"got {sorted(options)}"
+        )
+
+    @pytest.mark.parametrize(
+        ("device", "expected"),
+        [(Device.cuda, PROVIDERS_FOR[Device.cuda]), (Device.cpu, PROVIDERS_FOR[Device.cpu])],
+        ids=["cuda", "cpu"],
+    )
+    async def test_the_provider_order_follows_the_device(
+        self, tmp_path: Path, device: Device, expected: tuple[str, ...]
+    ) -> None:
+        """CUDA first with a CPU fallback, and the CPU alone on a CPU host (ADR-0017 §7).
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+            device: The device the engine reports and configures for.
+            expected: The provider order that device owes.
+
+        """
+        harness = _harness(tmp_path, device=device)
+
+        await _loaded(harness)
+
+        orders = {call.providers for call in harness.factory.calls}
+        assert orders == {expected}, (
+            f"a {device.value} engine must ask for {list(expected)}, got {sorted(orders)}"
+        )
+
+
+class TestTheRunsPerImage:
+    """U9 — one run per role per image, and the crops of one image in one call."""
+
+    async def test_a_five_face_image_is_one_run_per_role(self, tmp_path: Path) -> None:
+        """Five faces are five crops in one call, never five calls (ADR-0017 §6).
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        boxes = tuple(
+            _box(column, row, 0.9) for column, row in ((4, 4), (20, 4), (40, 4), (60, 4), (4, 20))
+        )
+        harness = _harness(tmp_path, boxes=boxes)
+        await _loaded(harness)
+
+        detections = harness.engine.detect(_image())
+        for detection in detections:
+            harness.engine.embed(_image(), detection)
+
+        runs = {
+            key: (
+                len(harness.factory.session(key).runs),
+                harness.factory.session(key).runs[0].blob.shape[0],
+            )
+            for key in _session_keys(harness)
+        }
+        assert len(detections) == 5, f"the synthetic result holds five faces, got {len(detections)}"
+        assert runs == {
+            harness.model_set.detection_key: (1, 1),
+            harness.model_set.landmark_key: (1, 5),
+            harness.model_set.attribute_key: (1, 5),
+            harness.model_set.recognition_key: (1, 5),
+        }, (
+            "one detection run and one run per secondary role carrying all five crops; "
+            f"got (runs, batch) = {runs}"
+        )
+
+    async def test_a_run_asks_for_the_names_the_session_declares(self, tmp_path: Path) -> None:
+        """A hardcoded input or output name would break on the next artifact.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        harness = _harness(tmp_path, boxes=(_box(10, 20, 0.9),))
+        await _loaded(harness)
+
+        harness.engine.detect(_image())
+
+        record = harness.factory.session(harness.model_set.detection_key).runs[0]
+        assert record.input_name == INPUT_NAME, (
+            f"the run must feed the input the session declares, got {record.input_name!r}"
+        )
+        assert record.output_names == DETECTION_OUTPUT_NAMES, (
+            f"the run must ask for the outputs the session declares, got {record.output_names!r}"
+        )
+
+
+class TestDetect:
+    """U10 — every face, in source pixels, at a probability; and no face is no error."""
+
+    async def test_detect_returns_every_face_in_source_pixels(self, tmp_path: Path) -> None:
+        """The pipeline orders and stores these boxes, so they must be source pixels.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        harness = _harness(tmp_path, boxes=(_box(10, 20, 0.9), _box(40, 30, 0.6, size=5.0)))
+        await _loaded(harness)
+
+        detections = harness.engine.detect(_image())
+
+        assert len(detections) == 2, f"two anchors above the floor are two faces, got {detections}"
+        actual = sorted(
+            (detection.box.x, detection.box.y, detection.box.width, detection.box.height)
+            for detection in detections
+        )
+        expected = [(80.0, 160.0, 80.0, 80.0), (320.0, 240.0, 40.0, 40.0)]
+        for got, want in zip(actual, expected, strict=True):
+            assert got == pytest.approx(want, abs=1.0), (
+                f"the boxes must map back to source pixels: got {actual}, want {expected}"
+            )
+        assert sorted(detection.score for detection in detections) == pytest.approx([0.6, 0.9]), (
+            f"every score must be the model's, got {[d.score for d in detections]}"
+        )
+        assert all(0.0 <= detection.score <= 1.0 for detection in detections), (
+            "a detector score is a probability"
+        )
+
+    async def test_an_image_with_no_face_returns_an_empty_tuple(self, tmp_path: Path) -> None:
+        """Nothing above the floor is an empty answer, never an exception.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        harness = _harness(tmp_path, boxes=())
+        await _loaded(harness)
+
+        detections = harness.engine.detect(_image())
+
+        assert detections == (), f"an image with no face is no detection, got {detections}"
+
+    async def test_the_face_cap_is_applied_to_the_detected_faces(self, tmp_path: Path) -> None:
+        """The cap is the engine's own bound, so it must reach the decode it configures.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        boxes = (_box(4, 4, 0.9), _box(20, 4, 0.8), _box(40, 4, 0.7))
+        harness = _harness(tmp_path, boxes=boxes, max_faces=CAPPED_FACES)
+        await _loaded(harness)
+
+        detections = harness.engine.detect(_image())
+
+        assert len(detections) == CAPPED_FACES, (
+            f"a cap of {CAPPED_FACES} must bound three faces, got {len(detections)}"
+        )
+        assert sorted(detection.score for detection in detections) == pytest.approx([0.8, 0.9]), (
+            f"the cap must keep the best faces, got "
+            f"{sorted(detection.score for detection in detections)}"
+        )
+
+
+class TestEmbed:
+    """U11 — one unit vector per face, of the set's width, naming its space."""
+
+    async def test_embed_returns_a_normalised_float32_vector_of_the_set_width(
+        self, tmp_path: Path
+    ) -> None:
+        """Cosine similarity holds only if the stored vector is unit length.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        harness = _harness(tmp_path, boxes=(_box(10, 20, 0.9),))
+        await _loaded(harness)
+        detections = harness.engine.detect(_image())
+
+        embedding = harness.engine.embed(_image(), detections[0])
+
+        assert len(embedding.vector) == harness.model_set.dimensions, (
+            f"the vector must be {harness.model_set.dimensions} wide, got {len(embedding.vector)}"
+        )
+        assert embedding.space_key == harness.model_set.space_key, (
+            f"the embedding must name the loaded space, got {embedding.space_key!r}"
+        )
+        assert all(_float32(value) == value for value in embedding.vector), (
+            "every component must survive a float32 round trip"
+        )
+        norm = math.sqrt(sum(value * value for value in embedding.vector))
+        assert abs(norm - 1.0) <= NORM_TOLERANCE, (
+            f"the vector must be L2-normalised, got a norm of {norm!r}"
+        )
+
+    async def test_embed_returns_the_vector_of_the_requested_face(self, tmp_path: Path) -> None:
+        """The crops are one batch, so the caller must still get its own face back.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        boxes = (_box(4, 4, 0.9), _box(20, 4, 0.9), _box(40, 4, 0.9))
+        harness = _harness(tmp_path, boxes=boxes)
+        await _loaded(harness)
+        detections = harness.engine.detect(_image())
+
+        vectors = [harness.engine.embed(_image(), detection).vector for detection in detections]
+
+        assert [list(vector) for vector in vectors] == [
+            pytest.approx(_expectation(index, harness.model_set.dimensions), rel=VECTOR_TOLERANCE)
+            for index in range(3)
+        ], "each face must receive the row its own crop produced"
+
+
+class TestClose:
+    """U12 — every session released, the one executor stopped first, close idempotent."""
+
+    async def test_close_closes_every_session(self, tmp_path: Path) -> None:
+        """A session left open holds its threads and its mappings for the process's life.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        harness = _harness(tmp_path)
+        await _loaded(harness)
+
+        harness.engine.close()
+
+        closed = [session.closes for session in harness.factory.sessions.values()]
+        assert closed == [1, 1, 1, 1], (
+            f"close must release each of the four sessions exactly once, got {closed}"
+        )
+
+    async def test_close_is_idempotent(self, tmp_path: Path) -> None:
+        """The boot may close what it already closed, and must not raise for it.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        harness = _harness(tmp_path)
+        await _loaded(harness)
+
+        harness.engine.close()
+        harness.engine.close()
+
+        closed = [session.closes for session in harness.factory.sessions.values()]
+        assert closed == [1, 1, 1, 1], (
+            f"a second close must not close a session twice, got {closed}"
+        )
+
+    async def test_close_stops_the_one_executor_thread(self, tmp_path: Path) -> None:
+        """A leaked executor thread keeps the process alive and the device busy.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        harness = _harness(tmp_path, boxes=(_box(10, 20, 0.9),))
+        await _loaded(harness)
+        harness.engine.detect(_image())
+        thread = harness.factory.session(harness.model_set.detection_key).runs[0].thread_id
+
+        harness.engine.close()
+
+        assert thread not in {live.ident for live in threading.enumerate()}, (
+            f"the executor thread {thread} is still alive after close"
+        )
+
+    async def test_close_does_not_close_a_session_under_an_in_flight_run(
+        self, tmp_path: Path
+    ) -> None:
+        """A session closed under a running call is a vendor crash, not a shutdown (M3).
+
+        The one executor is joined first, so the run leaves ``run`` and only then is any
+        session released. The gate's log proves that order without sampling a clock; the
+        bounded wait only removes the race against the closing thread, which under the
+        current ordering reaches the session within microseconds.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        gate = RunGate(wait_seconds=THREAD_JOIN_SECONDS)
+        harness = _harness(tmp_path, gate=gate)
+        await _loaded(harness)
+
+        handshake = _close_while_the_model_runs(harness, _image(), gate)
+
+        assert not handshake.closed_under_the_run, (
+            "close must join the one executor before it releases a session: the detection "
+            "was still inside the model's run and a session was closed anyway, with "
+            f"{list(handshake.events)} recorded"
+        )
+        assert handshake.unfinished == (), (
+            f"the detection and close must both finish, still running: {list(handshake.unfinished)}"
+        )
+        assert handshake.failures == (), f"neither thread may fail, got {list(handshake.failures)}"
+        assert handshake.events == (RUN_EXITED, SESSION_CLOSED, CLOSE_RETURNED), (
+            "the run must leave run, then the session must close, then close must return; "
+            f"got {list(handshake.events)}"
+        )
+
+
+class TestTheReload:
+    """F1 — a successful reload closes what it replaces; a failed one closes nothing.
+
+    ADR-0015 makes a promotion "the one other load in a process" and pins that a failed
+    reload keeps serving the previous set. ``load`` builds the new sessions into a local
+    dict, so the sessions it replaces are reachable only through the factory that built
+    them: the same factory proves the pair — released on success, untouched on failure —
+    and the promoted set's own space and width prove which set serves afterwards.
+    """
+
+    async def test_a_successful_reload_closes_the_sessions_it_replaces(
+        self, tmp_path: Path
+    ) -> None:
+        """A session left open holds its threads and its mappings for the process's life.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        current, promoted = _current_and_promoted()
+        harness = _harness(tmp_path, model_set=current, reload_sets=(promoted,))
+        await _loaded(harness)
+        replaced = [harness.factory.session(key) for key in _session_keys(harness)]
+
+        await harness.engine.load(promoted, cache=harness.cache)
+
+        closed = [session.closes for session in replaced]
+        assert closed == [1, 1, 1, 1], (
+            "a successful reload must release each of the four sessions it replaces "
+            f"exactly once, got {closed}"
+        )
+
+    async def test_a_successful_reload_serves_the_promoted_set(self, tmp_path: Path) -> None:
+        """Releasing the replaced set must not leave the engine on the old one.
+
+        The promoted set carries its own space and width, so a vector the engine serves
+        after the reload proves which sessions ran it.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        current, promoted = _current_and_promoted()
+        harness = _harness(
+            tmp_path,
+            boxes=(_box(10, 20, 0.9),),
+            model_set=current,
+            reload_sets=(promoted,),
+        )
+        await _loaded(harness)
+
+        await harness.engine.load(promoted, cache=harness.cache)
+        detections = harness.engine.detect(_image())
+        embedding = harness.engine.embed(_image(), detections[0])
+
+        assert embedding.space_key == promoted.space_key, (
+            "after a successful reload the engine must serve the promoted set "
+            f"{promoted.space_key!r}, got {embedding.space_key!r}"
+        )
+        assert len(embedding.vector) == promoted.dimensions, (
+            f"the promoted set is {promoted.dimensions} wide, so its vector must be; "
+            f"got {len(embedding.vector)}"
+        )
+
+    async def test_a_third_load_does_not_close_a_replaced_session_twice(
+        self, tmp_path: Path
+    ) -> None:
+        """A close of a close is a vendor double free, not a second release.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        current, promoted = _current_and_promoted()
+        harness = _harness(tmp_path, model_set=current, reload_sets=(promoted,))
+        await _loaded(harness)
+        first = [harness.factory.session(key) for key in _session_keys(harness)]
+
+        await harness.engine.load(promoted, cache=harness.cache)
+        second = [harness.factory.session(key) for key in _keys_of(promoted)]
+        await harness.engine.load(promoted, cache=harness.cache)
+
+        first_closes = [session.closes for session in first]
+        second_closes = [session.closes for session in second]
+        assert first_closes == [1, 1, 1, 1], (
+            "a third load must not close the sessions the second load already released "
+            f"exactly once, got {first_closes}"
+        )
+        assert second_closes == [1, 1, 1, 1], (
+            "the sessions the second load built must be released exactly once by the "
+            f"third load, got {second_closes}"
+        )
+
+    async def test_a_failed_reload_keeps_the_previous_sessions_open_and_serving(
+        self, tmp_path: Path
+    ) -> None:
+        """Closing the old set before the new one exists would drop a serving engine.
+
+        ADR-0015 Consequences: a failed reload keeps serving the previous set.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        current, promoted = _current_and_promoted()
+        harness = _harness(
+            tmp_path,
+            boxes=(_box(10, 20, 0.9),),
+            model_set=current,
+            reload_sets=(promoted,),
+        )
+        await _loaded(harness)
+        previous = [harness.factory.session(key) for key in _session_keys(harness)]
+        detections = harness.engine.detect(_image())
+        harness.factory.fail(RuntimeError("the promoted session could not be initialised"))
+
+        with pytest.raises(ModelLoadFailed):
+            await harness.engine.load(promoted, cache=harness.cache)
+
+        opened = [session.closes for session in previous]
+        assert opened == [0, 0, 0, 0], (
+            "a failed reload must leave the four sessions it was replacing open, so the "
+            f"process keeps serving the previous set; got {opened}"
+        )
+        embedding = harness.engine.embed(_image(), detections[0])
+        assert embedding.space_key == current.space_key, (
+            "a failed reload must keep serving the previous set, so the embedding must "
+            f"name {current.space_key!r}, got {embedding.space_key!r}"
+        )
+        assert embedding.vector == pytest.approx(
+            _expectation(0, current.dimensions), rel=VECTOR_TOLERANCE
+        ), "a failed reload must keep serving the previous set's vector"
+
+
+class TestTheExecutor:
+    """U13 — one executor, built with the engine, and the work runs on its one thread."""
+
+    async def test_detect_and_embed_run_on_the_one_executor_thread(self, tmp_path: Path) -> None:
+        """A blocking call runs off the loop, but the adapter must not fan out.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        harness = _harness(tmp_path, boxes=(_box(10, 20, 0.9),))
+        await _loaded(harness)
+        detections = harness.engine.detect(_image())
+        harness.engine.embed(_image(), detections[0])
+
+        threads = {
+            record.thread_id
+            for key in _session_keys(harness)
+            for record in harness.factory.session(key).runs
+        }
+        assert threads, "no session was ever asked to run"
+        assert len(threads) == 1, (
+            f"every run must happen on the one executor thread, got {sorted(threads)}"
+        )
+        assert next(iter(threads)) != threading.get_ident(), (
+            "the run must not happen on the caller's thread"
+        )
+
+
+class TestTheLazyImport:
+    """U14 — the adapter module imports no vendor runtime; only ``load`` may (ADR-0017 §8)."""
+
+    def test_importing_the_adapter_does_not_import_onnxruntime(self, tmp_path: Path) -> None:
+        """A module-scope vendor import breaks every host that installed no extra.
+
+        The adapter and the two modules it imports are all on the boot's import path, so
+        none of them may reach the vendor runtime.
+
+        Args:
+            tmp_path: The one writable directory the probe is written to.
+
+        """
+        modules = _probe(tmp_path, PROBE_IMPORT)
+
+        assert modules == [], (
+            "importing the inference adapter modules must not import the vendor runtime, "
+            f"but these modules were loaded: {modules}"
+        )
+
+    def test_building_the_fake_engine_does_not_import_onnxruntime(
+        self, tmp_path: Path, worker_environment: dict[str, str]
+    ) -> None:
+        """``INFERENCE_BACKEND=fake`` must build an engine on a host with no extra.
+
+        Constructing the real adapter with an injected factory is part of the same claim:
+        a boot on a host without the extra must reach ``load`` before it needs the vendor.
+
+        Args:
+            tmp_path: The one writable directory the probe and its env file live in.
+            worker_environment: A valid worker environment.
+
+        """
+        env_path = tmp_path / "worker-env.json"
+        env_path.write_text(json.dumps(worker_environment), encoding="utf-8")
+
+        modules = _probe(tmp_path, PROBE_FACTORY, argument=env_path)
+
+        assert modules == [], (
+            "build_engine with INFERENCE_BACKEND=fake must not import the vendor runtime, "
+            f"but these modules were loaded: {modules}"
+        )
+
+
+def _probe(tmp_path: Path, source: str, *, argument: Path | None = None) -> list[str]:
+    """Run one probe in a fresh interpreter and return the vendor modules it printed.
+
+    Args:
+        tmp_path: The one writable directory the probe file is written to.
+        source: The probe's own source.
+        argument: The one argument the probe reads, if it takes one.
+
+    Returns:
+        The vendor modules the probe found in ``sys.modules``.
+
+    """
+    probe_path = tmp_path / "probe.py"
+    probe_path.write_text(source, encoding="utf-8")
+    command = [sys.executable, str(probe_path)]
+    if argument is not None:
+        command.append(str(argument))
+
+    result = subprocess.run(
+        command,
+        cwd=_checkout(),
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        capture_output=True,
+        text=True,
+        timeout=PROBE_TIMEOUT_SECONDS,
+        check=False,
+    )
+
+    assert result.returncode == 0, (
+        f"the probe failed with {result.returncode}:\n{result.stderr}\n{result.stdout}"
+    )
+    return cast("list[str]", json.loads(result.stdout))
+
+
+def _checkout() -> Path:
+    """Return the checkout root the probe runs from.
+
+    Returns:
+        The directory holding ``src`` and ``tests``, so the probe cannot shadow it.
+
+    """
+    return Path(__file__).resolve().parents[2]

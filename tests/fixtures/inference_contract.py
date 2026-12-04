@@ -28,39 +28,41 @@ per-item fetch visible.
 
 from __future__ import annotations
 
+import io
 import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from factories.inference import (
-    ATTRIBUTE_KEY,
-    DETECTION_KEY,
     DIMENSIONS,
-    INDEX_NAME,
-    LANDMARK_KEY,
-    RECOGNITION_KEY,
     SPACE_A,
-    VECTOR_PATH,
+    build_model_documents,
+    build_platform_settings_for,
 )
-from openpic_worker.contracts.work_items import ModelKeys, SimilarityFunction
-from openpic_worker.inference.registry import ModelSet
+from openpic_worker.contracts.work_items import ModelKeys
+from openpic_worker.inference.registry import resolve_model_set
 from openpic_worker.logging.memory_sink import MemorySink
 from openpic_worker.logging.port import Logger
+from PIL import Image
 
 from fixtures.api_values import TRACE_ID, WORKER_ID
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
+    from openpic_worker.contracts.work_items import FaceModelRole
     from openpic_worker.inference.model_cache import ModelCache
+    from openpic_worker.inference.registry import ModelSet
     from openpic_worker.ports.inference import InferencePort
 
 __all__ = [
     "FACE_PAYLOAD",
     "InferenceHarness",
     "InferencePortConformance",
+    "boxed_image_png",
     "build_model_set",
     "memory_logger",
+    "solid_image_png",
 ]
 
 #: The bytes the fake backend reads as one image holding a face. The real backend
@@ -76,28 +78,35 @@ def build_model_set(
     space_key: str = SPACE_A,
     suffix: str = "",
     dimensions: int = DIMENSIONS,
+    repos: Mapping[FaceModelRole, str] | None = None,
+    unsourced: tuple[FaceModelRole, ...] = (),
 ) -> ModelSet:
     """Build the resolved model set the engine is loaded with.
+
+    The set is resolved from the same registry rows the other specs read, so its
+    provenance is the resolver's own copy and never a second literal here (ADR-0017 §1:
+    ``resolve_model_set`` copies each role's ``source``).
 
     Args:
         space_key: The embedding space the set serves.
         suffix: The suffix every sentinel carries, so a promoted set differs.
         dimensions: The embedding width the set declares.
+        repos: The pack repo one role's row should name, overriding the shipped one.
+        unsourced: The roles whose row names no provenance at all.
 
     Returns:
         The frozen model set the resolver produces for the same data.
 
     """
-    return ModelSet(
-        space_key=space_key,
-        detection_key=f"{DETECTION_KEY}{suffix}",
-        landmark_key=f"{LANDMARK_KEY}{suffix}",
-        attribute_key=f"{ATTRIBUTE_KEY}{suffix}",
-        recognition_key=f"{RECOGNITION_KEY}{suffix}",
-        vector_path=f"{VECTOR_PATH}{suffix}",
-        dimensions=dimensions,
-        similarity=SimilarityFunction.dot_product,
-        vector_index_name=f"{INDEX_NAME}{suffix}",
+    return resolve_model_set(
+        build_platform_settings_for(space_key),
+        build_model_documents(
+            space_key=space_key,
+            suffix=suffix,
+            dimensions=dimensions,
+            repos=repos,
+            unsourced=unsourced,
+        ),
     )
 
 
@@ -114,6 +123,48 @@ def memory_logger(level: str = "trace") -> tuple[Logger, MemorySink]:
     sink = MemorySink()
     logger = Logger(sink, level=level, context={"traceId": TRACE_ID, "workerId": WORKER_ID})
     return logger, sink
+
+
+def solid_image_png(width: int, height: int, colour: tuple[int, int, int]) -> bytes:
+    """Return a PNG of one solid colour at one size.
+
+    A preprocessing spec needs bytes that decode to known pixels, not a photograph: the
+    colour fixes what every channel of the tensor must become.
+
+    Args:
+        width: The image width in pixels.
+        height: The image height in pixels.
+        colour: The RGB value every pixel carries.
+
+    Returns:
+        The encoded PNG bytes.
+
+    """
+    buffer = io.BytesIO()
+    Image.new("RGB", (width, height), colour).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def boxed_image_png(width: int, height: int, *, box: tuple[int, int, int, int]) -> bytes:
+    """Return a white rectangle on a black field, as a PNG.
+
+    The rectangle is a face's bounding box: a crop spec can then read how much of the crop
+    the box covers, which is the margin the profile declares.
+
+    Args:
+        width: The image width in pixels.
+        height: The image height in pixels.
+        box: The rectangle, as ``(left, top, right, bottom)``.
+
+    Returns:
+        The encoded PNG bytes.
+
+    """
+    image = Image.new("RGB", (width, height), (0, 0, 0))
+    image.paste((255, 255, 255), box)
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
 
 
 @dataclass(frozen=True)

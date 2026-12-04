@@ -75,16 +75,20 @@ SHIPPED_TEST_READS: dict[tuple[str, str], int] = {
 
 #: Every timed sleep that exists in ``tests/`` today. Both wait on a simulated
 #: slow upstream; they become the harness's bounded wait helper when it exists.
-#: Two entries are not synchronisation at all: ``fakes/inference_engine.py`` blocks
-#: its thread because that blocking call *is* the work the off-loop spec measures
-#: (card U6), and the ticker in ``unit/test_inference_lifecycle.py`` sleeps for the
-#: sampling period of that same measurement. A fake that awaited, or a ticker with
-#: no period, would make the claim unmeasurable.
+#: Four entries are not synchronisation at all: ``fakes/inference_engine.py`` and
+#: ``fakes/inference_onnx.py`` block their thread because that blocking call *is* the
+#: work the off-loop specs measure (card U6, and review finding H1 for the vendor
+#: session init), and the tickers in ``unit/test_inference_lifecycle.py`` and
+#: ``unit/test_inference_onnx_engine.py`` sleep for the sampling period of that same
+#: measurement. A fake that awaited, or a ticker with no period, would make the claim
+#: unmeasurable.
 SHIPPED_TEST_SLEEPS: dict[tuple[str, str], int] = {
     ("integration/test_log_sink_ingest.py", "asyncio.sleep"): 1,
     ("unit/test_log_sink_factory_fallback.py", "asyncio.sleep"): 1,
     ("fakes/inference_engine.py", "time.sleep"): 1,
+    ("fakes/inference_onnx.py", "time.sleep"): 1,
     ("unit/test_inference_lifecycle.py", "asyncio.sleep"): 1,
+    ("unit/test_inference_onnx_engine.py", "asyncio.sleep"): 1,
 }
 
 #: One forbidden clock or random read, with the canonical call name it must report.

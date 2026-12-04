@@ -47,6 +47,7 @@ only thing ever subtracted from a derived set.
 
 from __future__ import annotations
 
+import importlib
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -238,6 +239,37 @@ NESTED_DOCUMENT_KEY_SETS: tuple[
         _read_model_keys(Subject) - ABSENT_SUBJECT_MEMBERS,
     ),
 )
+
+
+def _provenance_key_set() -> frozenset[str] | None:
+    """Return the provenance sub-document's columns, or ``None`` while it does not exist.
+
+    ADR-0017 §1 adds the record to the contract, and this module must import on both sides
+    of that boundary (conventions §2): the row is looked up when this module loads, so it
+    joins the table above on the head that carries the model and is absent on the head that
+    does not.
+
+    Returns:
+        The wire spelling of the record's fields, or ``None``.
+
+    """
+    module = importlib.import_module("openpic_worker.contracts.work_items")
+    model = getattr(module, "ModelSource", None)
+    if model is None:
+        return None
+    return _read_model_keys(model)
+
+
+_PROVENANCE_COLUMNS = _provenance_key_set()
+if _PROVENANCE_COLUMNS is not None:
+    NESTED_DOCUMENT_KEY_SETS += (
+        (
+            "face-model-document:source",
+            face_model_fields,
+            "source",
+            _PROVENANCE_COLUMNS,
+        ),
+    )
 
 
 class TestFailedReportItemWireShape:

@@ -201,19 +201,23 @@ DEFAULT_MEDIA_LIMITS = MediaLimits(
 
 
 class MediaRefused(Exception):
-    """One untrusted-media refusal: the taxonomy code and the one-line reason."""
+    """One untrusted-media refusal: the taxonomy code, the one-line reason, the container."""
 
-    def __init__(self, code: ErrorCode, reason: str) -> None:
+    def __init__(self, code: ErrorCode, reason: str, *, format: MediaFormat | None = None) -> None:
         """Name the taxonomy member and why the payload was refused.
 
         Args:
             code: The §8.1 taxonomy member the refusal maps to.
             reason: A one-line explanation, naming the breached cap when there is one.
+            format: The container ``sniff_magic`` identified, or ``None`` when it
+                identified none, so a caller can tell an unknown container from an
+                allow-listed one.
 
         """
         super().__init__(reason)
         self.code = code
         self.reason = reason
+        self.format = format
 
     @property
     def retryable(self) -> bool:

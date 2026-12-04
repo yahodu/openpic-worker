@@ -125,8 +125,10 @@ _KEY_VALUE = re.compile(
 #: ``|2``, ``|+2``, ``>2-`` and ``|9`` all open the body, and ``|+-`` opens nothing.
 _BLOCK_SCALAR_HEADER = re.compile(r"[|>](?:[+-][1-9]?|[1-9][+-]?)?")
 
-#: The comment a header may carry: whitespace, then ``#``, and the line is the comment.
-_HEADER_COMMENT = re.compile(r"\s+#.*\Z")
+#: The comment a header may carry: spaces, then ``#``, and the line is the comment.
+#: YAML separates a header from its comment with a space; a tab is content, so a tab
+#: leaves the value header-shaped but outside the grammar and it is reported below.
+_HEADER_COMMENT = re.compile(r" +#.*\Z")
 
 #: A heredoc opener in a shell script: the tag alone, never a variable.
 _HEREDOC_OPEN = re.compile(r"<<'(?P<tag>[A-Za-z_][A-Za-z0-9_]*)'")
@@ -1616,6 +1618,21 @@ _DOUBLE_CHOMPING_HEADERS: tuple[tuple[str, str], ...] = (
     ("minus-minus", ">--"),
 )
 
+#: Header-shaped ``run:`` values whose comment is separated from the header by a tab,
+#: with their own labels. YAML separates a block-scalar header from its comment with a
+#: space; a tab is content, so both PyYAML 6 and ruamel.yaml raise a ``ScannerError`` on
+#: every row and the body below it belongs to no header a parser accepts. Both indicator
+#: axes are crossed on purpose: a check keyed on the literal ``|`` leaves the folded
+#: ``>`` and the ``|2`` indentation-indicator spellings open, and those rows are the same
+#: defect half-closed.
+_TAB_SEPARATED_COMMENT_HEADERS: tuple[tuple[str, str], ...] = (
+    ("literal-tab-commented", "|\t# c"),
+    ("literal-space-tab-commented", "| \t# c"),
+    ("folded-tab-commented", ">\t# c"),
+    ("folded-space-tab-commented", "> \t# c"),
+    ("literal-indented-tab-commented", "|2\t# c"),
+)
+
 #: The spellings a block key may take; ``{}`` marks the key's own name and ``bare`` is
 #: the spelling the shipped file uses.
 _BLOCK_KEY_SPELLINGS: tuple[tuple[str, str], ...] = (
@@ -1681,6 +1698,14 @@ jobs:
     runs-on: [self-hosted, gpu]
     env:
       steps: a value
+"""
+
+#: A job whose own ``steps:`` key carries a flow sequence instead of a block. A line
+#: reader cannot see the items of a flow sequence, so the job would read as zero steps.
+_INLINE_STEPS_KEY_DOCUMENT = """\
+jobs:
+  gpu:
+    steps: [.venv/bin/python -m pytest]
 """
 
 #: A nested block sequence inside a step: the reader refuses it rather than guess.
@@ -1911,6 +1936,37 @@ def test_the_step_reader_reports_a_header_with_two_chomping_indicators(header: s
 
 
 @pytest.mark.parametrize(
+    "header",
+    [pytest.param(header, id=identifier) for identifier, header in _TAB_SEPARATED_COMMENT_HEADERS],
+)
+def test_the_step_reader_reports_a_header_whose_comment_is_separated_by_a_tab(header: str) -> None:
+    """A tab before the header's comment is content, so the header is reported.
+
+    YAML separates a block-scalar header from its comment with a space, and a tab is
+    not that space: PyYAML 6 and ruamel.yaml both raise a ``ScannerError`` on a document
+    whose header carries one. A reader that strips any whitespace before the ``#`` reads
+    the body under a header no parser accepts — a shell judged under a shape the file
+    does not mean, which is the one thing this reader reports instead of guessing.
+
+    Args:
+        header: A block-scalar header whose comment is separated by a tab.
+
+    """
+    command = "uv run python -m pytest -m gpu -q"
+
+    with pytest.raises(WorkflowShapeError) as raised:
+        _steps(_workflow_after_the_sync(_block_scalar_item(header, command)))
+
+    message = str(raised.value)
+    assert re.search(rf"line 7\b.*{re.escape(header)}", message), (
+        f"`run: {header!r}` separates its comment from the header with a tab, and YAML "
+        "reads a tab as content, so both reference parsers reject the document; the "
+        "reader must report the line it could not read — name line 7 and quote the "
+        f"value — instead of reading a body under that header, and it said {message!r}"
+    )
+
+
+@pytest.mark.parametrize(
     "spelling",
     [pytest.param(template, id=identifier) for identifier, template in _BLOCK_KEY_SPELLINGS],
 )
@@ -2040,6 +2096,27 @@ def test_a_job_whose_only_steps_key_is_nested_declares_no_steps() -> None:
         "the nested key is left alone, so the reader returns no steps and the step specs "
         "fail on the empty list instead of the reader refusing a legal document; the "
         f"reader saw {observed}"
+    )
+
+
+def test_the_step_reader_refuses_a_job_level_steps_key_with_an_inline_value() -> None:
+    """A job-level ``steps:`` holding a flow sequence is reported, not read as no steps.
+
+    The ``steps:`` key at a job's own key level *is* the step list, so its value must be
+    a block: a flow sequence hides every item from a line reader, and the job would read
+    as zero steps while every spec over the lane's steps judged nothing. This is the half
+    of the job-level rule that a nested ``steps:`` key must not reach — the nested key is
+    left alone, the job's own key with a value it cannot read is refused.
+    """
+    with pytest.raises(WorkflowShapeError) as raised:
+        _steps(_INLINE_STEPS_KEY_DOCUMENT)
+
+    message = str(raised.value)
+    expected = "`steps:` carries the inline value '[.venv/bin/python -m pytest]'"
+    assert re.search(rf"line 3\b.*{re.escape(expected)}", message), (
+        "a flow sequence under the job's own `steps:` key is not a block of steps, so "
+        "the reader cannot see a single item and must report the line and the value it "
+        f"could not read instead of reading the job as zero steps; it said {message!r}"
     )
 
 
