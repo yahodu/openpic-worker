@@ -98,6 +98,9 @@ FIELD_CASES: tuple[tuple[str, str, object], ...] = (
     ("INTERNAL_API_BASE_URL", "https://api.example.test/v1", "https://api.example.test/v1"),
     ("INTERNAL_API_TIMEOUT_MS", "5000", 5000),
     ("HEARTBEAT_SECONDS", "45", 45),
+    # retry timing (OP-168 F7)
+    ("RETRY_BASE_DELAY_MS", "1500", 1500),
+    ("RETRY_JITTER_MS", "20", 20),
     ("COMPUTE_PROVIDER", "modal", "modal"),
     ("COMPUTE_GPU", "no", False),
     ("COMPUTE_IMAGE_REPOSITORY", "ghcr.io/yahodu/openpic-worker", "ghcr.io/yahodu/openpic-worker"),
@@ -154,6 +157,9 @@ DEFAULT_CASES: tuple[tuple[str, object], ...] = (
     # internal API
     ("internal_api_timeout_ms", 10_000),
     ("heartbeat_seconds", 30),
+    # retry timing (OP-168 F7): the stage budget's two host-timing knobs
+    ("retry_base_delay_ms", 250),
+    ("retry_jitter_ms", 50),
     # logging
     ("log_sink", "stdout"),
     ("log_level", "info"),
@@ -192,7 +198,8 @@ DEFAULT_CASES: tuple[tuple[str, object], ...] = (
 #: U3 — the card's four bounded knobs, with the inclusive range the error must
 #: state. ``LEASE_MINUTES`` is deliberately absent: conventions §7 makes it a
 #: config-channel value, so its bound is a constant, not a field (see the
-#: ``test_the_lease_minutes_bound_...`` spec).
+#: ``test_the_lease_minutes_bound_...`` spec). The two retry timing rows are
+#: OP-168 F7's: host timing is an environment knob, unlike ``maxAttempts``.
 RANGE_CASES: tuple[tuple[str, str, int, int], ...] = (
     ("MAX_CONCURRENCY", "0", 1, 512),
     ("MAX_CONCURRENCY", "513", 1, 512),
@@ -200,9 +207,16 @@ RANGE_CASES: tuple[tuple[str, str, int, int], ...] = (
     ("CLAIM_BATCH_MAX", "1001", 1, 1000),
     ("SHUTDOWN_GRACE_SECONDS", "0", 1, 300),
     ("SHUTDOWN_GRACE_SECONDS", "301", 1, 300),
+    ("RETRY_BASE_DELAY_MS", "0", 1, 60_000),
+    ("RETRY_BASE_DELAY_MS", "60001", 1, 60_000),
+    ("RETRY_JITTER_MS", "-1", 0, 60_000),
+    ("RETRY_JITTER_MS", "60001", 0, 60_000),
 )
 
-#: The inclusive boundaries the same knobs must accept.
+#: The inclusive boundaries the same knobs must accept. Neither retry lower bound is
+#: here: the jitter's upper bound and the base's lower bound are each refused by the
+#: cross-field pair rule at the other knob's default, so the pair is pinned by
+#: ``TestTheRetryTimingKnobs`` and ``TestTheRetryTimingPairIsCheckedAtBoot`` instead.
 BOUNDARY_CASES: tuple[tuple[str, str, int], ...] = (
     ("MAX_CONCURRENCY", "1", 1),
     ("MAX_CONCURRENCY", "512", 512),
@@ -210,6 +224,8 @@ BOUNDARY_CASES: tuple[tuple[str, str, int], ...] = (
     ("CLAIM_BATCH_MAX", "1000", 1000),
     ("SHUTDOWN_GRACE_SECONDS", "1", 1),
     ("SHUTDOWN_GRACE_SECONDS", "300", 300),
+    ("RETRY_BASE_DELAY_MS", "60000", 60_000),
+    ("RETRY_JITTER_MS", "0", 0),
 )
 
 #: Every integer knob. A negative value is meaningless for all of them, so one
@@ -226,6 +242,8 @@ NUMERIC_ENVIRONMENT_NAMES = (
     "STORAGE_TIMEOUT_MS",
     "INTERNAL_API_TIMEOUT_MS",
     "HEARTBEAT_SECONDS",
+    "RETRY_BASE_DELAY_MS",
+    "RETRY_JITTER_MS",
     "LOG_SINK_BATCH_SIZE",
     "LOG_SINK_QUEUE_MAX",
     "LOG_SINK_TIMEOUT_MS",
@@ -1003,4 +1021,278 @@ class TestEnvironmentTemplate:
         assert missing == [], (
             ".env.example must document every Settings field, so the environment surface "
             f"cannot drift from its documentation; missing: {missing}"
+        )
+
+
+#: U13 — the two host-timing knobs of OP-168 F7 (``maxAttempts`` is absent on
+#: purpose: it is a matching decision the config channel supplies, conventions
+#: §7). The bounds are the inclusive ranges ``.env.example`` must document.
+RETRY_BASE_DELAY_ENVIRONMENT = "RETRY_BASE_DELAY_MS"
+RETRY_JITTER_ENVIRONMENT = "RETRY_JITTER_MS"
+RETRY_BASE_DELAY_BOUNDS = (1, 60_000)
+RETRY_JITTER_BOUNDS = (0, 60_000)
+RETRY_BASE_DELAY_DEFAULT = 250
+RETRY_JITTER_DEFAULT = 50
+
+#: The reason the pair rule states. It is fixed text: a boot error names keys and
+#: never a value from the environment (``_reason``'s docstring).
+RETRY_JITTER_PAIR_REASON = "must not exceed the base delay"
+
+#: A sentinel, so an absent field fails as an assertion that names it instead of
+#: surfacing as an ``AttributeError`` from the spec's own helper.
+_ABSENT = object()
+
+
+def _declared(settings: Settings, field_name: str, environment_name: str) -> object:
+    """Return one loaded field, failing with the environment key it must answer to.
+
+    Args:
+        settings: The one validated environment.
+        field_name: The model field the card names.
+        environment_name: The environment key the field reads.
+
+    Returns:
+        The loaded value.
+
+    """
+    observed: object = getattr(settings, field_name, _ABSENT)
+    if observed is _ABSENT:
+        pytest.fail(
+            f"Settings must carry {field_name} (env {environment_name}): the stage retry "
+            "budget's delay numbers are host timing, so they are environment knobs and "
+            "not matching decisions"
+        )
+    return observed
+
+
+class TestRetryTimingKnobs:
+    """U13 — the stage budget's two timing knobs are bounded Settings fields."""
+
+    def test_the_base_delay_defaults_to_its_documented_value(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """A deployment that omits the knob still spends the documented first delay."""
+        settings = load_settings(_minimal_environment(worker_environment))
+
+        observed = _declared(settings, "retry_base_delay_ms", RETRY_BASE_DELAY_ENVIRONMENT)
+
+        assert observed == RETRY_BASE_DELAY_DEFAULT
+
+    def test_the_jitter_defaults_to_its_documented_value(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """An omitted jitter is the documented 50 ms, never an unseeded default."""
+        settings = load_settings(_minimal_environment(worker_environment))
+
+        observed = _declared(settings, "retry_jitter_ms", RETRY_JITTER_ENVIRONMENT)
+
+        assert observed == RETRY_JITTER_DEFAULT
+
+    @pytest.mark.parametrize(
+        ("env_name", "raw_value", "field_name", "expected"),
+        (
+            (RETRY_BASE_DELAY_ENVIRONMENT, "1500", "retry_base_delay_ms", 1500),
+            (RETRY_JITTER_ENVIRONMENT, "20", "retry_jitter_ms", 20),
+        ),
+        ids=["base-delay", "jitter"],
+    )
+    def test_a_timing_knob_loads_its_integer_value_from_the_environment(
+        self,
+        worker_environment: dict[str, str],
+        env_name: str,
+        raw_value: str,
+        field_name: str,
+        expected: int,
+    ) -> None:
+        """The environment string arrives as an ``int``, so no delay is ever parsed."""
+        worker_environment[env_name] = raw_value
+
+        settings = load_settings(worker_environment)
+
+        assert _declared(settings, field_name, env_name) == expected
+
+    def test_the_base_delay_accepts_its_upper_bound(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """60000 is legal, so the base's upper bound is inclusive."""
+        worker_environment[RETRY_BASE_DELAY_ENVIRONMENT] = "60000"
+
+        settings = load_settings(worker_environment)
+
+        assert _declared(settings, "retry_base_delay_ms", RETRY_BASE_DELAY_ENVIRONMENT) == 60_000
+
+    def test_the_jitter_accepts_its_lower_bound_of_zero(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """Zero is a legal jitter: a deterministic host spends no random delay."""
+        worker_environment[RETRY_JITTER_ENVIRONMENT] = "0"
+
+        settings = load_settings(worker_environment)
+
+        assert _declared(settings, "retry_jitter_ms", RETRY_JITTER_ENVIRONMENT) == 0
+
+    def test_the_lowest_legal_pair_is_accepted(self, worker_environment: dict[str, str]) -> None:
+        """Base 1 with jitter 0 is legal, so the base's lower bound is inclusive."""
+        worker_environment[RETRY_BASE_DELAY_ENVIRONMENT] = "1"
+        worker_environment[RETRY_JITTER_ENVIRONMENT] = "0"
+
+        settings = load_settings(worker_environment)
+
+        assert _declared(settings, "retry_base_delay_ms", RETRY_BASE_DELAY_ENVIRONMENT) == 1
+        assert _declared(settings, "retry_jitter_ms", RETRY_JITTER_ENVIRONMENT) == 0
+
+    def test_the_two_upper_bounds_are_accepted_together(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """60000/60000 is legal, so neither upper bound is tightened to keep the pair."""
+        worker_environment[RETRY_BASE_DELAY_ENVIRONMENT] = "60000"
+        worker_environment[RETRY_JITTER_ENVIRONMENT] = "60000"
+
+        settings = load_settings(worker_environment)
+
+        assert _declared(settings, "retry_base_delay_ms", RETRY_BASE_DELAY_ENVIRONMENT) == 60_000
+        assert _declared(settings, "retry_jitter_ms", RETRY_JITTER_ENVIRONMENT) == 60_000
+
+    @pytest.mark.parametrize(
+        ("env_name", "raw_value", "lower", "upper"),
+        (
+            (RETRY_BASE_DELAY_ENVIRONMENT, "0", 1, 60_000),
+            (RETRY_BASE_DELAY_ENVIRONMENT, "60001", 1, 60_000),
+            (RETRY_JITTER_ENVIRONMENT, "-1", 0, 60_000),
+            (RETRY_JITTER_ENVIRONMENT, "60001", 0, 60_000),
+        ),
+        ids=["base-zero", "base-above", "jitter-negative", "jitter-above"],
+    )
+    def test_an_out_of_range_timing_knob_is_a_boot_error_naming_key_and_bounds(
+        self,
+        worker_environment: dict[str, str],
+        env_name: str,
+        raw_value: str,
+        lower: int,
+        upper: int,
+    ) -> None:
+        """The refusal names the key and states its declared range, so the fix is obvious."""
+        worker_environment[env_name] = raw_value
+
+        with pytest.raises(ConfigError) as error:
+            load_settings(worker_environment)
+
+        message = str(error.value)
+
+        assert env_name in error.value.keys
+        assert re.search(rf"\b{lower}\b", message), (
+            f"the {env_name} error must state its lower bound {lower}, got {message!r}"
+        )
+        assert re.search(rf"\b{upper}\b", message), (
+            f"the {env_name} error must state its upper bound {upper}, got {message!r}"
+        )
+
+
+class TestTheRetryTimingPairIsCheckedAtBoot:
+    """U14 — a jitter above the base is refused at load, not when an item runs."""
+
+    def test_a_jitter_above_the_base_is_refused_naming_both_environment_keys(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """The work-model refuses the pair; the boot must refuse it first."""
+        worker_environment[RETRY_BASE_DELAY_ENVIRONMENT] = "100"
+        worker_environment[RETRY_JITTER_ENVIRONMENT] = "500"
+
+        with pytest.raises(ConfigError) as error:
+            load_settings(worker_environment)
+
+        assert set(error.value.keys) == {
+            RETRY_BASE_DELAY_ENVIRONMENT,
+            RETRY_JITTER_ENVIRONMENT,
+        }
+        assert RETRY_JITTER_PAIR_REASON in str(error.value), (
+            f"the pair refusal must state the rule in fixed words, got {str(error.value)!r}"
+        )
+
+    def test_the_pair_error_carries_no_value_from_the_environment(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """A boot error names keys and never echoes the configured numbers."""
+        worker_environment[RETRY_BASE_DELAY_ENVIRONMENT] = "100"
+        worker_environment[RETRY_JITTER_ENVIRONMENT] = "500"
+
+        with pytest.raises(ConfigError) as error:
+            load_settings(worker_environment)
+
+        message = str(error.value)
+        echoed = [value for value in ("100", "500") if value in message]
+
+        assert echoed == [], f"the boot error echoes environment values: {echoed}"
+
+    def test_a_jitter_equal_to_the_base_is_accepted(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """The pair rule is ``jitter <= base``, so equality is a legal delay window."""
+        worker_environment[RETRY_BASE_DELAY_ENVIRONMENT] = "100"
+        worker_environment[RETRY_JITTER_ENVIRONMENT] = "100"
+
+        settings = load_settings(worker_environment)
+
+        assert _declared(settings, "retry_base_delay_ms", RETRY_BASE_DELAY_ENVIRONMENT) == 100
+        assert _declared(settings, "retry_jitter_ms", RETRY_JITTER_ENVIRONMENT) == 100
+
+
+def _comment_block_above(lines: list[str], index: int) -> str:
+    """Return the contiguous comment lines directly above a template line.
+
+    Args:
+        lines: The template's lines.
+        index: The index of the ``NAME=value`` line.
+
+    Returns:
+        The comment text, joined with newlines, or the empty string.
+
+    """
+    block: list[str] = []
+    position = index - 1
+    while position >= 0 and lines[position].strip().startswith("#"):
+        block.append(lines[position].strip())
+        position -= 1
+    return "\n".join(reversed(block))
+
+
+class TestRetryTimingEnvironmentTemplate:
+    """U15 — ``.env.example`` documents both timing keys with range and default."""
+
+    @pytest.mark.parametrize(
+        ("env_name", "bounds", "default"),
+        (
+            (RETRY_BASE_DELAY_ENVIRONMENT, RETRY_BASE_DELAY_BOUNDS, RETRY_BASE_DELAY_DEFAULT),
+            (RETRY_JITTER_ENVIRONMENT, RETRY_JITTER_BOUNDS, RETRY_JITTER_DEFAULT),
+        ),
+        ids=["base-delay", "jitter"],
+    )
+    def test_the_template_documents_the_key_its_range_and_its_default(
+        self,
+        repo_root: Path,
+        env_name: str,
+        bounds: tuple[int, int],
+        default: int,
+    ) -> None:
+        """An operator reads the range and the default from the template, not the source."""
+        lines = (repo_root / ".env.example").read_text(encoding="utf-8").splitlines()
+        index = next(
+            (
+                position
+                for position, line in enumerate(lines)
+                if line.partition("=")[0].strip() == env_name
+            ),
+            None,
+        )
+
+        assert index is not None, (
+            f".env.example must document {env_name}, because a new Settings field "
+            "needs a line in the template (conventions §7)"
+        )
+        comment = _comment_block_above(lines, index)
+        assert f"Default: {default}" in comment, (
+            f"the {env_name} entry must state its default {default}, got {comment!r}"
+        )
+        assert f"{bounds[0]}-{bounds[1]}" in comment, (
+            f"the {env_name} entry must state its range {bounds[0]}-{bounds[1]}, got {comment!r}"
         )

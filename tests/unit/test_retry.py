@@ -1,4 +1,4 @@
-"""U3-U5 — the retry budget: the retryable set, the attempt count, the backoff, cancellation.
+"""U3-U6 — the retry budget: the retryable set, the attempt count, the backoff, cancellation.
 
 Contract: `docs/CONVENTIONS.md` §8.1 (each taxonomy code carries its ``retryable``
 flag) and §8 (every I/O call has a timeout; cancellation is honoured; nothing is
@@ -24,7 +24,11 @@ returns, and gives up on the budget or on a code the taxonomy marks non-retryabl
   ``runtime.retry.scheduled``, carrying the attempt that just failed (``attempt``),
   the taxonomy ``code`` and the awaited ``delayMs``; exhausting the budget logs
   exactly one ``warn`` line, ``runtime.retry.exhausted``, naming the code and the
-  attempt count.
+  attempt count;
+- ``build_retry_policy(*, live, settings)`` is the one source of a stage budget
+  (U6, OP-168 F7): the attempt cap is the live snapshot's ``max_attempts`` and the
+  two delay numbers are the ``Settings`` timing knobs, so no pipeline arm invents
+  its own policy and ``multiplier`` keeps this class's documented default.
 
 The module does not exist yet: this file is the specification the implementation
 is written against (conventions §2, RED).
@@ -34,13 +38,16 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import pytest
+from openpic_worker.config.settings import load_settings
 from openpic_worker.contracts.errors import ErrorCode
 from openpic_worker.logging.memory_sink import MemorySink
 from openpic_worker.logging.port import Logger
+from openpic_worker.runtime import retry as retry_module
 from openpic_worker.runtime.clock import fixed_clock
+from openpic_worker.runtime.config_channel import LiveConfig
 from openpic_worker.runtime.errors import ClassifiedError
 from openpic_worker.runtime.random import seeded_random
 from openpic_worker.runtime.retry import RetryPolicy, retry
@@ -48,6 +55,7 @@ from openpic_worker.runtime.retry import RetryPolicy, retry
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from openpic_worker.config.settings import Settings
     from openpic_worker.logging.port import LogRecord
 
 pytestmark = pytest.mark.unit
@@ -534,3 +542,148 @@ class TestTheRandomSeam:
     def test_two_seeds_diverge(self) -> None:
         """A seam that ignored its seed would make the jitter meaningless."""
         assert seeded_random(SEED).uniform(-1.0, 1.0) != seeded_random(SEED + 1).uniform(-1.0, 1.0)
+
+
+#: The space a live snapshot names. The factory reads none of it, so the value is
+#: only here to build a valid snapshot.
+SPACE = "space_detection_v1"
+
+#: The attempt ceilings the factory is pinned with: two different live answers.
+ATTEMPT_CAPS = (5, 9)
+
+#: The two Settings timing values the factory row injects.
+INJECTED_BASE_DELAY_MS = 900
+INJECTED_JITTER_MS = 40
+
+
+class _PolicyFactory(Protocol):
+    """The signature every pipeline arm calls for its one stage budget."""
+
+    def __call__(self, *, live: LiveConfig, settings: Settings) -> RetryPolicy:
+        """Build the stage budget from the live snapshot and the two timing knobs.
+
+        Args:
+            live: The applied configuration, whose ``max_attempts`` is the cap.
+            settings: The boot settings, whose two timing fields are the delays.
+
+        Returns:
+            The one policy every arm of the item shares.
+
+        """
+        ...
+
+
+def _factory() -> _PolicyFactory:
+    """Return the sanctioned stage-policy factory, or fail naming its contract.
+
+    Returns:
+        The callable the pipeline arms must use.
+
+    """
+    factory = getattr(retry_module, "build_retry_policy", None)
+    assert factory is not None, (
+        "openpic_worker.runtime.retry must expose "
+        "build_retry_policy(*, live: LiveConfig, settings: Settings) -> RetryPolicy, so "
+        "every pipeline arm builds the same stage budget"
+    )
+    return cast("_PolicyFactory", factory)
+
+
+def _live(max_attempts: int) -> LiveConfig:
+    """Build one applied live configuration at the given attempt ceiling.
+
+    Args:
+        max_attempts: The ceiling the configuration channel supplied.
+
+    Returns:
+        The frozen snapshot a pipeline arm would read.
+
+    """
+    return LiveConfig(
+        active_space_key=SPACE,
+        lease_minutes=10,
+        max_attempts=max_attempts,
+        pause_requested=False,
+    )
+
+
+def _settings(environment: dict[str, str], *, base_delay_ms: int, jitter_ms: int) -> Settings:
+    """Load one valid environment carrying the two timing knobs.
+
+    Args:
+        environment: A valid worker environment, one fresh copy per test.
+        base_delay_ms: The first delay the knob sets.
+        jitter_ms: The jitter window the knob sets.
+
+    Returns:
+        The validated, frozen settings.
+
+    """
+    environment["RETRY_BASE_DELAY_MS"] = str(base_delay_ms)
+    environment["RETRY_JITTER_MS"] = str(jitter_ms)
+    return load_settings(environment)
+
+
+class TestTheStagePolicyFactory:
+    """U6 — one typed source for the stage budget: the live cap and the two knobs."""
+
+    @pytest.mark.parametrize("max_attempts", ATTEMPT_CAPS)
+    def test_the_attempt_cap_comes_from_the_live_snapshot(
+        self, worker_environment: dict[str, str], max_attempts: int
+    ) -> None:
+        """A changed channel value must reach the very next policy the arm builds."""
+        policy = _factory()(
+            live=_live(max_attempts),
+            settings=_settings(
+                worker_environment,
+                base_delay_ms=INJECTED_BASE_DELAY_MS,
+                jitter_ms=INJECTED_JITTER_MS,
+            ),
+        )
+
+        assert isinstance(policy, RetryPolicy)
+        assert policy.max_attempts == max_attempts
+
+    def test_the_delay_numbers_come_from_the_settings_knobs(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """Host timing is an environment knob, so the factory copies both fields."""
+        policy = _factory()(
+            live=_live(ATTEMPT_CAPS[0]),
+            settings=_settings(
+                worker_environment,
+                base_delay_ms=INJECTED_BASE_DELAY_MS,
+                jitter_ms=INJECTED_JITTER_MS,
+            ),
+        )
+
+        assert policy.base_delay_ms == INJECTED_BASE_DELAY_MS
+        assert policy.jitter_ms == INJECTED_JITTER_MS
+
+    def test_the_multiplier_keeps_its_documented_default(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """Growth stays the class's 2.0 default, so no arm tunes it locally."""
+        policy = _factory()(
+            live=_live(ATTEMPT_CAPS[0]),
+            settings=_settings(
+                worker_environment,
+                base_delay_ms=INJECTED_BASE_DELAY_MS,
+                jitter_ms=INJECTED_JITTER_MS,
+            ),
+        )
+
+        assert policy.multiplier == 2.0
+
+    def test_the_factory_takes_its_two_inputs_by_keyword_only(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """A positional call would hide which snapshot and which settings were used."""
+        settings = _settings(
+            worker_environment,
+            base_delay_ms=INJECTED_BASE_DELAY_MS,
+            jitter_ms=INJECTED_JITTER_MS,
+        )
+
+        with pytest.raises(TypeError):
+            cast("Callable[..., object]", _factory())(_live(ATTEMPT_CAPS[0]), settings)

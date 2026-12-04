@@ -1400,6 +1400,55 @@ class TestTheReload:
             f"the replaced set must show {list(replaced_releases)}, got {list(releases)}"
         )
 
+    async def test_a_reload_installs_the_promoted_set_before_it_releases_the_replaced_sessions(
+        self, tmp_path: Path
+    ) -> None:
+        """Forbids the release-before-install ordering of a reload.
+
+        ADR-0015 §Decision runs the replaced set's release on the engine's one executor,
+        so an awaited release is a window in which a ``detect`` may be queued behind it.
+        The promotion must already be installed when that release starts, otherwise such
+        a ``detect`` reads ``self._sessions`` as the set being closed. A released
+        session therefore reads the engine's public ``model_keys`` at the moment it is
+        released: every read must already name the promoted pair. Awaiting the release
+        before the install lines makes every read the previous pair, because an ``await``
+        cannot return before the awaited work is done.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        current, promoted = _current_and_promoted()
+        harness = _harness(tmp_path, model_set=current, reload_sets=(promoted,))
+        await _loaded(harness)
+        replaced = [harness.factory.session(key) for key in _session_keys(harness)]
+
+        def served() -> ModelKeys:
+            """Return the model pair the engine serves right now.
+
+            Returns:
+                The engine's public ``model_keys`` at the moment of the read.
+
+            """
+            return harness.engine.model_keys
+
+        for session in replaced:
+            session.watch_model_keys(served)
+
+        await harness.engine.load(promoted, cache=harness.cache)
+
+        expected = ModelKeys(
+            detection=promoted.detection_key,
+            recognition=promoted.recognition_key,
+        )
+        observed = [session.close_model_keys for session in replaced]
+        assert observed == [[expected], [expected], [expected], [expected]], (
+            "a reload must install the promoted set before it releases the replaced "
+            "sessions, otherwise a detect submitted during the release runs on the "
+            "sessions being closed: each of the four releases must already read "
+            f"{expected!r} from the engine's model_keys, got {observed!r}"
+        )
+
 
 class TestTheExecutor:
     """U13 — one executor, built with the engine, and the work runs on its one thread."""
