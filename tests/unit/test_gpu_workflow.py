@@ -120,10 +120,13 @@ _KEY_VALUE = re.compile(
     r"""^(?P<quote>["']?)(?P<key>[\w.-]+)(?P=quote)[ \t]*:[ \t]*(?P<value>.*)$"""
 )
 
-#: A block-scalar header: ``|`` or ``>``, then an optional chomping indicator and an
-#: optional indentation indicator, in either order. YAML states the grammar, not a list,
-#: so ``|2``, ``|+2``, ``>2-`` and ``|9`` all open the body.
-_BLOCK_SCALAR_HEADER = re.compile(r"[|>][+-]?[1-9]?[+-]?")
+#: A block-scalar header: ``|`` or ``>``, then at most one chomping indicator and at most
+#: one indentation indicator, in either order. YAML states the grammar, not a list, so
+#: ``|2``, ``|+2``, ``>2-`` and ``|9`` all open the body, and ``|+-`` opens nothing.
+_BLOCK_SCALAR_HEADER = re.compile(r"[|>](?:[+-][1-9]?|[1-9][+-]?)?")
+
+#: The comment a header may carry: whitespace, then ``#``, and the line is the comment.
+_HEADER_COMMENT = re.compile(r"\s+#.*\Z")
 
 #: A heredoc opener in a shell script: the tag alone, never a variable.
 _HEREDOC_OPEN = re.compile(r"<<'(?P<tag>[A-Za-z_][A-Za-z0-9_]*)'")
@@ -162,6 +165,7 @@ class _StepReader:
 
     steps: list[_Step] = field(default_factory=list)
     block: int | None = None
+    job: int | None = None
     item: int | None = None
     name: str = ""
     body: list[str] = field(default_factory=list)
@@ -181,6 +185,7 @@ class _StepReader:
             none and ``run`` is empty for a step that runs no shell.
 
         """
+        self.job = _job_key_indent(text.splitlines())
         for number, line in enumerate(text.splitlines(), start=1):
             self.number = number
             self._feed(line)
@@ -206,8 +211,13 @@ class _StepReader:
     def _open_block(self, content: str, indent: int) -> None:
         """Start reading a ``steps:`` block, however its key is spelled.
 
+        Args:
+            content: The stripped line.
+            indent: The line's indentation.
+
         A key is the same key quoted or padded, so the block opens on the normalised
-        name rather than on one spelling of the line.
+        name rather than on one spelling of the line, and only at the job's own key
+        level: a ``steps:`` key nested inside another block of the job is left alone.
 
         Raises:
             WorkflowShapeError: When the ``steps:`` key carries an inline value. A
@@ -216,7 +226,7 @@ class _StepReader:
 
         """
         pair = _key_value(content)
-        if pair is None or pair[0] != "steps":
+        if pair is None or pair[0] != "steps" or indent != self.job:
             return
         if pair[1] and not pair[1].startswith("#"):
             message = (
@@ -323,9 +333,10 @@ class _StepReader:
             )
             raise WorkflowShapeError(message)
         self.run_seen = True
-        if _BLOCK_SCALAR_HEADER.fullmatch(value) is not None:
+        header = _HEADER_COMMENT.sub("", value)
+        if _BLOCK_SCALAR_HEADER.fullmatch(header) is not None:
             self.floor = indent
-        elif value.startswith(("|", ">")):
+        elif header.startswith(("|", ">")):
             message = (
                 f"line {self.number}: `run: {value}` is not a block-scalar header YAML "
                 "allows — `|` or `>`, then an optional chomping indicator and an optional "
@@ -623,6 +634,42 @@ def _indentation(line: str) -> int:
 
     """
     return len(line) - len(line.lstrip(" "))
+
+
+def _job_key_indent(lines: list[str]) -> int | None:
+    """Return the indentation of a job's own keys, or ``None`` when there is no job.
+
+    The first key inside the ``jobs:`` block names a job; the job's own keys are the
+    next key level deeper, which is where a job declares its steps. A reader that
+    opened a ``steps:`` key anywhere would read a key that merely shares the name.
+
+    Args:
+        lines: The document's lines.
+
+    Returns:
+        The indentation of the first job's keys, or ``None`` when the document
+        declares no job the reader can see.
+
+    """
+    name: int | None = None
+    in_jobs = False
+    for line in lines:
+        content = line.strip()
+        if not content or content.startswith("#") or content.startswith("-"):
+            continue
+        indent = _indentation(line)
+        if indent == 0:
+            pair = _key_value(content)
+            in_jobs = pair is not None and pair[0] == "jobs"
+            name = None
+            continue
+        if not in_jobs:
+            continue
+        if name is None:
+            name = indent
+        else:
+            return indent
+    return None
 
 
 def _steps(text: str) -> list[_Step]:
