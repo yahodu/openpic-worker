@@ -83,6 +83,9 @@ PROVIDERS_FOR = {
     Device.cpu: ("CPUExecutionProvider",),
 }
 
+#: The §6.5 shapes a log line may never carry: presigned-URL query keys and a secret.
+_SECRET_MARKERS = ("X-Amz-Signature", "sig=", "token=", "exp=")
+
 #: The work-item id every failure row is reported for; a fixed 24-hex ObjectId.
 ITEM_ID = "0123456789abcdef01234567"
 
@@ -373,10 +376,17 @@ class TestTheLoadLine:
             f"(ADR-0017 §3), got {payload.get('packs')!r}"
         )
 
-    async def test_the_load_line_names_provenance_without_a_model_key_or_a_cache_path(
+    async def test_the_load_line_names_no_cache_path_and_no_secret_marker(
         self, tmp_path: Path
     ) -> None:
-        """The line reaches the operator's sink, so it may not carry a path or a key.
+        """The line reaches the operator's sink, so it may carry no path and no secret.
+
+        The four registry model keys are **not** forbidden: the delivered line already
+        names them as ``models`` (role -> model key), and conventions §6.5, the
+        authoritative redaction list, does not list them. What §6.5 does forbid is a
+        cache path, a presigned URL query string and a secret, so those are what this
+        spec measures — beside a positive check that the delivered ``models`` fact
+        survives.
 
         Args:
             tmp_path: The one writable directory the model cache may use.
@@ -397,13 +407,57 @@ class TestTheLoadLine:
             "this spec judges the provenance the line adds, so the line must carry the "
             f"'packs' fact first; got fields {sorted(payload)}"
         )
+        assert payload.get("models") == dict(
+            zip(
+                # The delivered field spells the landmark role ``landmark`` (its
+                # ``ModelRole`` value is ``landmark2d``), so the delivered names are
+                # pinned as they are: a rename would break an operator's query.
+                ("detection", "landmark", "attribute", "recognition"),
+                _model_keys(model_set),
+                strict=True,
+            )
+        ), (
+            "the delivered 'models' fact (role -> model key) must survive the provenance "
+            f"addition, got {payload.get('models')!r}"
+        )
         serialized = json.dumps(payload)
-        leaked = [
-            token for token in (*_model_keys(model_set), str(tmp_path)) if token in serialized
-        ]
+        forbidden = (str(tmp_path), *_SECRET_MARKERS)
+        leaked = [token for token in forbidden if token in serialized]
         assert leaked == [], (
-            "the load line must name provenance, never a model path or a cache key: "
-            f"got {leaked} in {serialized}"
+            "the load line must name provenance, never a cache path, a presigned URL or "
+            f"a secret (conventions §6.5): got {leaked} in {serialized}"
+        )
+
+    async def test_the_load_line_carries_the_engines_answer_not_a_host_side_guess(
+        self, tmp_path: Path
+    ) -> None:
+        """The provider order comes from the engine, not from a device table in the host.
+
+        A host-side ``device -> providers`` mapping would answer
+        ``["CUDAExecutionProvider", "CPUExecutionProvider"]`` for a CUDA device. This
+        engine asked its runtime for the CPU provider only, so a line carrying anything
+        but ``["CPUExecutionProvider"]`` was re-derived rather than read (ADR-0017 §7).
+
+        Args:
+            tmp_path: The one writable directory the model cache may use.
+
+        """
+        harness = _harness(
+            tmp_path, device=Device.cuda, requested_providers=("CPUExecutionProvider",)
+        )
+
+        await harness.host.load()
+
+        records = records_for(harness.sink, MODEL_LOADED_EVENT)
+        assert len(records) == 1, (
+            f"load must write exactly one {MODEL_LOADED_EVENT!r} line, got "
+            f"{[record.event for record in harness.sink.records]}"
+        )
+        payload = records[0].model_dump(mode="json")
+        assert payload.get("executionProviders") == ["CPUExecutionProvider"], (
+            "the load line must carry the engine's own answer, not the order a "
+            f"host-side table would infer for {Device.cuda.value}: got "
+            f"{payload.get('executionProviders')!r}"
         )
 
 
