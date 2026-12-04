@@ -38,12 +38,14 @@ exactly one spec. The same split holds for the two constants the scripts define 
 ``MODEL_KEYS`` belongs to the cache-key spec and ``EXPECTED_TESTS`` to the count spec.
 
 The header that opens a ``run:`` body is read by its grammar, not by a list: ``|`` or
-``>`` followed by a legal chomping indicator and a legal indentation indicator, in
-either order, is a block scalar, and a header-shaped value YAML does not allow is
-*reported* rather than run as a shell. ``steps:`` and ``jobs:`` are matched as keys, so
-their quoting, the space before the colon and a trailing comment never hide the block
-they name — and a ``steps:`` line inside a shell body is body text, because the block is
-already open.
+``>`` followed by at most one chomping indicator and at most one indentation indicator,
+in either order, is a block scalar, and a header-shaped value YAML does not allow is
+*reported* rather than run as a shell. A comment written after the header is the
+comment, never part of the body it opens. ``steps:`` and ``jobs:`` are matched as keys,
+so their quoting, the space before the colon and a trailing comment never hide the block
+they name — a ``steps:`` line inside a shell body is body text, because the block is
+already open, and only the ``steps:`` key at a job's own key level opens the step list,
+so a key that merely shares the name inside another block is left alone.
 """
 
 from __future__ import annotations
@@ -118,10 +120,13 @@ _KEY_VALUE = re.compile(
     r"""^(?P<quote>["']?)(?P<key>[\w.-]+)(?P=quote)[ \t]*:[ \t]*(?P<value>.*)$"""
 )
 
-#: A block-scalar header: ``|`` or ``>``, then an optional chomping indicator and an
-#: optional indentation indicator, in either order. YAML states the grammar, not a list,
-#: so ``|2``, ``|+2``, ``>2-`` and ``|9`` all open the body.
-_BLOCK_SCALAR_HEADER = re.compile(r"[|>][+-]?[1-9]?[+-]?")
+#: A block-scalar header: ``|`` or ``>``, then at most one chomping indicator and at most
+#: one indentation indicator, in either order. YAML states the grammar, not a list, so
+#: ``|2``, ``|+2``, ``>2-`` and ``|9`` all open the body, and ``|+-`` opens nothing.
+_BLOCK_SCALAR_HEADER = re.compile(r"[|>](?:[+-][1-9]?|[1-9][+-]?)?")
+
+#: The comment a header may carry: whitespace, then ``#``, and the line is the comment.
+_HEADER_COMMENT = re.compile(r"\s+#.*\Z")
 
 #: A heredoc opener in a shell script: the tag alone, never a variable.
 _HEREDOC_OPEN = re.compile(r"<<'(?P<tag>[A-Za-z_][A-Za-z0-9_]*)'")
@@ -160,6 +165,7 @@ class _StepReader:
 
     steps: list[_Step] = field(default_factory=list)
     block: int | None = None
+    job: int | None = None
     item: int | None = None
     name: str = ""
     body: list[str] = field(default_factory=list)
@@ -179,6 +185,7 @@ class _StepReader:
             none and ``run`` is empty for a step that runs no shell.
 
         """
+        self.job = _job_key_indent(text.splitlines())
         for number, line in enumerate(text.splitlines(), start=1):
             self.number = number
             self._feed(line)
@@ -204,8 +211,13 @@ class _StepReader:
     def _open_block(self, content: str, indent: int) -> None:
         """Start reading a ``steps:`` block, however its key is spelled.
 
+        Args:
+            content: The stripped line.
+            indent: The line's indentation.
+
         A key is the same key quoted or padded, so the block opens on the normalised
-        name rather than on one spelling of the line.
+        name rather than on one spelling of the line, and only at the job's own key
+        level: a ``steps:`` key nested inside another block of the job is left alone.
 
         Raises:
             WorkflowShapeError: When the ``steps:`` key carries an inline value. A
@@ -214,7 +226,7 @@ class _StepReader:
 
         """
         pair = _key_value(content)
-        if pair is None or pair[0] != "steps":
+        if pair is None or pair[0] != "steps" or indent != self.job:
             return
         if pair[1] and not pair[1].startswith("#"):
             message = (
@@ -321,9 +333,10 @@ class _StepReader:
             )
             raise WorkflowShapeError(message)
         self.run_seen = True
-        if _BLOCK_SCALAR_HEADER.fullmatch(value) is not None:
+        header = _HEADER_COMMENT.sub("", value)
+        if _BLOCK_SCALAR_HEADER.fullmatch(header) is not None:
             self.floor = indent
-        elif value.startswith(("|", ">")):
+        elif header.startswith(("|", ">")):
             message = (
                 f"line {self.number}: `run: {value}` is not a block-scalar header YAML "
                 "allows — `|` or `>`, then an optional chomping indicator and an optional "
@@ -621,6 +634,42 @@ def _indentation(line: str) -> int:
 
     """
     return len(line) - len(line.lstrip(" "))
+
+
+def _job_key_indent(lines: list[str]) -> int | None:
+    """Return the indentation of a job's own keys, or ``None`` when there is no job.
+
+    The first key inside the ``jobs:`` block names a job; the job's own keys are the
+    next key level deeper, which is where a job declares its steps. A reader that
+    opened a ``steps:`` key anywhere would read a key that merely shares the name.
+
+    Args:
+        lines: The document's lines.
+
+    Returns:
+        The indentation of the first job's keys, or ``None`` when the document
+        declares no job the reader can see.
+
+    """
+    name: int | None = None
+    in_jobs = False
+    for line in lines:
+        content = line.strip()
+        if not content or content.startswith("#") or content.startswith("-"):
+            continue
+        indent = _indentation(line)
+        if indent == 0:
+            pair = _key_value(content)
+            in_jobs = pair is not None and pair[0] == "jobs"
+            name = None
+            continue
+        if not in_jobs:
+            continue
+        if name is None:
+            name = indent
+        else:
+            return indent
+    return None
 
 
 def _steps(text: str) -> list[_Step]:
@@ -1543,6 +1592,30 @@ _UNREADABLE_BLOCK_SCALAR_HEADERS: tuple[tuple[str, str], ...] = (
     ("trailing-text", ">2x"),
 )
 
+#: Every legal header followed by a comment, with its own label. YAML allows a comment
+#: after the header that opens a block scalar, so the comment is the comment and the
+#: body below it is the step's shell. Built from :data:`_BLOCK_SCALAR_HEADERS` so the
+#: rows cannot become a list of the spellings the card happened to name.
+_COMMENTED_BLOCK_SCALAR_HEADERS: tuple[tuple[str, str], ...] = (
+    *(
+        (f"{identifier}-commented", f"{header}  # a comment")
+        for identifier, header in _BLOCK_SCALAR_HEADERS
+    ),
+    # Beyond the card's list on purpose: a comment may carry no text at all.
+    ("literal-empty-comment", "|  #"),
+)
+
+#: Header-shaped ``run:`` values with two chomping indicators, with their own labels.
+#: YAML allows at most one chomping indicator and at most one indentation indicator, in
+#: either order, so every row is a header-shaped value the reader must report rather
+#: than read.
+_DOUBLE_CHOMPING_HEADERS: tuple[tuple[str, str], ...] = (
+    ("plus-minus", "|+-"),
+    ("minus-plus", ">-+"),
+    ("plus-plus", "|++"),
+    ("minus-minus", ">--"),
+)
+
 #: The spellings a block key may take; ``{}`` marks the key's own name and ``bare`` is
 #: the spelling the shipped file uses.
 _BLOCK_KEY_SPELLINGS: tuple[tuple[str, str], ...] = (
@@ -1568,6 +1641,46 @@ jobs:
           PY
           .venv/bin/python snippet.yml
       - run: .venv/bin/python -m pytest -m gpu -q
+"""
+
+#: A job whose ``env:`` carries a key named ``steps:`` with an inline value. Only the
+#: key at the job's own level opens the step list, so the nested key is left alone and
+#: both real steps are read.
+_NESTED_STEPS_KEY_DOCUMENT = """\
+jobs:
+  gpu:
+    runs-on: [self-hosted, gpu]
+    env:
+      steps: a value
+    steps:
+      - name: Sync the GPU runtime
+        run: uv sync --frozen --extra inference-gpu
+      - run: .venv/bin/python -m pytest -m gpu -q
+"""
+
+#: The same nesting, but the nested key opens a block: a reader that opens here reads
+#: the ``env:`` entries as steps and loses both real ones.
+_NESTED_STEPS_BLOCK_DOCUMENT = """\
+jobs:
+  gpu:
+    runs-on: [self-hosted, gpu]
+    env:
+      steps:
+        - name: not a step
+        - run: echo env only
+    steps:
+      - name: Sync the GPU runtime
+        run: uv sync --frozen --extra inference-gpu
+      - run: .venv/bin/python -m pytest -m gpu -q
+"""
+
+#: A job whose only ``steps:`` key is nested inside ``env:``: the job declares no steps.
+_NESTED_STEPS_KEY_ONLY_DOCUMENT = """\
+jobs:
+  gpu:
+    runs-on: [self-hosted, gpu]
+    env:
+      steps: a value
 """
 
 #: A nested block sequence inside a step: the reader refuses it rather than guess.
@@ -1705,6 +1818,42 @@ def test_the_step_reader_reads_an_all_extras_sync_under_every_block_scalar_heade
 
 @pytest.mark.parametrize(
     "header",
+    [pytest.param(header, id=identifier) for identifier, header in _COMMENTED_BLOCK_SCALAR_HEADERS],
+)
+def test_the_step_reader_reads_the_body_below_a_commented_block_scalar_header(
+    header: str,
+) -> None:
+    """A comment after a legal header is the comment, never the shell it opens.
+
+    YAML allows a comment after the header that opens a block scalar, so refusing the
+    header refuses a legal workflow, and taking the header for the shell certifies a
+    step whose real command is never judged. The comment is not part of the body
+    either: the body is the line below the key, dedented.
+
+    Args:
+        header: A legal block-scalar header with a trailing comment.
+
+    """
+    command = "uv run python -m pytest -m gpu -q"
+    observed = [
+        (step.name, step.run)
+        for step in _steps(_workflow_after_the_sync(_block_scalar_item(header, command)))
+    ]
+
+    assert observed == [
+        ("Sync the GPU runtime", "uv sync --frozen --extra inference-gpu"),
+        ("", command),
+    ], (
+        f"`run: {header}` opens a block scalar whose header carries a comment, so the "
+        "command below it is the step's own shell and the comment is never part of it; a "
+        "reader that takes the header for the shell certifies a step it never judged, and "
+        "a reader that refuses the comment refuses a legal workflow; the reader saw "
+        f"{observed}"
+    )
+
+
+@pytest.mark.parametrize(
+    "header",
     [
         pytest.param(header, id=identifier)
         for identifier, header in _UNREADABLE_BLOCK_SCALAR_HEADERS
@@ -1728,6 +1877,36 @@ def test_the_step_reader_reports_a_run_header_that_is_not_a_block_scalar(header:
         "cannot be read at all; the reader must report the line it could not read — name "
         f"line 7 and quote the header — instead of taking it for the shell, and it said "
         f"{message!r}"
+    )
+
+
+@pytest.mark.parametrize(
+    "header",
+    [pytest.param(header, id=identifier) for identifier, header in _DOUBLE_CHOMPING_HEADERS],
+)
+def test_the_step_reader_reports_a_header_with_two_chomping_indicators(header: str) -> None:
+    """A header carrying two chomping indicators is reported with its line, never read.
+
+    YAML allows one chomping indicator and one indentation indicator, in either order,
+    so ``|+-`` is header-shaped and illegal: a grammar that admits a second indicator
+    reads the body under a header no YAML parser would accept. The step's shell is then
+    judged under a shape the file does not mean, which is the one thing this reader
+    reports instead of guessing.
+
+    Args:
+        header: A ``|``- or ``>``-shaped value with two chomping indicators.
+
+    """
+    command = "uv run python -m pytest -m gpu -q"
+
+    with pytest.raises(WorkflowShapeError) as raised:
+        _steps(_workflow_after_the_sync(_block_scalar_item(header, command)))
+
+    message = str(raised.value)
+    assert re.search(rf"line 7\b.*{re.escape(header)}", message), (
+        f"`run: {header}` carries two chomping indicators, which no YAML block-scalar "
+        "header allows, so the reader must report the line it could not read — name line 7 "
+        f"and quote the header — instead of reading a body under it, and it said {message!r}"
     )
 
 
@@ -1801,6 +1980,66 @@ def test_a_steps_key_inside_a_shell_body_does_not_open_the_block() -> None:
         "a `steps:` line inside an open `run:` body is the shell's own text, because the block "
         "opened at the first `steps:` key; a reader that re-opens the block on the body line "
         "loses the step that wrote it and the step that follows; the reader saw " + repr(observed)
+    )
+
+
+def test_a_steps_key_nested_inside_another_job_key_does_not_open_the_step_list() -> None:
+    """A ``steps:`` key deeper than the job's own key level is not the step list.
+
+    The step list opens on the ``steps:`` key at a job's own key level — the shallowest
+    key indentation inside the job — because that is where a job declares its steps. A
+    key that merely shares the name inside another block (``env:`` here) is left alone:
+    it neither opens the list nor is refused, so a legal workflow whose ``env:`` happens
+    to carry a ``steps:`` entry reads exactly the steps the job declares.
+    """
+    observed = [(step.name, step.run) for step in _steps(_NESTED_STEPS_KEY_DOCUMENT)]
+
+    assert observed == [
+        ("Sync the GPU runtime", "uv sync --frozen --extra inference-gpu"),
+        ("", ".venv/bin/python -m pytest -m gpu -q"),
+    ], (
+        "a `steps:` key nested inside another key of the job is not the job's step list: "
+        "only the key at the job's own level opens it, and the nested one is left alone "
+        "rather than read or refused; a reader that opens it reads the wrong steps, and a "
+        f"reader that refuses it rejects a legal workflow; the reader saw {observed}"
+    )
+
+
+def test_a_steps_block_nested_inside_another_job_key_does_not_replace_the_step_list() -> None:
+    """A nested ``steps:`` block must not take the list the job's own key opens.
+
+    If the reader opens the block on the nested key, the job's own ``steps:`` key ends
+    that block and every item below it is dropped, so the guard judges the ``env:``
+    entries and never sees the steps the lane runs.
+    """
+    observed = [(step.name, step.run) for step in _steps(_NESTED_STEPS_BLOCK_DOCUMENT)]
+
+    assert observed == [
+        ("Sync the GPU runtime", "uv sync --frozen --extra inference-gpu"),
+        ("", ".venv/bin/python -m pytest -m gpu -q"),
+    ], (
+        "a `steps:` block nested inside `env:` is not the job's step list; opening it "
+        "there ends the block at the job's own `steps:` key, drops both items that follow "
+        "and hands the guard the `env:` entries instead — leaving every step spec judging "
+        f"a step the lane never runs; the reader saw {observed}"
+    )
+
+
+def test_a_job_whose_only_steps_key_is_nested_declares_no_steps() -> None:
+    """A nested ``steps:`` is left alone even when the job declares no list of its own.
+
+    The other direction of the same decision: the nested key is not read as the list,
+    and it is not a shape the reader reports either, so the job reads as a job with no
+    steps — which every step spec fails on loudly — rather than as a document the reader
+    refused.
+    """
+    observed = [(step.name, step.run) for step in _steps(_NESTED_STEPS_KEY_ONLY_DOCUMENT)]
+
+    assert observed == [], (
+        "a job whose only `steps:` key sits inside `env:` declares no steps of its own; "
+        "the nested key is left alone, so the reader returns no steps and the step specs "
+        "fail on the empty list instead of the reader refusing a legal document; the "
+        f"reader saw {observed}"
     )
 
 
