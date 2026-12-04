@@ -16,6 +16,7 @@ session factory is a seam and the vendor is reached only when a real load runs.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import importlib
 from concurrent.futures import ThreadPoolExecutor
@@ -215,8 +216,10 @@ class OnnxInferenceEngine:
         lease renewal running (ADR-0015, conventions §8).
 
         A successful load releases the sessions it replaces, exactly once and only after
-        the new set is complete; a failed one leaves the previous set open and serving
-        (ADR-0015 Consequences).
+        the new set is installed; a failed one leaves the previous set open and serving
+        (ADR-0015 Consequences). The release is blocking vendor work too, so it runs on
+        the same one executor — behind any run already queued there — and a release that
+        raises is best effort: the promotion stands and only that session leaks.
 
         Args:
             model_set: The resolved set this process serves.
@@ -260,8 +263,7 @@ class OnnxInferenceEngine:
                 session.close()
             message = f"the model set for space {model_set.space_key!r} could not be loaded"
             raise ModelLoadFailed(message) from error
-        for replaced in self._sessions.values():
-            replaced.close()
+        replaced = tuple(self._sessions.values())
         self._profiles = dict(profiles)
         self._sessions = sessions
         self._model_set = model_set
@@ -270,6 +272,25 @@ class OnnxInferenceEngine:
             detection=model_set.detection_key,
             recognition=model_set.recognition_key,
         )
+        if replaced:
+            await loop.run_in_executor(self._executor, functools.partial(self._release, replaced))
+
+    def _release(self, replaced: Sequence[Session]) -> None:
+        """Release every session the load replaced, one failure not stopping the rest.
+
+        The promoted set is already installed when this runs, so a retired session whose
+        vendor release raises is a degraded release, never a failed load: the promotion
+        stands, the engine keeps serving it and the failed session is the only leak.
+
+        Args:
+            replaced: The sessions this load replaced, in the order they were built.
+
+        """
+        for session in replaced:
+            # Best effort (ADR-0015): the promoted set already serves, so nothing here
+            # may fail the load.
+            with contextlib.suppress(Exception):
+                session.close()
 
     def detect(self, image: bytes) -> tuple[FaceDetection, ...]:
         """Return the faces one image holds, letterboxed and decoded in source pixels.
