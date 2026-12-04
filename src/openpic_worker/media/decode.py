@@ -5,17 +5,20 @@ strip EXIF before any analysis) and §8.1 (a refusal is a taxonomy code), plus
 `docs/API Contract.md` §5.1.1 (the allow-list and ``maxFileBytes``) and ADR-0018 D3
 (the guard order) and D4 (the code mapping).
 
-The order is the security property, not an implementation detail: the byte cap runs
-**before any parse**, the pixel cap runs on the measured header **before the pixel
-decode**, and only the stripped working copy is decoded. An allow-listed container
-the strip cannot cover (HEIC/HEIF, whose metadata needs a HEIF plugin to strip) is
-refused as ``unsupported_format`` once the byte cap has admitted it, because no
-stripped working copy of it exists and its GPS fields must not reach the engine
-(conventions §9, ADR-0016 D6 and its amendment of 2026-12-04); one over the byte cap
-is a ``corrupt_image`` cap breach before its container is consulted. Every refusal
-raised after the sniff carries the container it identified. `ImageDecoder` is the seam
-that lets a spec prove that order and inject a transient failure without a real
-bomb; a real 3-gigapixel payload is the attack, not a fixture.
+The order is the security property, not an implementation detail: ``sniff_magic``
+identifies the container first, and a payload whose magic it does not recognise is
+``unsupported_format`` whatever its size. An allow-listed payload then meets the
+byte cap **before any parse** and before the unstrippable-container refusal, so one
+over the byte cap is a ``corrupt_image`` cap breach even when it is HEIC/HEIF; the
+pixel cap runs on the measured header **before the pixel decode**, and only the
+stripped working copy is decoded. A container the strip cannot cover (HEIC/HEIF,
+whose metadata needs a HEIF plugin to strip) is refused as ``unsupported_format``
+once the byte cap has admitted it, because no stripped working copy of it exists and
+its GPS fields must not reach the engine (conventions §9, ADR-0016 D6 and its
+amendment of 2026-12-04). Every refusal raised after the sniff carries the
+container it identified. `ImageDecoder` is the seam that lets a spec prove that
+order and inject a transient failure without a real bomb; a real 3-gigapixel
+payload is the attack, not a fixture.
 """
 
 from __future__ import annotations
@@ -146,12 +149,15 @@ def decode_image(
 ) -> DecodedImage:
     """Turn untrusted bytes into a stripped, bounded working copy.
 
-    The byte cap runs before any parse, so it classifies an over-cap payload before
-    its container is consulted; the pixel cap runs on the measured header before the
-    pixel decode, and the strip runs before the decode, so the returned bytes carry
-    no metadata. A HEIC/HEIF payload the caps admit is refused instead, because its
-    metadata cannot be stripped without a HEIF plugin, so it never yields a working
-    copy (ADR-0016 D6 and its amendment of 2026-12-04).
+    ``sniff_magic`` identifies the container first, so an unrecognised payload is
+    ``unsupported_format`` whatever its size. An allow-listed payload then meets the
+    byte cap before any parse and before the unstrippable-container refusal, so an
+    over-cap one is a ``corrupt_image`` cap breach (HEIC/HEIF included); the pixel
+    cap runs on the measured header before the pixel decode, and the strip runs
+    before the decode, so the returned bytes carry no metadata. A HEIC/HEIF payload
+    the caps admit is refused instead, because its metadata cannot be stripped
+    without a HEIF plugin, so it never yields a working copy (ADR-0016 D6 and its
+    amendment of 2026-12-04).
 
     Args:
         raw: The untrusted payload.
