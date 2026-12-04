@@ -27,7 +27,7 @@ import asyncio
 import contextlib
 import json
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -36,6 +36,7 @@ from factories.inference import (
     ATTRIBUTE_KEY,
     DETECTION_KEY,
     LANDMARK_KEY,
+    PACK_REPO,
     PROMOTED_SUFFIX,
     RECOGNITION_KEY,
     SPACE_A,
@@ -44,13 +45,15 @@ from factories.inference import (
 from fakes.inference_engine import CountingDownloader, RecordingEngine, ScriptedResolver
 from fixtures.inference_contract import FACE_PAYLOAD, build_model_set, memory_logger
 from fixtures.log_records import records_for
+from openpic_worker.adapters.inference.onnx import OnnxInferenceEngine
 from openpic_worker.boot import main
 from openpic_worker.config.settings import load_settings
 from openpic_worker.contracts.errors import ErrorCode
 from openpic_worker.contracts.inference import Device
-from openpic_worker.contracts.work_items import ModelKeys
+from openpic_worker.contracts.work_items import ModelKeys, ModelSource
 from openpic_worker.inference.lifecycle import EngineHost, EngineStartupError, start_engine
 from openpic_worker.inference.model_cache import ModelCache
+from openpic_worker.inference.registry import REQUIRED_ROLES
 from openpic_worker.pipeline.outcome import ItemResult, PipelineStatus, reduce_result
 from openpic_worker.ports.inference import InferenceTimeout, ModelLoadFailed, OutOfMemory
 from openpic_worker.runtime.errors import to_taxonomy
@@ -59,6 +62,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
+    from openpic_worker.inference.registry import ModelSet
     from openpic_worker.logging.memory_sink import MemorySink
     from openpic_worker.logging.port import Logger
 
@@ -72,6 +76,12 @@ MODEL_LOADED_EVENT = "inference.model_loaded"
 
 #: The one line a startup load failure writes, at ``fatal`` (conventions §6.2).
 MODEL_LOAD_FAILED_EVENT = "inference.model_load_failed"
+
+#: The provider order ADR-0017 §7 pins per device, which the load line must carry.
+PROVIDERS_FOR = {
+    Device.cuda: ("CUDAExecutionProvider", "CPUExecutionProvider"),
+    Device.cpu: ("CPUExecutionProvider",),
+}
 
 #: The work-item id every failure row is reported for; a fixed 24-hex ObjectId.
 ITEM_ID = "0123456789abcdef01234567"
@@ -107,6 +117,9 @@ class HostHarness:
 def _harness(
     tmp_path: Path,
     *,
+    device: Device = Device.cuda,
+    requested_providers: tuple[str, ...] = PROVIDERS_FOR[Device.cuda],
+    default_set: ModelSet | None = None,
     block_seconds: float = 0.0,
     load_failure: BaseException | None = None,
     detect_failure: BaseException | None = None,
@@ -115,6 +128,10 @@ def _harness(
 
     Args:
         tmp_path: The one writable directory the model cache may use.
+        device: The device the double engine reports.
+        requested_providers: The provider order the double engine asked its runtime
+            for, which the load line must carry (ADR-0017 §7).
+        default_set: The set the resolver answers when no space is named.
         block_seconds: How long one detection blocks its thread.
         load_failure: The failure a load raises instead of loading.
         detect_failure: The failure a detection raises instead of detecting.
@@ -123,21 +140,23 @@ def _harness(
         The host and every seam it was built from.
 
     """
+    served = build_model_set() if default_set is None else default_set
     resolver = ScriptedResolver(
         by_space={
             SPACE_A: build_model_set(),
             SPACE_B: build_model_set(space_key=SPACE_B, suffix=PROMOTED_SUFFIX),
         },
-        default=build_model_set(),
+        default=served,
     )
     downloader = CountingDownloader()
     logger, sink = memory_logger()
     cache = ModelCache(cache_dir=tmp_path / "model-cache", downloader=downloader)
     engine = RecordingEngine(
-        device=Device.cuda,
+        device=device,
         block_seconds=block_seconds,
         load_failure=load_failure,
         detect_failure=detect_failure,
+        requested_providers=requested_providers,
     )
     host = EngineHost(engine=engine, resolver=resolver, cache=cache, logger=logger)
     return HostHarness(
@@ -167,6 +186,41 @@ def _startup(host: EngineHost) -> Callable[[Logger], Awaitable[None]]:
         await start_engine(host, logger)
 
     return start
+
+
+def _served_set() -> ModelSet:
+    """Return the shipped set with one distinct revision per role.
+
+    The shipped fixture names one revision on all four rows, so a load line that copied
+    one role's provenance four times would pass a weaker pin. Moving each role's revision
+    makes "each role's own revision" measurable (ADR-0017 §3).
+
+    Returns:
+        The resolved set, its rows naming the shipped pack at a per-role revision.
+
+    """
+    sources = {
+        role: ModelSource(repo=PACK_REPO, revision=f"rev-{role.value}") for role in REQUIRED_ROLES
+    }
+    return replace(build_model_set(), sources=sources)
+
+
+def _model_keys(model_set: ModelSet) -> tuple[str, ...]:
+    """Return the four model keys the set carries, in the load order.
+
+    Args:
+        model_set: The resolved set whose keys are read.
+
+    Returns:
+        The four cache keys.
+
+    """
+    return (
+        model_set.detection_key,
+        model_set.landmark_key,
+        model_set.attribute_key,
+        model_set.recognition_key,
+    )
 
 
 class TestTheLoadOnceRule:
@@ -221,6 +275,169 @@ class TestTheLoadOnceRule:
         )
         assert len(records_for(harness.sink, MODEL_LOADED_EVENT)) == 2, (
             "each load is one lifecycle line"
+        )
+
+
+class TestTheLoadLine:
+    """U-C — the documented load line names the space, every role's pack and the providers.
+
+    ADR-0017 §3 makes ``revision`` provenance that is carried into logs, and §7 fixes the
+    provider order per device. Conventions §6.4 documents exactly one load event,
+    ``inference.model_loaded``, which the host already writes; the provenance is added to
+    that line instead of emitting a second ``info`` event for the same lifecycle fact
+    (§6.2). The fields avoid the two names already spoken for: ``models`` is role -> model
+    key on this line, and ``providers`` is the five service providers on the ready line
+    (``boot.py``).
+    """
+
+    async def test_the_load_line_names_the_space_it_serves(self, tmp_path: Path) -> None:
+        """One load is one ``info`` line, and it names the space it serves.
+
+        Args:
+            tmp_path: The one writable directory the model cache may use.
+
+        """
+        harness = _harness(tmp_path)
+
+        await harness.host.load()
+
+        events = [record.event for record in harness.sink.records if record.level == "info"]
+        assert events == [MODEL_LOADED_EVENT], (
+            "one lifecycle fact is one info line (conventions §6.2): a load must not add "
+            f"a second load event beside {MODEL_LOADED_EVENT}, got {events}"
+        )
+        payload = records_for(harness.sink, MODEL_LOADED_EVENT)[0].model_dump(mode="json")
+        assert payload.get("spaceKey") == SPACE_A, (
+            f"the load line must name the space it serves, got {payload.get('spaceKey')!r}"
+        )
+
+    @pytest.mark.parametrize(
+        ("device", "expected"),
+        [(Device.cuda, PROVIDERS_FOR[Device.cuda]), (Device.cpu, PROVIDERS_FOR[Device.cpu])],
+        ids=["cuda", "cpu"],
+    )
+    async def test_the_load_line_names_the_provider_order_the_engine_requested(
+        self, tmp_path: Path, device: Device, expected: tuple[str, ...]
+    ) -> None:
+        """An operator must be able to tell which execution providers served.
+
+        Args:
+            tmp_path: The one writable directory the model cache may use.
+            device: The device the double engine reports.
+            expected: The provider order that device owes (ADR-0017 §7).
+
+        """
+        harness = _harness(tmp_path, device=device, requested_providers=expected)
+
+        await harness.host.load()
+
+        records = records_for(harness.sink, MODEL_LOADED_EVENT)
+        assert len(records) == 1, (
+            f"load must write exactly one {MODEL_LOADED_EVENT!r} line, got "
+            f"{[record.event for record in harness.sink.records]}"
+        )
+        payload = records[0].model_dump(mode="json")
+        assert payload.get("executionProviders") == list(expected), (
+            f"the load line must carry the {device.value} engine's provider order "
+            f"{list(expected)} under 'executionProviders' (ADR-0017 §7), got "
+            f"{payload.get('executionProviders')!r}"
+        )
+
+    async def test_the_load_line_names_each_roles_own_pack_and_revision(
+        self, tmp_path: Path
+    ) -> None:
+        """Every role's own ``repo`` and ``revision`` must reach the operator (ADR-0017 §3).
+
+        Each role carries a distinct revision, so a line that copies one role's provenance
+        four times fails here instead of reading as plausible.
+
+        Args:
+            tmp_path: The one writable directory the model cache may use.
+
+        """
+        harness = _harness(tmp_path, default_set=_served_set())
+
+        await harness.host.load()
+
+        records = records_for(harness.sink, MODEL_LOADED_EVENT)
+        assert len(records) == 1, (
+            f"load must write exactly one {MODEL_LOADED_EVENT!r} line, got "
+            f"{[record.event for record in harness.sink.records]}"
+        )
+        payload = records[0].model_dump(mode="json")
+        assert payload.get("packs") == {
+            role.value: {"repo": PACK_REPO, "revision": f"rev-{role.value}"}
+            for role in REQUIRED_ROLES
+        }, (
+            "the load line must name each role's own repo and revision under 'packs' "
+            f"(ADR-0017 §3), got {payload.get('packs')!r}"
+        )
+
+    async def test_the_load_line_names_provenance_without_a_model_key_or_a_cache_path(
+        self, tmp_path: Path
+    ) -> None:
+        """The line reaches the operator's sink, so it may not carry a path or a key.
+
+        Args:
+            tmp_path: The one writable directory the model cache may use.
+
+        """
+        model_set = _served_set()
+        harness = _harness(tmp_path, default_set=model_set)
+
+        await harness.host.load()
+
+        records = records_for(harness.sink, MODEL_LOADED_EVENT)
+        assert len(records) == 1, (
+            f"load must write exactly one {MODEL_LOADED_EVENT!r} line, got "
+            f"{[record.event for record in harness.sink.records]}"
+        )
+        payload = records[0].model_dump(mode="json")
+        assert payload.get("packs") is not None, (
+            "this spec judges the provenance the line adds, so the line must carry the "
+            f"'packs' fact first; got fields {sorted(payload)}"
+        )
+        serialized = json.dumps(payload)
+        leaked = [
+            token for token in (*_model_keys(model_set), str(tmp_path)) if token in serialized
+        ]
+        assert leaked == [], (
+            "the load line must name provenance, never a model path or a cache key: "
+            f"got {leaked} in {serialized}"
+        )
+
+
+class TestTheProviderOrderTheEngineReports:
+    """ADR-0017 §7 — the adapter owns the provider order the load line carries."""
+
+    @pytest.mark.parametrize(
+        ("device", "expected"),
+        [(Device.cuda, PROVIDERS_FOR[Device.cuda]), (Device.cpu, PROVIDERS_FOR[Device.cpu])],
+        ids=["cuda", "cpu"],
+    )
+    def test_the_engine_reports_the_provider_order_its_device_owes(
+        self, device: Device, expected: tuple[str, ...]
+    ) -> None:
+        """The host reads the order from the engine, so the engine must report it.
+
+        Args:
+            device: The device the engine is built for.
+            expected: The provider order that device owes (ADR-0017 §7).
+
+        """
+        engine = OnnxInferenceEngine(device=device)
+        try:
+            # A probe, not an attribute read: the member this pin asks for does not exist
+            # yet, and a missing seam must fail as a named assertion rather than as a type
+            # error in an otherwise typable spec.
+            order = getattr(engine, "requested_providers", None)
+        finally:
+            engine.close()
+
+        assert order == expected, (
+            "the load line reads the provider order from the engine, so the engine must "
+            f"report the order its {device.value} device owes (ADR-0017 §7): expected "
+            f"{expected}, got {order!r}"
         )
 
 
