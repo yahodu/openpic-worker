@@ -102,7 +102,7 @@ class TestTheDeviceSelection:
         )
 
     def test_an_explicit_cpu_request_is_not_a_downgrade(self) -> None:
-        """``COMPUTE_PROVIDER=cpu`` is a choice, so it needs no warning."""
+        """A requested CPU run (``COMPUTE_GPU=false``) is a choice, so it needs no warning."""
         logger, sink = memory_logger()
 
         selected = select_device(Device.cpu, probe=ProbeDevice(available=NO_DEVICES), logger=logger)
@@ -110,6 +110,30 @@ class TestTheDeviceSelection:
         assert selected is Device.cpu
         assert records_for(sink, CPU_FALLBACK_EVENT) == [], (
             "an explicitly requested CPU run is not a fallback"
+        )
+
+
+class TestTheExplicitCpuRequest:
+    """U8/D5 — the device knob is ``COMPUTE_GPU``, not ``COMPUTE_PROVIDER``."""
+
+    def test_a_disabled_gpu_keeps_the_engine_on_the_cpu(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """``COMPUTE_GPU=false`` selects the CPU even when the probe reports CUDA."""
+        logger, sink = memory_logger()
+        settings = load_settings(
+            {**worker_environment, "INFERENCE_BACKEND": "fake", "COMPUTE_GPU": "false"}
+        )
+
+        engine = build_engine(settings, logger=logger, probe=ProbeDevice(available=CUDA_PRESENT))
+        engine.close()
+
+        assert engine.device is Device.cpu, (
+            "a host that set COMPUTE_GPU=false must run on the CPU even though the probe "
+            f"reports CUDA; the device is read from the wrong knob if it says {engine.device!r}"
+        )
+        assert records_for(sink, CPU_FALLBACK_EVENT) == [], (
+            "an explicitly requested CPU run is not a downgrade, so no cpu_fallback line"
         )
 
 
@@ -122,7 +146,7 @@ class TestTheFallbackKeepsServing:
         """The degraded run is a run: a face is still found on the CPU."""
         logger, sink = memory_logger()
         settings = load_settings(
-            {**worker_environment, "INFERENCE_BACKEND": "fake", "COMPUTE_PROVIDER": "cuda"}
+            {**worker_environment, "INFERENCE_BACKEND": "fake", "COMPUTE_GPU": "true"}
         )
         cache = ModelCache(cache_dir=tmp_path / "model-cache", downloader=CountingDownloader())
 

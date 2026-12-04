@@ -31,8 +31,10 @@ from pydantic import SecretStr, ValidationError
 
 pytestmark = pytest.mark.unit
 
-#: The six environment names that must arrive as ``SecretStr`` (conventions §6.5,
-#: §9). ``MONGODB_URI`` is here because a replica-set URI carries credentials.
+#: The seven environment names that must arrive as ``SecretStr`` (conventions §6.5,
+#: §9). ``MONGODB_URI`` is here because a replica-set URI carries credentials, and
+#: ``COMPUTE_TOKEN`` because the provider credential is sourced from the environment
+#: (OP-170) even though the plan only ever carries its name.
 SECRET_ENVIRONMENT_NAMES = (
     "MONGODB_URI",
     "QUEUE_TOKEN",
@@ -40,6 +42,7 @@ SECRET_ENVIRONMENT_NAMES = (
     "STORAGE_SECRET_ACCESS_KEY",
     "LOG_SINK_TOKEN",
     "INTERNAL_API_SECRET",
+    "COMPUTE_TOKEN",
 )
 
 #: The variables that must have no default: a worker cannot guess an endpoint or
@@ -95,8 +98,15 @@ FIELD_CASES: tuple[tuple[str, str, object], ...] = (
     ("INTERNAL_API_BASE_URL", "https://api.example.test/v1", "https://api.example.test/v1"),
     ("INTERNAL_API_TIMEOUT_MS", "5000", 5000),
     ("HEARTBEAT_SECONDS", "45", 45),
-    ("COMPUTE_PROVIDER", "cpu", "cpu"),
+    ("COMPUTE_PROVIDER", "modal", "modal"),
     ("COMPUTE_GPU", "no", False),
+    ("COMPUTE_IMAGE_REPOSITORY", "ghcr.io/yahodu/openpic-worker", "ghcr.io/yahodu/openpic-worker"),
+    ("COMPUTE_GPU_CLASS", "A100", "A100"),
+    ("COMPUTE_APP_NAME", "openpic-worker-staging", "openpic-worker-staging"),
+    ("COMPUTE_SECRET_NAME", "openpic-worker-secrets-staging", "openpic-worker-secrets-staging"),
+    ("COMPUTE_TIMEOUT_SECONDS", "900", 900),
+    ("COMPUTE_RETRIES", "5", 5),
+    ("COMPUTE_GRACE_SECONDS", "300", 300),
     ("MODEL_CACHE_DIR", "/srv/openpic/model-cache", Path("/srv/openpic/model-cache")),
     ("INFERENCE_BACKEND", "fake", "fake"),
     ("INCREMENTAL_LOOKBACK_SECONDS", "120", 120),
@@ -152,8 +162,16 @@ DEFAULT_CASES: tuple[tuple[str, object], ...] = (
     ("log_sink_timeout_ms", 5000),
     ("log_sink_retry_budget", 3),
     # compute and inference
-    ("compute_provider", "cuda"),
+    ("compute_provider", "local"),
     ("compute_gpu", True),
+    ("compute_image_repository", "ghcr.io/yahodu/openpic-worker"),
+    ("compute_gpu_class", "A10G"),
+    ("compute_app_name", "openpic-worker"),
+    ("compute_secret_name", "openpic-worker-secrets"),
+    ("compute_token", SecretStr("")),
+    ("compute_timeout_seconds", 1800),
+    ("compute_retries", 2),
+    ("compute_grace_seconds", 120),
     ("model_cache_dir", Path("/var/lib/openpic/model-cache")),
     ("inference_backend", "onnxruntime"),
     # pipeline
@@ -208,6 +226,9 @@ NUMERIC_ENVIRONMENT_NAMES = (
     "LOG_SINK_QUEUE_MAX",
     "LOG_SINK_TIMEOUT_MS",
     "LOG_SINK_RETRY_BUDGET",
+    "COMPUTE_TIMEOUT_SECONDS",
+    "COMPUTE_RETRIES",
+    "COMPUTE_GRACE_SECONDS",
     "INCREMENTAL_LOOKBACK_SECONDS",
     "THUMBNAIL_LONG_EDGE",
     "THUMBNAIL_START_QUALITY",
@@ -222,7 +243,7 @@ PROVIDER_CASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("LOG_SINK", ("stdout", "betterstack", "memory", "null")),
     ("QUEUE_PROVIDER", ("upstash", "memory")),
     ("STORAGE_PROVIDER", ("s3", "memory")),
-    ("COMPUTE_PROVIDER", ("cuda", "cpu")),
+    ("COMPUTE_PROVIDER", ("local", "modal", "vastai")),
     ("INFERENCE_BACKEND", ("onnxruntime", "fake")),
 )
 
