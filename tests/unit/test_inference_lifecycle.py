@@ -187,6 +187,10 @@ class TestTheLoadOnceRule:
         assert harness.engine.detects == BATCH_SIZE, (
             f"every item must run inference, got {harness.engine.detects} of {BATCH_SIZE}"
         )
+        assert harness.resolver.asked == [None], (
+            "the model set is resolved once per process, not once per item: the "
+            f"resolver was asked {len(harness.resolver.asked)} times across {BATCH_SIZE} items"
+        )
         assert len(records_for(harness.sink, MODEL_LOADED_EVENT)) == 1, (
             "one load is one lifecycle line, not one per item"
         )

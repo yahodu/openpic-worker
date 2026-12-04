@@ -9,6 +9,7 @@ factory is one red spec rather than a silent gap.
 
 from __future__ import annotations
 
+from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
 from openpic_worker.contracts.derivative import DerivativeCompleteRequest
@@ -93,6 +94,14 @@ if TYPE_CHECKING:
 
     from pydantic import BaseModel
 
+#: The inference contract module: ``BoundingBox``, ``FaceDetection`` and
+#: ``FaceEmbedding`` are declared there. The module arrives with the GREEN, so the
+#: registry below covers it only while it is importable — this package must stay
+#: importable on both sides of that boundary, and an unguarded import would turn
+#: one absent module into a collection error for every spec that builds a fixture
+#: (conventions §2, §4).
+INFERENCE_CONTRACT_MODULE = "openpic_worker.contracts.inference"
+
 #: The model-to-builder registry: one entry per contract boundary model.
 FACTORIES: dict[type[BaseModel], Callable[..., BaseModel]] = {
     DerivativeCompleteRequest: build_derivative_complete_request,
@@ -164,3 +173,13 @@ __all__ = [
     "build_subject",
     "build_thresholds",
 ]
+
+if find_spec(INFERENCE_CONTRACT_MODULE) is not None:
+    from openpic_worker.contracts.inference import BoundingBox, FaceDetection, FaceEmbedding
+
+    from .inference import build_bounding_box, build_face_detection, build_face_embedding
+
+    FACTORIES[BoundingBox] = build_bounding_box
+    FACTORIES[FaceDetection] = build_face_detection
+    FACTORIES[FaceEmbedding] = build_face_embedding
+    __all__ += ["build_bounding_box", "build_face_detection", "build_face_embedding"]
