@@ -50,7 +50,7 @@ the refusal set cannot silently widen to a supported container or vanish.
 
 The card reserves no ADR number (`Consumes: none`): these pins restate a rule an
 accepted record already carries (`ADR-0018`'s amendment of 2026-12-04 records the
-posture; `ADR-0020` is reserved on `t_0cfefc90`) and mint no new decision.
+posture; `ADR-0020` landed as Accepted at 964237a) and mint no new decision.
 """
 
 from __future__ import annotations
