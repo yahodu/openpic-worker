@@ -78,6 +78,7 @@ _METADATA_CHUNKS = (b"EXIF", b"XMP ")
 _PIXEL_CHUNKS = (b"VP8 ", b"VP8L")
 _EXIF_FLAG = 0x08
 _XMP_FLAG = 0x04
+_ALPHA_FLAG = 0x10
 
 #: The byte counts of the RIFF file header and of one chunk header.
 _RIFF_HEADER_BYTES = 12
@@ -640,11 +641,37 @@ def _webp_with_exif_and_xmp() -> bytes:
     fixture the XMP chunk arm and the ``0x04`` bit need to be measurable at all.
 
     Returns:
-        The crafted WebP, 508 bytes on the pinned Pillow 13.0.0 wheel.
+        The crafted WebP, 520 bytes on the pinned Pillow 13.0.0 wheel.
 
     """
     buffer = io.BytesIO()
     Image.new("RGB", (1, 1), (16, 64, 32)).save(
+        buffer,
+        format="WEBP",
+        exif=_exif_with_gps(),
+        xmp=XMP_PACKET,
+        quality=_FIXTURE_QUALITY,
+    )
+    return buffer.getvalue()
+
+
+def _webp_rgba_with_exif_and_xmp() -> bytes:
+    """Return a decodable 4x4 **RGBA** WebP carrying both metadata chunks.
+
+    The alpha plane makes the container write an ``ALPH`` chunk and announce it
+    through the ``VP8X`` alpha flag, so this fixture is the one where clearing the
+    metadata bits and keeping the rest of the flags byte are separable. A strip
+    that drops the whole ``VP8X`` chunk, or zeroes its whole flags byte, loses the
+    canvas size or the alpha announcement and corrupts the image.
+
+    Returns:
+        The crafted WebP, 538 bytes on the pinned Pillow 13.0.0 wheel: the chunks
+        ``VP8X``, ``ALPH``, ``VP8 ``, ``EXIF`` and ``XMP ``, with the ``VP8X``
+        flags byte ``0x1c``. Its working copy is 102 bytes with flags ``0x10``.
+
+    """
+    buffer = io.BytesIO()
+    Image.new("RGBA", (4, 4), (16, 64, 32, 128)).save(
         buffer,
         format="WEBP",
         exif=_exif_with_gps(),
@@ -784,6 +811,57 @@ class TestTheWebpStripCoversXmp:
             "the working copy must clear both metadata bits the fixture set "
             f"(0x{_EXIF_FLAG:02x} and 0x{_XMP_FLAG:02x}), got the VP8X flags byte {shown}"
         )
+
+    def test_the_working_copy_keeps_its_vp8x_chunk_and_the_alpha_flag(self) -> None:
+        """A ``VP8X`` chunk carries the canvas size and the announcements: keep both.
+
+        Clearing the metadata bits is the whole edit. Dropping the chunk loses the
+        canvas size, and zeroing the flags byte loses the alpha, ICC and animation
+        announcements, so both are over-strips of an image that has any of them.
+        """
+        raw = _webp_rgba_with_exif_and_xmp()
+        input_kinds = _chunk_kinds(raw)
+        assert b"ALPH" in input_kinds, (
+            "the fixture must carry an alpha plane, or the alpha flag is vacuous; got "
+            f"{input_kinds}"
+        )
+        input_flags = _vp8x_flags(raw)
+        assert input_flags is not None, "the fixture must carry a VP8X chunk"
+        for bit in (_ALPHA_FLAG, _EXIF_FLAG, _XMP_FLAG):
+            assert input_flags & bit, (
+                f"the fixture must set the 0x{bit:02x} flag, or this row measures nothing; "
+                f"got the VP8X flags byte 0x{input_flags:02x}"
+            )
+
+        decoded = _decoded(raw, subject="an RGBA WebP carrying Exif and XMP")
+        assert (decoded.width, decoded.height) == (4, 4), (
+            "the decoded working copy must keep the 4x4 image, got "
+            f"{decoded.width}x{decoded.height}"
+        )
+        working = decoded.data
+
+        _assert_no_metadata(working, subject="the RGBA WebP working copy")
+        working_flags = _vp8x_flags(working)
+        assert working_flags is not None, (
+            "the working copy must keep its VP8X chunk: it carries the canvas size and the "
+            f"alpha announcement, got the chunks {_chunk_kinds(working)}"
+        )
+        assert working_flags == _ALPHA_FLAG, (
+            "the working copy must clear both metadata bits and keep every other flag bit: "
+            f"expected exactly 0x{_ALPHA_FLAG:02x}, got 0x{working_flags:02x}"
+        )
+        pixel_kind = _pixel_chunk(raw)[0]
+        assert _chunk_kinds(working) == [_VP8X, b"ALPH", pixel_kind], (
+            "the working copy must drop only the metadata chunks: the VP8X chunk and the "
+            f"alpha plane stay, got {_chunk_kinds(working)}"
+        )
+        with Image.open(io.BytesIO(working)) as image:
+            assert image.size == (4, 4), (
+                f"the stripped payload must still open as 4x4, got {image.size}"
+            )
+            assert image.mode == "RGBA", (
+                f"the alpha plane must survive the strip, got the mode {image.mode}"
+            )
 
     def test_the_odd_length_pad_keeps_the_pixel_chunk_intact(self) -> None:
         """A metadata chunk of odd length pads one byte; the walk must skip it."""
