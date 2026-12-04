@@ -26,7 +26,10 @@ from typing import TYPE_CHECKING
 import numpy as np
 from PIL import Image, ImageOps
 
+from openpic_worker.contracts.errors import ErrorCode
 from openpic_worker.contracts.inference import BoundingBox, FaceDetection
+from openpic_worker.media.guards import MediaRefused
+from openpic_worker.ports.inference import InferenceContractError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -106,6 +109,10 @@ def letterbox(frame: Frame, profile: DetectionProfile) -> Letterboxed:
     Returns:
         The normalised one-batch tensor and the geometry a box is inverted by.
 
+    Raises:
+        MediaRefused: When the aspect ratio scales the short side to zero pixels,
+            which no square letterbox can fit (ADR-0023 D1).
+
     """
     height = int(frame.shape[0])
     width = int(frame.shape[1])
@@ -119,6 +126,12 @@ def letterbox(frame: Frame, profile: DetectionProfile) -> Letterboxed:
     else:
         new_width = target_width
         new_height = int(new_width * image_ratio)
+    if new_width <= 0 or new_height <= 0:
+        message = (
+            f"a {width}x{height} image's aspect ratio leaves a zero-pixel short side, "
+            "which no square letterbox can fit"
+        )
+        raise MediaRefused(ErrorCode.corrupt_image, message)
     resized = _resize(frame, new_width, new_height)
     canvas = np.zeros((target_height, target_width, _CHANNELS), dtype=np.uint8)
     canvas[:new_height, :new_width] = resized
@@ -182,10 +195,18 @@ def decode_detections(
         max_faces: The most faces one image may report, or ``None`` for no cap.
 
     Returns:
-        One detection per kept face, in descending score order.
+        One detection per kept face, in descending score order, each score in ``[0, 1]``.
+
+    Raises:
+        InferenceContractError: When the result's array count is not the three groups
+            of ``len(profile.strides)`` arrays the profile declares (ADR-0024).
 
     """
     levels = len(profile.strides)
+    declared = 3 * levels
+    if len(outputs) != declared:
+        message = f"the detector profile declares {declared} output arrays, got {len(outputs)}"
+        raise InferenceContractError(message)
     candidates: list[tuple[float, BoundingBox]] = []
     for level, stride in enumerate(profile.strides):
         scores = np.asarray(outputs[level])[:, 0]
@@ -203,7 +224,9 @@ def decode_detections(
                 width=float(x1 + x2),
                 height=float(y1 + y2),
             )
-            candidates.append((float(scores[position]), letterboxed.to_source(box)))
+            candidates.append(
+                (min(max(float(scores[position]), 0.0), 1.0), letterboxed.to_source(box))
+            )
     kept = _nms(candidates, profile.nms_iou_threshold)
     if max_faces is not None:
         kept = kept[:max_faces]

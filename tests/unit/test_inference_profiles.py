@@ -34,9 +34,11 @@ from openpic_worker.adapters.inference.preprocess import (
     letterbox,
 )
 from openpic_worker.adapters.inference.profiles import MODEL_PROFILES, select_profile
+from openpic_worker.contracts.errors import ErrorCode
 from openpic_worker.contracts.inference import BoundingBox
 from openpic_worker.contracts.work_items import FaceModelRole
 from openpic_worker.inference.registry import REQUIRED_ROLES
+from openpic_worker.media.guards import MediaRefused
 from openpic_worker.ports.inference import ModelLoadFailed
 
 if TYPE_CHECKING:
@@ -83,6 +85,11 @@ CITATION_TOKENS = ("insightface", "antelopev2", "scrfd", "landmark", "attribute"
 #: The source sizes the letterbox is measured over: portrait, landscape, square and odd.
 SOURCE_SIZES = ((720, 1280), (1280, 720), (800, 800), (1001, 667))
 
+#: The strips whose aspect-scaled short side rounds to zero. Both are legal images under
+#: the media pixel cap, and both reached ``PIL.Image.resize`` with a zero side. Portrait
+#: and landscape are both listed, so both branches of the short-side computation meet it.
+DEGENERATE_SIZES = ((4000, 1), (1, 4000), (20000, 2), (2, 20000))
+
 #: A cap far above any synthetic face count, so the cap itself is not what a decode case
 #: measures.
 UNCAPPED = 128
@@ -92,6 +99,24 @@ CAPPED_FACES = 2
 
 #: The margin the vendor rounds a square crop up by, cited in every crop profile.
 CROP_MARGIN = 1.5
+
+#: The scale the vendor rule produces for each of ``SOURCE_SIZES``, computed by hand and
+#: never re-derived here (`insightface/model_zoo/scrfd.py`, ``_detect_candidates``): fit
+#: the target on the long side, so ``new_height = 640`` for a portrait and
+#: ``new_height = int(640 * height / width)`` otherwise, then record
+#: ``det_scale = new_height / height``. The values are the anchors, so a wrong formula
+#: cannot satisfy both sides of the assertion.
+#:
+#: The odd size is the one that exposes the truncation: ``640 * 667 / 1001`` is
+#: 426.45… and the vendor truncates it to 426, so 426/667 (0.638680…) differs from the
+#: unrounded ratio (0.639360…) and from a rounded 427/667 (0.640179…) by more than the
+#: assertion's tolerance.
+LETTERBOX_SCALES = {
+    (720, 1280): 0.5,  # 640 / 1280, the target fitted on the long side
+    (1280, 720): 0.5,  # 360 / 720, 360 = int(640 * 720 / 1280)
+    (800, 800): 0.8,  # 640 / 800, the square branch
+    (1001, 667): 0.638680659670165,  # 426 / 667, 426 = int(640 * 667 / 1001)
+}
 
 
 def _source(role: FaceModelRole, *, repo: str | None = PACK_REPO) -> ModelSource | None:
@@ -176,30 +201,6 @@ def _detections(count: int) -> tuple[FaceDetection, ...]:
         )
         for index in range(count)
     )
-
-
-def _expected_scale(width: int, height: int, *, target_height: int, target_width: int) -> float:
-    """Return the letterbox scale the shipped detector computes for one source size.
-
-    The vendor keeps the aspect ratio, fits the target square on the long side and pads the
-    short one, and records ``det_scale = new_height / source_height``
-    (`insightface/model_zoo/scrfd.py`, ``_detect_candidates``).
-
-    Args:
-        width: The source width in pixels.
-        height: The source height in pixels.
-        target_height: The profile's input height.
-        target_width: The profile's input width.
-
-    Returns:
-        The scale the resize applies.
-
-    """
-    if height / width > target_height / target_width:
-        resized_height = target_height
-    else:
-        resized_height = int(target_width * height / width)
-    return resized_height / height
 
 
 def _decode(
@@ -400,12 +401,7 @@ class TestTheLetterbox:
         box = BoundingBox(x=80.0, y=64.0, width=160.0, height=128.0)
 
         mapped = letterboxed.to_source(box)
-        scale = _expected_scale(
-            width,
-            height,
-            target_height=profile.input_height,
-            target_width=profile.input_width,
-        )
+        scale = LETTERBOX_SCALES[(width, height)]
 
         assert (letterboxed.pad_x, letterboxed.pad_y) == (0, 0), (
             "ADR-0017 §5 fixes a zero pad: the resized image sits at the top-left, so the "
@@ -463,6 +459,49 @@ class TestTheLetterbox:
         assert actual == pytest.approx(expected), (
             "the first channel must carry the red value, normalised by the profile's own "
             f"mean and std: expected {expected}, got {actual}"
+        )
+
+    @pytest.mark.parametrize(
+        ("width", "height"),
+        DEGENERATE_SIZES,
+        ids=[f"{width}x{height}" for width, height in DEGENERATE_SIZES],
+    )
+    def test_a_degenerate_aspect_ratio_is_refused_naming_its_geometry(
+        self, width: int, height: int
+    ) -> None:
+        """A strip's short side rounds to zero, so the letterbox must refuse, not resize.
+
+        ADR-0017 §5 fits the target on the long side, which for a 4000x1 source leaves the
+        short side at zero pixels: ``PIL.Image.resize`` then raises a bare ``ValueError``
+        from inside the adapter, and the pipeline maps an unmodelled failure to the
+        retryable ``internal_error``, so the same image would be retried forever. The
+        honest answer is the media taxonomy's terminal refusal, naming the geometry no
+        square letterbox can fit.
+
+        Args:
+            width: The source width in pixels.
+            height: The source height in pixels.
+
+        """
+        profile = _detection_profile()
+
+        with pytest.raises(MediaRefused) as refusal:
+            _letterboxed(width, height, profile)
+
+        assert refusal.value.code is ErrorCode.corrupt_image, (
+            "a frame no letterbox can fit is a terminal image refusal, not a retryable "
+            f"failure; got {refusal.value.code!r}"
+        )
+        assert refusal.value.retryable is False, (
+            "a degenerate aspect ratio is a property of the bytes, so a retry cannot help: "
+            f"got retryable={refusal.value.retryable!r}"
+        )
+        message = str(refusal.value)
+        assert f"{width}x{height}" in message, (
+            f"the refusal must name the geometry it could not fit, got {message!r}"
+        )
+        assert "aspect" in message.lower(), (
+            f"the refusal must name its cause, the aspect ratio, got {message!r}"
         )
 
 
@@ -625,4 +664,45 @@ class TestDeterminism:
         ), "the recorded geometry must be reproducible as well"
         assert np.array_equal(first_crops, second_crops), (
             "the same bytes and faces must crop to the same batch"
+        )
+
+
+class TestTheLetterboxInverse:
+    """U7 — a small box must map back by the recorded scale, never by a truncated one.
+
+    The scale assertions in ``TestTheLetterbox`` fix the recorded scale against a
+    hand-computed value. This class fixes the other half of the inversion: a box of a few
+    pixels must map back to the exact ratio, so a ``to_source`` that truncated or rounded
+    a coordinate would be visible even where the 1 px tolerance of the whole-box spec
+    would hide it.
+    """
+
+    @pytest.mark.parametrize(
+        ("width", "height"),
+        SOURCE_SIZES,
+        ids=[f"{width}x{height}" for width, height in SOURCE_SIZES],
+    )
+    def test_a_small_box_maps_back_without_truncation(self, width: int, height: int) -> None:
+        """A 3x2 px box is 4.697x3.131 px in the odd source, not 4x3 and not 4.686x3.124.
+
+        The odd source is the discriminating one: its scale truncates to 426/667, so a
+        formula that rounded the short side (427/667) or skipped the truncation lands the
+        mapped width at 4.686 or 4.692 px — both far outside the tolerance below.
+
+        Args:
+            width: The source width in pixels.
+            height: The source height in pixels.
+
+        """
+        profile = _detection_profile()
+        scale = LETTERBOX_SCALES[(width, height)]
+        box = BoundingBox(x=3.0, y=2.0, width=3.0, height=2.0)
+
+        mapped = _letterboxed(width, height, profile).to_source(box)
+
+        assert (mapped.x, mapped.y, mapped.width, mapped.height) == pytest.approx(
+            (3.0 / scale, 2.0 / scale, 3.0 / scale, 2.0 / scale), abs=1e-9
+        ), (
+            f"a {width}x{height} source at scale {scale} maps its box by dividing by that "
+            f"scale, got {mapped!r}"
         )

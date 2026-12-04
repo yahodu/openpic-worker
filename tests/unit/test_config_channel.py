@@ -44,7 +44,7 @@ from __future__ import annotations
 
 import ast
 from datetime import timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 from fakes.space_reloader import ProbeReloader
@@ -58,16 +58,18 @@ from fixtures.heartbeat_builders import (
     config_answer,
     records_for,
 )
-from openpic_worker.config.settings import Settings
+from openpic_worker.config.settings import Settings, load_settings
 from openpic_worker.contracts.heartbeat import HeartbeatResponse
 from openpic_worker.logging.memory_sink import MemorySink
 from openpic_worker.logging.port import Logger
+from openpic_worker.runtime import retry as retry_module
 from openpic_worker.runtime.config_channel import ConfigChannel, LiveConfig
-from openpic_worker.runtime.retry import RetryPolicy
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+    from openpic_worker.runtime.retry import RetryPolicy
 
 pytestmark = pytest.mark.unit
 
@@ -149,6 +151,26 @@ def _refused_answer(
     return HeartbeatResponse.model_validate(mutate(config_answer()))
 
 
+def _stage_policy(*, live: LiveConfig, settings: Settings) -> RetryPolicy:
+    """Build the stage budget the way a pipeline arm must: through the one factory.
+
+    Args:
+        live: The configuration the channel published.
+        settings: The boot settings carrying the two timing knobs.
+
+    Returns:
+        The policy the stage boundary spends.
+
+    """
+    factory = getattr(retry_module, "build_retry_policy", None)
+    assert factory is not None, (
+        "a pipeline arm must build its stage budget through "
+        "runtime.retry.build_retry_policy(*, live, settings), so a change to the "
+        "channel reaches the very next item"
+    )
+    return cast("Callable[..., RetryPolicy]", factory)(live=live, settings=settings)
+
+
 class TestBeforeTheFirstAnswer:
     """The channel has no default: the first answer is the first configuration."""
 
@@ -192,7 +214,9 @@ class TestAppliedConfiguration:
             FIXED_INSTANT + timedelta(minutes=20)
         )
 
-    async def test_a_changed_max_attempts_becomes_the_next_attempt_budget(self) -> None:
+    async def test_a_changed_max_attempts_becomes_the_next_attempt_budget(
+        self, worker_environment: dict[str, str]
+    ) -> None:
         """The retry seam is built from the channel, so a change reaches the very next item."""
         channel, _ = _hub()
         await channel.apply(_live_answer())
@@ -202,7 +226,7 @@ class TestAppliedConfiguration:
         current = channel.current
         assert current is not None
         assert current.max_attempts == 9
-        budget = RetryPolicy(max_attempts=current.max_attempts, base_delay_ms=100)
+        budget = _stage_policy(live=current, settings=load_settings(worker_environment))
         assert budget.max_attempts == 9
 
     async def test_a_new_answer_replaces_the_configuration_instead_of_mutating_it(self) -> None:

@@ -17,6 +17,10 @@ than against one invented here.
 The thread a run happened on is recorded with the run: ADR-0017 §6 and ADR-0015 make the
 adapter's work happen on its one executor, and a thread id is the only way the outside
 world can observe that.
+
+The thread a close ran on is recorded the same way, and ``fail_close`` arms one session's
+release to raise before it counts: the release runs only after the whole promoted set is
+built, so a retired session that fails to release must not undo a promotion already decided.
 """
 
 from __future__ import annotations
@@ -37,6 +41,7 @@ __all__ = [
     "RUN_EXITED",
     "SESSION_CLOSED",
     "DetectionBox",
+    "FakeOnnxRuntime",
     "GatedSession",
     "GatedSessionFactory",
     "InferenceSessionDouble",
@@ -48,6 +53,9 @@ __all__ = [
     "RunRecord",
     "SessionCall",
     "SessionPlan",
+    "VendorExecutionMode",
+    "VendorSessionCall",
+    "VendorSessionOptions",
     "scrfd_outputs",
 ]
 
@@ -131,6 +139,18 @@ class InferenceSessionDouble:
         self.input_name = INPUT_NAME
         self.runs: list[RunRecord] = []
         self.closes = 0
+        #: The thread of every close attempt, in the order they arrived. ADR-0015
+        #: §Decision puts the vendor adapter's work on the engine's one executor, and
+        #: the thread a close ran on is the only way the outside world can observe it.
+        self.close_threads: list[int] = []
+        #: What the ``watch_model_keys`` probe answered at each close attempt, in the
+        #: order they arrived. A reload spec arms it with the engine's public
+        #: ``model_keys``, which makes the promotion's ordering against the release
+        #: observable without a clock: the promoted pair must already be installed
+        #: when the first replaced session is released.
+        self.close_model_keys: list[object] = []
+        self._model_keys_probe: Callable[[], object] | None = None
+        self._close_error: BaseException | None = None
         self._output_names = tuple(output_names)
         self._script = script
         self._providers = tuple(providers)
@@ -197,8 +217,50 @@ class InferenceSessionDouble:
         return list(self._providers)
 
     def close(self) -> None:
-        """Release the session, counting the call so a spec can prove it happened once."""
+        """Record the thread, then release the session; a bound failure is raised instead.
+
+        ``closes`` counts the releases that returned, so a spec can prove one release
+        happened; ``close_threads`` records every attempt, so the thread is observable
+        even when the vendor release failed; ``close_model_keys`` records what the armed
+        probe answered, so a reload spec can prove what the engine already served when
+        the release began.
+
+        Raises:
+            BaseException: The failure bound with ``fail_close``, unchanged.
+
+        """
+        self.close_threads.append(threading.get_ident())
+        if self._model_keys_probe is not None:
+            self.close_model_keys.append(self._model_keys_probe())
+        if self._close_error is not None:
+            raise self._close_error
         self.closes += 1
+
+    def watch_model_keys(self, probe: Callable[[], object]) -> None:
+        """Record what the probe answers at every later ``close``, before it releases.
+
+        A reload spec needs to know what the engine already served when the replaced set
+        was released: the promoted pair must be installed before the first close, or a
+        ``detect`` submitted during the release reads the sessions being closed.
+
+        Args:
+            probe: The callable that answers the state to record; called once per close.
+
+        """
+        self._model_keys_probe = probe
+
+    def fail_close(self, error: BaseException) -> None:
+        """Make every later ``close`` raise the given failure before it releases.
+
+        A reload spec needs one replaced session whose vendor release fails after the
+        promotion is already decided: the failure must neither leak the set that was
+        promoted nor stop the other replaced sessions from being released.
+
+        Args:
+            error: The failure every later close raises, unchanged.
+
+        """
+        self._close_error = error
 
 
 @dataclass
@@ -582,3 +644,85 @@ def detection_cell(
         f"the cell ({column}, {row}) is outside a {level_width}x{level_height} grid"
     )
     return column, row
+
+
+class VendorExecutionMode:
+    """The two ``ExecutionMode`` constants the adapter looks up by name.
+
+    The values are the constant names, not the vendor's integers: a spec reads which
+    constant the adapter asked for, and a hardcoded lookup for the other word is visible.
+    """
+
+    ORT_SEQUENTIAL = "ORT_SEQUENTIAL"
+    ORT_PARALLEL = "ORT_PARALLEL"
+
+
+@dataclass(slots=True)
+class VendorSessionOptions:
+    """The options one session is opened with: the three fields the adapter pins."""
+
+    execution_mode: str | None = None
+    intra_op_num_threads: int | None = None
+    inter_op_num_threads: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class VendorSessionCall:
+    """One vendor session construction: the model file, its options and the providers."""
+
+    path: str
+    options: VendorSessionOptions
+    providers: tuple[str, ...]
+
+
+class FakeOnnxRuntime:
+    """The vendor module as the adapter's lazy ``importlib`` call hands it over.
+
+    ADR-0017 §8 makes ``onnxruntime`` a load-time import and ADR-0016 keeps it out of the
+    merge gate, so the adapter opens its session through ``importlib.import_module``. A spec
+    that replaces that call with this double measures the constant the adapter selected and
+    whether a session was constructed at all, without installing the vendor extra.
+    """
+
+    def __init__(self) -> None:
+        """Start with no recorded import and no constructed session."""
+        #: Every module name the adapter asked ``importlib`` for, in order.
+        self.imported: list[str] = []
+        #: Every session construction, in order.
+        self.sessions: list[VendorSessionCall] = []
+        # The vendor's two namespaces, reached the way ``_vendor_factory`` reaches them.
+        self.ExecutionMode = VendorExecutionMode
+        self.SessionOptions = VendorSessionOptions
+        self.InferenceSession = self._record_session
+
+    def import_module(self, name: str) -> FakeOnnxRuntime:
+        """Record the requested module and stand in for it.
+
+        Args:
+            name: The module the adapter asked ``importlib`` for.
+
+        Returns:
+            This double, in place of ``onnxruntime``.
+
+        """
+        self.imported.append(name)
+        return self
+
+    def _record_session(
+        self, path: str, *, sess_options: VendorSessionOptions, providers: list[str]
+    ) -> object:
+        """Record one construction and return an opaque session.
+
+        Args:
+            path: The model file the adapter asked for.
+            sess_options: The options the adapter pinned, already written.
+            providers: The execution providers the adapter asked for.
+
+        Returns:
+            A placeholder session; a spec reads this call, never the object.
+
+        """
+        self.sessions.append(
+            VendorSessionCall(path=path, options=sess_options, providers=tuple(providers))
+        )
+        return object()

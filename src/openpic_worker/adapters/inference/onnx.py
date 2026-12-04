@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import importlib
+import math
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Protocol, cast
 
@@ -33,7 +34,7 @@ from openpic_worker.adapters.inference.profiles import select_profile
 from openpic_worker.contracts.inference import Device, FaceEmbedding
 from openpic_worker.contracts.work_items import FaceModelRole, ModelKeys
 from openpic_worker.inference.registry import REQUIRED_ROLES
-from openpic_worker.ports.inference import ModelLoadFailed
+from openpic_worker.ports.inference import InferenceContractError, ModelLoadFailed
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -46,12 +47,16 @@ if TYPE_CHECKING:
     from openpic_worker.contracts.inference import FaceDetection
     from openpic_worker.inference.model_cache import ModelCache
     from openpic_worker.inference.registry import ModelSet
+    from openpic_worker.logging.port import Logger
 
-__all__ = ["OnnxInferenceEngine"]
+__all__ = ["OnnxInferenceEngine", "providers_for"]
 
 #: The word the adapter pins for ``ORT_SEQUENTIAL``; the real factory maps it to the vendor
 #: constant, so no vendor value enters a spec or a caller (ADR-0017 §7).
 _SEQUENTIAL = "sequential"
+
+#: The other execution-mode word the adapter names; the factory maps it by name too.
+_PARALLEL = "parallel"
 
 #: The thread counts ADR-0017 §7 pins: one intra-op and one inter-op thread per session.
 _INTRA_OP_THREADS = 1
@@ -60,6 +65,12 @@ _INTER_OP_THREADS = 1
 #: The provider order ADR-0017 §7 pins per device.
 _CUDA_PROVIDERS = ("CUDAExecutionProvider", "CPUExecutionProvider")
 _CPU_PROVIDERS = ("CPUExecutionProvider",)
+
+#: The refusal a host without the optional extra gets; the fix is the one fact it names.
+_VENDOR_MISSING = "the inference runtime onnxruntime is not installed for this worker"
+
+#: The event one replaced session's failed release is reported under (ADR-0025).
+_RELEASE_FAILED_EVENT = "inference.session.release_failed"
 
 #: The most faces one image may report.
 #: shortcut: a fixed decode bound until the config channel carries a cap, raise it there.
@@ -176,19 +187,24 @@ class OnnxInferenceEngine:
         device: Device,
         session_factory: SessionFactory | None = None,
         max_faces: int = DEFAULT_MAX_FACES,
+        logger: Logger | None = None,
     ) -> None:
-        """Bind the device, the session seam and the decode bound; build the executor.
+        """Bind the device, the session seam, the decode bound and the logger; build the executor.
 
         Args:
             device: The device the host selected for this process.
             session_factory: The session seam; the vendor runtime is used when omitted.
             max_faces: The most faces one image may report.
+            logger: The port a failed release is warned on; ``None`` keeps the engine
+                silent (ADR-0025).
 
         """
         self.device = device
+        self.requested_providers = providers_for(device)
         self.model_keys = ModelKeys(detection="", recognition="")
         self._session_factory = session_factory
         self._max_faces = max_faces
+        self._logger = logger
         self._executor = ThreadPoolExecutor(max_workers=1)
         self._sessions: dict[FaceModelRole, Session] = {}
         self._profiles: dict[FaceModelRole, DetectionProfile | CropProfile] = {}
@@ -208,8 +224,10 @@ class OnnxInferenceEngine:
         lease renewal running (ADR-0015, conventions §8).
 
         A successful load releases the sessions it replaces, exactly once and only after
-        the new set is complete; a failed one leaves the previous set open and serving
-        (ADR-0015 Consequences).
+        the new set is installed; a failed one leaves the previous set open and serving
+        (ADR-0015 Consequences). The release is blocking vendor work too, so it runs on
+        the same one executor — behind any run already queued there — and a release that
+        raises is best effort: the promotion stands and only that session leaks.
 
         Args:
             model_set: The resolved set this process serves.
@@ -226,7 +244,12 @@ class OnnxInferenceEngine:
         loop = asyncio.get_running_loop()
         factory = self._session_factory
         if factory is None:
-            factory = await loop.run_in_executor(self._executor, _vendor_factory)
+            try:
+                factory = await loop.run_in_executor(self._executor, _vendor_factory)
+            except ImportError as error:
+                # A host without the optional extra is a load failure like any other
+                # (ADR-0015, ADR-0016), so it stays inside the port's taxonomy.
+                raise ModelLoadFailed(_VENDOR_MISSING) from error
         sessions: dict[FaceModelRole, Session] = {}
         try:
             for role in REQUIRED_ROLES:
@@ -237,7 +260,7 @@ class OnnxInferenceEngine:
                     functools.partial(
                         factory,
                         path,
-                        providers=self._providers(),
+                        providers=self.requested_providers,
                         execution_mode=_SEQUENTIAL,
                         intra_op_num_threads=_INTRA_OP_THREADS,
                         inter_op_num_threads=_INTER_OP_THREADS,
@@ -248,8 +271,7 @@ class OnnxInferenceEngine:
                 session.close()
             message = f"the model set for space {model_set.space_key!r} could not be loaded"
             raise ModelLoadFailed(message) from error
-        for replaced in self._sessions.values():
-            replaced.close()
+        replaced = tuple(self._sessions.items())
         self._profiles = dict(profiles)
         self._sessions = sessions
         self._model_set = model_set
@@ -258,6 +280,37 @@ class OnnxInferenceEngine:
             detection=model_set.detection_key,
             recognition=model_set.recognition_key,
         )
+        if replaced:
+            await loop.run_in_executor(self._executor, functools.partial(self._release, replaced))
+
+    def _release(self, replaced: Sequence[tuple[FaceModelRole, Session]]) -> None:
+        """Release every session the load replaced, one failure not stopping the rest.
+
+        The promoted set is already installed when this runs, so a retired session whose
+        vendor release raises is a degraded release, never a failed load: the promotion
+        stands, the engine keeps serving it and the failed session is the only leak. The
+        leak is named on one ``warn`` per failed close, carrying the role and the
+        failure's type only — never the vendor's text, which may hold the model path
+        (ADR-0025, conventions §6.5).
+
+        Args:
+            replaced: The role and session of every session this load replaced, in the
+                order they were built.
+
+        """
+        for role, session in replaced:
+            # Best effort (ADR-0015): the promoted set already serves, so nothing here
+            # may fail the load.
+            try:
+                session.close()
+            except Exception as error:
+                if self._logger is not None:
+                    self._logger.log(
+                        "warn",
+                        _RELEASE_FAILED_EVENT,
+                        role=role.value,
+                        err={"type": type(error).__name__},
+                    )
 
     def detect(self, image: bytes) -> tuple[FaceDetection, ...]:
         """Return the faces one image holds, letterboxed and decoded in source pixels.
@@ -267,6 +320,11 @@ class OnnxInferenceEngine:
 
         Returns:
             One detection per face; an empty answer for an image with no face.
+
+        Raises:
+            MediaRefused: When the bytes do not decode to an image the engine can read.
+            InferenceContractError: When the detector's result is not the three groups
+                of ``len(profile.strides)`` arrays the profile declares (ADR-0024).
 
         """
         self._require_loaded()
@@ -285,6 +343,11 @@ class OnnxInferenceEngine:
 
         Returns:
             The vector, of the loaded set's width and naming its space.
+
+        Raises:
+            InferenceContractError: When the face did not come from this image's
+                ``detect`` call, or its recognition row is zero or non-finite (ADR-0024).
+            ModelLoadFailed: When the recognition result carries no vector at all.
 
         """
         self._require_loaded()
@@ -354,16 +417,26 @@ class OnnxInferenceEngine:
         Returns:
             The face's own row of the normalised recognition result.
 
+        Raises:
+            InferenceContractError: When the face did not come from this image's
+                ``detect`` call, so it has no row in that image's crop batch.
+
         """
         model_set = self._require_loaded()
         known = self._image == image and bool(self._detections)
+        index = 0
+        if known:
+            try:
+                index = self._detections.index(detection)
+            except ValueError as error:
+                message = "the face was not returned by this image's detect call"
+                raise InferenceContractError(message) from error
         if known and self._vectors is not None:
             return FaceEmbedding(
-                vector=self._vectors[self._detections.index(detection)],
+                vector=self._vectors[index],
                 space_key=model_set.space_key,
             )
         detections = self._detections if known else (detection,)
-        index = detections.index(detection) if known else 0
         frame = cast("Frame", self._frame) if known else decode_frame(image)
         vectors: tuple[tuple[float, ...], ...] | None = None
         for role in _CROP_ROLES:
@@ -379,15 +452,6 @@ class OnnxInferenceEngine:
             self._vectors = vectors
         return FaceEmbedding(vector=vectors[index], space_key=model_set.space_key)
 
-    def _providers(self) -> tuple[str, ...]:
-        """Return the provider order the bound device owes.
-
-        Returns:
-            CUDA first with a CPU fallback, or the CPU alone.
-
-        """
-        return _CUDA_PROVIDERS if self.device is Device.cuda else _CPU_PROVIDERS
-
     def _require_loaded(self) -> ModelSet:
         """Return the loaded set, refusing work on an engine that cannot serve it.
 
@@ -402,6 +466,43 @@ class OnnxInferenceEngine:
             message = "the onnxruntime engine is not loaded, or it is already closed"
             raise RuntimeError(message)
         return self._model_set
+
+
+def providers_for(device: Device) -> tuple[str, ...]:
+    """Return the execution-provider order ADR-0017 §7 pins for a device.
+
+    Args:
+        device: The device the engine runs on.
+
+    Returns:
+        CUDA first with a CPU fallback on an accelerator, or the CPU alone.
+
+    """
+    return _CUDA_PROVIDERS if device is Device.cuda else _CPU_PROVIDERS
+
+
+def _execution_mode(execution_mode: str) -> str:
+    """Return the adapter's execution-mode word, refusing one it does not name.
+
+    ADR-0017 §7 pins single-threading, so an unknown word is refused instead of
+    silently falling through to ``ORT_PARALLEL``.
+
+    Args:
+        execution_mode: The adapter's own word for the execution mode.
+
+    Returns:
+        The unchanged word: ``"sequential"`` or ``"parallel"``.
+
+    Raises:
+        ValueError: When the word is neither of the two the adapter names.
+
+    """
+    if execution_mode not in (_SEQUENTIAL, _PARALLEL):
+        message = (
+            f"unknown execution mode {execution_mode!r}: expected {_SEQUENTIAL!r} or {_PARALLEL!r}"
+        )
+        raise ValueError(message)
+    return execution_mode
 
 
 def _vendor_factory() -> SessionFactory:
@@ -425,10 +526,8 @@ def _vendor_factory() -> SessionFactory:
         inter_op_num_threads: int,
     ) -> Session:
         options = runtime.SessionOptions()
-        options.execution_mode = (
-            runtime.ExecutionMode.ORT_SEQUENTIAL
-            if execution_mode == _SEQUENTIAL
-            else runtime.ExecutionMode.ORT_PARALLEL
+        options.execution_mode = getattr(
+            runtime.ExecutionMode, f"ORT_{_execution_mode(execution_mode).upper()}"
         )
         options.intra_op_num_threads = intra_op_num_threads
         options.inter_op_num_threads = inter_op_num_threads
@@ -469,15 +568,25 @@ def _output_names(session: Session) -> tuple[str, ...]:
 def _unit(row: NDArray[np.floating]) -> tuple[float, ...]:
     """Return one model output row L2-normalised and stored as float32.
 
+    A zero row normalises to a zero "unit" vector and a non-finite row normalises to
+    NaN, both of which make every later cosine similarity meaningless (ADR-0024).
+
     Args:
         row: The raw recognition row.
 
     Returns:
         The unit vector, every component a float32 value.
 
+    Raises:
+        InferenceContractError: When the row's norm is zero or non-finite.
+
     """
     values = np.asarray(row, dtype=np.float32)
-    norm = float(np.linalg.norm(values)) or 1.0
+    norm = float(np.linalg.norm(values))
+    if not math.isfinite(norm) or norm == 0.0:
+        role = FaceModelRole.recognition.value
+        message = f"the {role} model answered a row whose norm is zero or non-finite"
+        raise InferenceContractError(message)
     return tuple(float(value) for value in values / np.float32(norm))
 
 

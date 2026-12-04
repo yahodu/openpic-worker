@@ -27,7 +27,7 @@ def build_engine(settings: Settings, *, logger: Logger, probe: DeviceProbe) -> I
 
     Args:
         settings: The validated environment, naming the backend and the device.
-        logger: The port the one CPU-fallback line is written on.
+        logger: The port the CPU-fallback and failed-release lines are written on.
         probe: The host's device probe.
 
     Returns:
@@ -39,4 +39,4 @@ def build_engine(settings: Settings, *, logger: Logger, probe: DeviceProbe) -> I
     )
     if settings.inference_backend == "fake":
         return FakeInferenceEngine(device=device)
-    return OnnxInferenceEngine(device=device)
+    return OnnxInferenceEngine(device=device, logger=logger)

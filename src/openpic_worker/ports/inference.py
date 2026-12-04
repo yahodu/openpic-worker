@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DeviceProbe",
+    "InferenceContractError",
     "InferencePort",
     "InferenceTimeout",
     "ModelLoadFailed",
@@ -50,10 +51,11 @@ class DeviceProbe(Protocol):
 
 @runtime_checkable
 class InferencePort(Protocol):
-    """The engine surface: load once, detect, embed, close, and report its two facts."""
+    """The engine surface: load once, detect, embed, close, and report its three facts."""
 
     device: Device
     model_keys: ModelKeys
+    requested_providers: tuple[str, ...]
 
     async def load(self, model_set: ModelSet, *, cache: ModelCache) -> None:
         """Load the models this process serves, fetching each through the cache.
@@ -77,6 +79,10 @@ class InferencePort(Protocol):
         Returns:
             One detection per face; an empty image holds none.
 
+        Raises:
+            InferenceContractError: When the engine answers something the port forbids,
+                such as a result that is not the profile's declared layout (ADR-0024).
+
         """
         ...
 
@@ -89,6 +95,11 @@ class InferencePort(Protocol):
 
         Returns:
             The vector, of the loaded set's width and naming its space.
+
+        Raises:
+            InferenceContractError: When the engine answers something the port forbids,
+                such as a degenerate recognition row or a face this image's ``detect``
+                did not return (ADR-0024).
 
         """
         ...
@@ -111,3 +122,10 @@ class ModelLoadFailed(Exception):
 
     code: ErrorCode = ErrorCode.model_load_failed
     retryable: bool = True
+
+
+class InferenceContractError(Exception):
+    """The engine answered what the port forbids; reproducible, so terminal (ADR-0024)."""
+
+    code: ErrorCode = ErrorCode.internal_error
+    retryable: bool = False

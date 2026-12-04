@@ -25,11 +25,34 @@ four sessions it replaced without closing any of them (F1), and the vendor facto
 resolution ran off the loop with no spec observing it (F2). ``RecordingSessionFactory``
 therefore also counts the closes of the sessions it built and can be told to fail after a
 first successful load, which is what separates the two halves of a reload.
+
+The execution-mode word is pinned last (card ``t_e948ac9e``): ``_execution_mode`` is pure
+and refuses a word the adapter does not name, and ``_vendor_factory`` maps the word to the
+vendor constant by name. ``FakeOnnxRuntime`` doubles the lazily imported module, so both
+claims are measured on a host that installed no extra — a typo can no longer select
+``ORT_PARALLEL`` and drop ADR-0017 §7's single-threading unnoticed.
+
+Two findings of the PR #265 review extend the same release: it ran its four vendor closes
+on the event loop, starving the heartbeat for the length of the release (F1 residual,
+conventions §8 and ADR-0015 §Decision), and a raising close escaped ``load`` as a bare
+``RuntimeError``, leaking the four freshly built sessions (F2 residual).
+``InferenceSessionDouble`` therefore records the thread of every close attempt and can be
+told to fail one, so both arms are observable without a clock.
+
+F2b pins the release that fails inside a *successful* load: the promotion stands and the
+retired session is leaked with no line anywhere, because ``load`` returns normally. The
+ruling is ``ADR-0025`` (minted by card ``t_f2dec013``): exactly one ``warn`` per failed
+``session.close()``, event ``inference.session.release_failed``, naming the role and the
+failure's type only — never the cache path, a model key, the image the engine served or
+the vendor's own text (conventions §6.5, §6.6). ``TestTheReleaseFailureWarn`` measures
+that record and ``TestTheEngineLoggerSeam`` measures that ``build_engine`` hands the
+engine the logger the boot owns, so no host has to guess a leak from silence.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import math
@@ -40,34 +63,43 @@ import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import numpy as np
 import pytest
 from factories.inference import PROMOTED_SUFFIX, SPACE_B
-from fakes.inference_engine import CountingDownloader
+from fakes.inference_engine import CountingDownloader, ProbeDevice
 from fakes.inference_onnx import (
     INPUT_NAME,
     RUN_EXITED,
     SESSION_CLOSED,
     DetectionBox,
+    FakeOnnxRuntime,
     GatedSessionFactory,
     RecordingSessionFactory,
     RunGate,
     SessionPlan,
     scrfd_outputs,
 )
-from fixtures.inference_contract import build_model_set, solid_image_png
-from openpic_worker.adapters.inference.onnx import OnnxInferenceEngine
+from fixtures.inference_contract import build_model_set, memory_logger, solid_image_png
+from openpic_worker.adapters.inference.get_engine import build_engine
+from openpic_worker.adapters.inference.onnx import (
+    OnnxInferenceEngine,
+    _execution_mode,
+    _vendor_factory,
+)
+from openpic_worker.config.settings import load_settings
 from openpic_worker.contracts.inference import Device
 from openpic_worker.contracts.work_items import FaceModelRole, ModelKeys
 from openpic_worker.inference.model_cache import ModelCache
+from openpic_worker.inference.registry import REQUIRED_ROLES
 from openpic_worker.ports.inference import ModelLoadFailed
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from openpic_worker.inference.registry import ModelSet
+    from openpic_worker.logging.port import Logger
 
 pytestmark = pytest.mark.unit
 
@@ -107,6 +139,14 @@ CAPPED_FACES = 2
 #: The width the promoted set declares: its own, so a vector the engine serves names the
 #: set that produced it (schema §17.2, ``dimensions``).
 PROMOTED_DIMENSIONS = 768
+
+#: The event one replaced session's failed release is reported under (ADR-0025, minted by
+#: card ``t_f2dec013``): one line per failed ``session.close()``, naming the role.
+RELEASE_FAILED_EVENT = "inference.session.release_failed"
+
+#: The unique text one armed replaced session raises, which no record may carry: a vendor
+#: message may hold the model path (conventions §6.5, §6.6).
+RELEASE_FAILURE_TEXT = "close exploded: sentinel-6f3a1c"
 
 #: The side of every synthetic frame: the detector profile's own input side, so a decoded
 #: box is already in source pixels (the profiles spec pins that size).
@@ -238,6 +278,67 @@ class CloseHandshake:
     unfinished: tuple[str, ...]
 
 
+class EngineWithLoggerSeam(Protocol):
+    """The engine constructor ADR-0025 (card ``t_f2dec013``) specifies.
+
+    The shipped class takes no ``logger`` yet, so this module declares the constructor
+    the ruling requires and casts the class to it: the seam is stated where a spec
+    reads it instead of hidden behind a loose call or a suppression, and on the shipped
+    code the named keyword is still the ``TypeError`` that proves the seam is absent.
+    """
+
+    def __call__(
+        self,
+        *,
+        device: Device,
+        session_factory: object | None = None,
+        max_faces: int = UNCAPPED,
+        logger: Logger | None = None,
+    ) -> OnnxInferenceEngine:
+        """Build one engine over the seams the boot supplies.
+
+        Args:
+            device: The device the host selected for this process.
+            session_factory: The session seam; the vendor runtime is used when omitted.
+            max_faces: The most faces one image may report.
+            logger: The logger the engine warns on; ``None`` keeps it silent.
+
+        Returns:
+            The engine, ready for ``load``.
+
+        """
+        ...
+
+
+def _engine_for(
+    *,
+    device: Device,
+    factory: RecordingSessionFactory,
+    max_faces: int,
+    logger: Logger | None,
+) -> OnnxInferenceEngine:
+    """Build the engine, naming the optional logger seam only when a spec supplies one.
+
+    The seam is optional, so a spec that measures something else builds the engine
+    without naming it: the shipped constructor takes no ``logger`` argument at all, and
+    every pre-existing spec must keep building the engine the way it always has.
+
+    Args:
+        device: The device the engine reports and configures for.
+        factory: The session factory double the engine builds its sessions from.
+        max_faces: The face cap the engine applies.
+        logger: The logger the engine warns on, or ``None`` to leave the seam unnamed.
+
+    Returns:
+        The engine, built the way the boot builds it.
+
+    """
+    constructor = cast("EngineWithLoggerSeam", OnnxInferenceEngine)
+    if logger is None:
+        return constructor(device=device, session_factory=factory, max_faces=max_faces)
+    return constructor(device=device, session_factory=factory, max_faces=max_faces, logger=logger)
+
+
 def _box(column: int, row: int, score: float, *, size: float = 10.0) -> DetectionBox:
     """Return one synthetic anchor on the first feature level.
 
@@ -360,6 +461,7 @@ def _harness(
     max_faces: int = UNCAPPED,
     delay_seconds: float = 0.0,
     gate: RunGate | None = None,
+    logger: Logger | None = None,
 ) -> EngineHarness:
     """Build the engine over the session factory double and a throw-away model cache.
 
@@ -375,6 +477,8 @@ def _harness(
         delay_seconds: How long one session build blocks its thread.
         gate: The barrier the detection session's one run holds; when given, the
             detection session is the gated double and ``delay_seconds`` is unused.
+        logger: The logger the engine warns on (ADR-0025). It is an optional seam, so
+            an omitted one is passed nothing and the engine stays silent.
 
     Returns:
         The engine and every seam it was built from.
@@ -393,7 +497,7 @@ def _harness(
         factory = GatedSessionFactory(plans=plans, gate=gate, gated_key=resolved.detection_key)
     downloader = CountingDownloader()
     cache = ModelCache(cache_dir=tmp_path / "model-cache", downloader=downloader)
-    engine = OnnxInferenceEngine(device=device, session_factory=factory, max_faces=max_faces)
+    engine = _engine_for(device=device, factory=factory, max_faces=max_faces, logger=logger)
     return EngineHarness(
         engine=engine,
         factory=factory,
@@ -440,6 +544,29 @@ def _image(side: int = IMAGE_SIDE) -> bytes:
 
     """
     return solid_image_png(side, side, (10, 20, 30))
+
+
+def _image_renderings(image: bytes) -> tuple[str, ...]:
+    """Return every form in which a serialised record could carry an image payload.
+
+    A record is text, so an image that reached one arrived as decoded text, as the
+    escaped body of a JSON string, as base64 or as hex. Each rendering is returned so
+    one substring check per form rules all of them out.
+
+    Args:
+        image: The encoded image bytes the engine was serving.
+
+    Returns:
+        The renderings that a serialised record must not contain.
+
+    """
+    text = image.decode("latin-1")
+    return (
+        text,
+        json.dumps(text)[1:-1],
+        base64.b64encode(image).decode("ascii"),
+        image.hex(),
+    )
 
 
 def _float32(value: float) -> float:
@@ -1146,6 +1273,12 @@ class TestTheReload:
     dict, so the sessions it replaces are reachable only through the factory that built
     them: the same factory proves the pair — released on success, untouched on failure —
     and the promoted set's own space and width prove which set serves afterwards.
+
+    Two findings of the PR #265 review extend that release: it must run its vendor closes
+    on the engine's one executor rather than the event loop (conventions §8, ADR-0015
+    §Decision), and a raising close must neither take the promotion down nor leak the set
+    it promoted. ``InferenceSessionDouble.close_threads`` and ``fail_close`` are the two
+    observations those arms need; neither reads a clock.
     """
 
     async def test_a_successful_reload_closes_the_sessions_it_replaces(
@@ -1271,6 +1404,478 @@ class TestTheReload:
             _expectation(0, current.dimensions), rel=VECTOR_TOLERANCE
         ), "a failed reload must keep serving the previous set's vector"
 
+    async def test_a_reload_releases_the_replaced_sessions_on_the_executor_thread(
+        self, tmp_path: Path
+    ) -> None:
+        """A vendor close on the loop stalls the heartbeat for the length of the release.
+
+        ADR-0015 §Decision runs the vendor adapter on the engine's one executor, "never on
+        the loop", and conventions §8 forbids a blocking call on the loop: the PR #265
+        review measured four closes on the loop's thread and a 0.603 s inter-tick gap.
+        This pin reads the thread of every close, never a clock.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        current, promoted = _current_and_promoted()
+        harness = _harness(tmp_path, model_set=current, reload_sets=(promoted,))
+        loop_thread = threading.get_ident()
+        await _loaded(harness)
+        replaced = [harness.factory.session(key) for key in _session_keys(harness)]
+
+        await harness.engine.load(promoted, cache=harness.cache)
+
+        builders = {call.thread_id for call in harness.factory.calls}
+        released = [session.closes for session in replaced]
+        attempts = [session.close_threads for session in replaced]
+        assert released == [1, 1, 1, 1], (
+            "a successful reload must release each of the four sessions it replaces "
+            f"exactly once, got {released}"
+        )
+        assert all(len(threads) == 1 for threads in attempts), (
+            "each replaced session must be released once, so one close attempt each; "
+            f"got {attempts}"
+        )
+        released_on = {threads[0] for threads in attempts}
+        assert loop_thread not in released_on, (
+            "the release must not run a vendor close on the event loop's thread: the loop "
+            f"is thread {loop_thread} and the closes ran on {sorted(released_on)}"
+        )
+        assert released_on <= builders, (
+            "the release is blocking vendor work, so every close must run on a thread the "
+            f"engine's one executor built a session on; the closes ran on "
+            f"{sorted(released_on)} and the builds on {sorted(builders)}"
+        )
+
+    @pytest.mark.parametrize(
+        ("raising_index", "replaced_releases"),
+        [
+            (0, (0, 1, 1, 1)),
+            (2, (1, 1, 0, 1)),
+        ],
+        ids=["the-first-replaced-session", "a-middle-replaced-session"],
+    )
+    async def test_a_raising_close_still_promotes_the_set_and_leaks_nothing(
+        self, tmp_path: Path, raising_index: int, replaced_releases: tuple[int, ...]
+    ) -> None:
+        """A vendor release that throws must not undo the promotion it came after.
+
+        The engine has already built the whole new set when it releases the old one, so a
+        raising close is a failed release of a retired session: ``load`` must return, the
+        promoted set must serve, none of its four sessions may be closed, and the other
+        three replaced sessions must still be released. The release runs only after the
+        promotion is decided, so a retired session's failure cannot undo it.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+            raising_index: The position of the replaced session whose close raises.
+            replaced_releases: How many releases of the replaced set must return, in the
+                order the four sessions were built.
+
+        """
+        current, promoted = _current_and_promoted()
+        harness = _harness(
+            tmp_path,
+            boxes=(_box(10, 20, 0.9),),
+            model_set=current,
+            reload_sets=(promoted,),
+        )
+        await _loaded(harness)
+        replaced = [harness.factory.session(key) for key in _session_keys(harness)]
+        replaced[raising_index].fail_close(RuntimeError("the replaced session failed to release"))
+
+        await harness.engine.load(promoted, cache=harness.cache)
+
+        promoted_sessions = [harness.factory.session(key) for key in _keys_of(promoted)]
+        detections = harness.engine.detect(_image())
+        embedding = harness.engine.embed(_image(), detections[0])
+        releases = tuple(session.closes for session in replaced)
+        leaks = [session.closes for session in promoted_sessions]
+        assert embedding.space_key == promoted.space_key, (
+            "a replaced session that fails to release must not take the promotion down: "
+            f"the engine must serve {promoted.space_key!r}, got {embedding.space_key!r}"
+        )
+        assert len(embedding.vector) == promoted.dimensions, (
+            f"the promoted set is {promoted.dimensions} wide, so its vector must be; "
+            f"got {len(embedding.vector)}"
+        )
+        assert leaks == [0, 0, 0, 0], (
+            "a raising close must not release any of the four sessions the reload "
+            f"promoted, got {leaks}"
+        )
+        assert releases == replaced_releases, (
+            "a raising close must not stop the release of the other replaced sessions: "
+            f"the replaced set must show {list(replaced_releases)}, got {list(releases)}"
+        )
+
+    async def test_a_reload_installs_the_promoted_set_before_it_releases_the_replaced_sessions(
+        self, tmp_path: Path
+    ) -> None:
+        """Forbids the release-before-install ordering of a reload.
+
+        ADR-0015 §Decision runs the replaced set's release on the engine's one executor,
+        so an awaited release is a window in which a ``detect`` may be queued behind it.
+        The promotion must already be installed when that release starts, otherwise such
+        a ``detect`` reads ``self._sessions`` as the set being closed. A released
+        session therefore reads the engine's public ``model_keys`` at the moment it is
+        released: every read must already name the promoted pair. Awaiting the release
+        before the install lines makes every read the previous pair, because an ``await``
+        cannot return before the awaited work is done.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        current, promoted = _current_and_promoted()
+        harness = _harness(tmp_path, model_set=current, reload_sets=(promoted,))
+        await _loaded(harness)
+        replaced = [harness.factory.session(key) for key in _session_keys(harness)]
+
+        def served() -> ModelKeys:
+            """Return the model pair the engine serves right now.
+
+            Returns:
+                The engine's public ``model_keys`` at the moment of the read.
+
+            """
+            return harness.engine.model_keys
+
+        for session in replaced:
+            session.watch_model_keys(served)
+
+        await harness.engine.load(promoted, cache=harness.cache)
+
+        expected = ModelKeys(
+            detection=promoted.detection_key,
+            recognition=promoted.recognition_key,
+        )
+        observed = [session.close_model_keys for session in replaced]
+        assert observed == [[expected], [expected], [expected], [expected]], (
+            "a reload must install the promoted set before it releases the replaced "
+            "sessions, otherwise a detect submitted during the release runs on the "
+            "sessions being closed: each of the four releases must already read "
+            f"{expected!r} from the engine's model_keys, got {observed!r}"
+        )
+
+    async def test_a_reload_installs_the_promoted_session_set_before_the_release(
+        self, tmp_path: Path
+    ) -> None:
+        """Forbids installing ``self._sessions`` itself after the awaited release.
+
+        ``load`` installs five things before it releases the replaced set — the profiles,
+        the sessions, the model set, the image cache and the public ``model_keys`` — and
+        the ``model_keys`` pin observes only the last of them. An install that leaves
+        ``self._sessions = sessions`` until after the awaited release still reads the
+        promoted keys during the release, so that pin stays green while the release runs
+        on the engine's one executor with the old sessions installed: a ``detect``
+        queued behind it would then be served by the sessions being closed, which is the
+        defect ADR-0015 §Decision forbids. The probe here records the sessions the engine
+        actually serves at every close — the cache key of each session in the installed
+        set, which is the dict a queued ``detect`` reads — so each of the four releases
+        must already find the whole promoted set installed.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        current, promoted = _current_and_promoted()
+        harness = _harness(tmp_path, model_set=current, reload_sets=(promoted,))
+        await _loaded(harness)
+        replaced = [harness.factory.session(key) for key in _session_keys(harness)]
+
+        def served() -> tuple[str, ...]:
+            """Return the model keys of the sessions the engine serves right now.
+
+            Returns:
+                The cache key of every session in the engine's installed set, in the
+                order ``load`` built them.
+
+            """
+            key_of = {id(session): key for key, session in harness.factory.sessions.items()}
+            return tuple(key_of[id(session)] for session in harness.engine._sessions.values())
+
+        for session in replaced:
+            session.watch_model_keys(served)
+
+        await harness.engine.load(promoted, cache=harness.cache)
+
+        expected = _keys_of(promoted)
+        observed = [session.close_model_keys for session in replaced]
+        assert observed == [[expected]] * len(replaced), (
+            "a reload must install the promoted session set before it releases the "
+            "replaced sessions, otherwise a detect queued behind the release runs on the "
+            "sessions being closed: each release must already find the promoted set "
+            f"{expected!r} serving, got {observed!r}"
+        )
+
+
+class TestTheReleaseFailureWarn:
+    """F2b — a failed release of a replaced session is one warn naming its role.
+
+    ADR-0025 (minted by card ``t_f2dec013``) scopes ADR-0023's rejection of the
+    constructor ``logger`` seam to the load line: the release path is different, because
+    ``load`` returns normally after it, so the host never observes the failure and about
+    a gigabyte of mappings and threads would be held for the process's life with no line
+    anywhere. The warn is per failed ``session.close()`` — not per replaced session and
+    not per reload — and carries the role and the failure's type only, never the cache
+    path, a model key, the image or the vendor's own text (conventions §6.5, §6.6).
+    """
+
+    @pytest.mark.parametrize(
+        ("raising_index", "replaced_releases"),
+        [
+            (0, (0, 1, 1, 1)),
+            (2, (1, 1, 0, 1)),
+        ],
+        ids=["the-first-replaced-session", "a-middle-replaced-session"],
+    )
+    async def test_a_failed_release_warns_once_naming_its_role_and_the_promotion_serves(
+        self, tmp_path: Path, raising_index: int, replaced_releases: tuple[int, ...]
+    ) -> None:
+        """The failing role is what the host must act on, so the warn must name it.
+
+        The reload has already installed the promoted set when the release runs, so the
+        warn is the only trace of the leak: exactly one record, at ``warn``, naming the
+        role whose close raised and the failure's type only. The promotion must still
+        answer, and the other three replaced sessions must still be released.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+            raising_index: The position of the replaced session whose close raises.
+            replaced_releases: How many releases the replaced set must report, in the
+                order the four sessions were built.
+
+        """
+        current, promoted = _current_and_promoted()
+        logger, sink = memory_logger()
+        harness = _harness(
+            tmp_path,
+            boxes=(_box(10, 20, 0.9),),
+            model_set=current,
+            reload_sets=(promoted,),
+            logger=logger,
+        )
+        await _loaded(harness)
+        replaced = [harness.factory.session(key) for key in _session_keys(harness)]
+        replaced[raising_index].fail_close(RuntimeError(RELEASE_FAILURE_TEXT))
+
+        await harness.engine.load(promoted, cache=harness.cache)
+
+        warnings = [record for record in sink.records if record.event == RELEASE_FAILED_EVENT]
+        assert len(warnings) == 1, (
+            "one failed session.close() must emit exactly one "
+            f"{RELEASE_FAILED_EVENT!r} line, not one per replaced session; the engine "
+            f"wrote {[record.event for record in sink.records]}"
+        )
+        warning = warnings[0]
+        assert warning.level == "warn", (
+            "a retired session that fails to release is degraded but continuing, so the "
+            f"line is 'warn'; got {warning.level!r}"
+        )
+        failed_role = REQUIRED_ROLES[raising_index]
+        assert warning.model_dump().get("role") == failed_role.value, (
+            "the warn must name the role whose close raised, otherwise the host cannot "
+            f"tell which model leaked: expected {failed_role.value!r}, got "
+            f"{warning.model_dump().get('role')!r}"
+        )
+        assert warning.err == {"type": "RuntimeError"}, (
+            "the warn must carry the failure's type and nothing else, so the vendor's "
+            f"own text cannot leak; got {warning.err!r}"
+        )
+        detections = harness.engine.detect(_image())
+        embedding = harness.engine.embed(_image(), detections[0])
+        releases = tuple(session.closes for session in replaced)
+        assert embedding.space_key == promoted.space_key, (
+            "a replaced session that fails to release must not take the promotion down: "
+            f"the engine must serve {promoted.space_key!r}, got {embedding.space_key!r}"
+        )
+        assert len(embedding.vector) == promoted.dimensions, (
+            f"the promoted set is {promoted.dimensions} wide, so its vector must be; "
+            f"got {len(embedding.vector)}"
+        )
+        assert releases == replaced_releases, (
+            "a failed release is reported, never swallowed into a skipped release: the "
+            f"replaced set must show {list(replaced_releases)}, got {list(releases)}"
+        )
+
+    async def test_each_failed_release_warns_for_its_own_role(self, tmp_path: Path) -> None:
+        """Two failed closes are two warns, one per role: the count is per close.
+
+        ADR-0025 makes the line per failed ``session.close()``, so a reload that fails
+        two releases must name both roles. One record for the reload would leave the
+        second leak unobserved.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        current, promoted = _current_and_promoted()
+        logger, sink = memory_logger()
+        harness = _harness(tmp_path, model_set=current, reload_sets=(promoted,), logger=logger)
+        await _loaded(harness)
+        failed = (FaceModelRole.detection, FaceModelRole.recognition)
+        key_for_role = dict(zip(REQUIRED_ROLES, _session_keys(harness), strict=True))
+        for role in failed:
+            harness.factory.session(key_for_role[role]).fail_close(
+                RuntimeError(RELEASE_FAILURE_TEXT)
+            )
+
+        await harness.engine.load(promoted, cache=harness.cache)
+
+        warnings = [record for record in sink.records if record.event == RELEASE_FAILED_EVENT]
+        named = tuple(str(record.model_dump().get("role")) for record in warnings)
+        assert len(warnings) == len(failed), (
+            f"two failed session.close() calls must emit two {RELEASE_FAILED_EVENT!r} "
+            f"lines, got {len(warnings)}"
+        )
+        assert sorted(named) == sorted(role.value for role in failed), (
+            "each failed release must warn for its own role: expected "
+            f"{sorted(role.value for role in failed)}, got {sorted(named)}"
+        )
+        assert all(record.err == {"type": "RuntimeError"} for record in warnings), (
+            f"every warn must carry the failure's type alone, got {[r.err for r in warnings]!r}"
+        )
+
+    async def test_a_clean_reload_emits_no_release_failed_warn(self, tmp_path: Path) -> None:
+        """A release that raises is the only reason to warn; a clean reload is silent.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        current, promoted = _current_and_promoted()
+        logger, sink = memory_logger()
+        harness = _harness(tmp_path, model_set=current, reload_sets=(promoted,), logger=logger)
+        await _loaded(harness)
+        replaced = [harness.factory.session(key) for key in _session_keys(harness)]
+
+        await harness.engine.load(promoted, cache=harness.cache)
+
+        warnings = [record for record in sink.records if record.event == RELEASE_FAILED_EVENT]
+        releases = tuple(session.closes for session in replaced)
+        assert releases == (1, 1, 1, 1), (
+            "this spec is only meaningful if the reload really released the four "
+            f"sessions it replaced, got {list(releases)}"
+        )
+        assert warnings == [], (
+            "a reload whose every close returned failed no release, so it must write no "
+            f"{RELEASE_FAILED_EVENT!r} line; got {[record.model_dump() for record in warnings]}"
+        )
+
+    async def test_the_release_failed_warn_carries_no_path_key_image_or_vendor_text(
+        self, tmp_path: Path
+    ) -> None:
+        """The vendor's message may carry the model path, so only its type may travel.
+
+        Conventions §6.5 and §6.6: a line never carries a cache path, a model key, an
+        image payload or an untrusted message. The failed release is exactly where a
+        vendor's own text would arrive, so the record is serialised and checked whole.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        current, promoted = _current_and_promoted()
+        logger, sink = memory_logger()
+        harness = _harness(
+            tmp_path,
+            boxes=(_box(10, 20, 0.9),),
+            model_set=current,
+            reload_sets=(promoted,),
+            logger=logger,
+        )
+        await _loaded(harness)
+        image = _image()
+        detections = harness.engine.detect(image)
+        harness.engine.embed(image, detections[0])
+        replaced = [harness.factory.session(key) for key in _session_keys(harness)]
+        replaced[0].fail_close(RuntimeError(RELEASE_FAILURE_TEXT))
+
+        await harness.engine.load(promoted, cache=harness.cache)
+
+        warnings = [record for record in sink.records if record.event == RELEASE_FAILED_EVENT]
+        assert len(warnings) == 1, f"this spec reads one failed-release line, got {len(warnings)}"
+        warning = warnings[0]
+        serialised = warning.model_dump_json()
+        forbidden = (
+            str(tmp_path),
+            *_session_keys(harness),
+            *_keys_of(promoted),
+            RELEASE_FAILURE_TEXT,
+            *_image_renderings(image),
+        )
+        leaked = [token for token in forbidden if token in serialised]
+        assert leaked == [], (
+            "the failed-release line must name the role and the failure's type, never "
+            "the cache directory, a model key, the image it served or the vendor's own "
+            f"text (conventions §6.5, §6.6): got {leaked!r} in {serialised}"
+        )
+        assert warning.err is not None, (
+            "the failed-release line must carry the failure's type in err"
+        )
+        assert "message" not in warning.err, (
+            "the vendor's message may hold the model path, so err must carry the "
+            f"failure's type alone; got {warning.err!r}"
+        )
+
+
+class TestTheEngineLoggerSeam:
+    """F2b — the boot's logger reaches the onnx engine, so a failed release can warn.
+
+    ADR-0025 puts the failed-release warn on an optional ``logger`` seam of
+    ``OnnxInferenceEngine``. The engine is built once, in ``build_engine``, which already
+    holds the boot's logger for the CPU-fallback line, so the wiring is measured by the
+    object the factory hands on and never by the engine's internals.
+    """
+
+    def test_build_engine_wires_the_release_failed_logger_into_the_onnx_engine(
+        self, worker_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An unwired logger is a leak the host can never see: the engine has no line.
+
+        Args:
+            worker_environment: A valid worker environment.
+            monkeypatch: The seam that replaces the engine class the factory builds.
+
+        """
+        logger, _sink = memory_logger()
+        received: list[object] = []
+
+        class RecordingEngine:
+            """The engine double: record the logger the factory hands it."""
+
+            def __init__(self, *, device: Device, logger: Logger | None = None) -> None:
+                """Record the device and the logger.
+
+                Args:
+                    device: The device the factory selected for this process.
+                    logger: The logger the factory passed, when it passed one.
+
+                """
+                del device
+                received.append(logger)
+
+        monkeypatch.setattr(
+            "openpic_worker.adapters.inference.get_engine.OnnxInferenceEngine",
+            RecordingEngine,
+        )
+
+        build_engine(
+            load_settings({**worker_environment, "INFERENCE_BACKEND": "onnxruntime"}),
+            logger=logger,
+            probe=ProbeDevice(available=frozenset({Device.cpu})),
+        )
+
+        assert len(received) == 1, (
+            f"INFERENCE_BACKEND=onnxruntime must build exactly one onnx engine, got {len(received)}"
+        )
+        assert received[0] is logger, (
+            "build_engine must hand the onnx engine the logger the boot owns, otherwise "
+            "a release that fails has nowhere to warn (ADR-0025): expected the boot's "
+            f"logger, got {received[0]!r}"
+        )
+
 
 class TestTheExecutor:
     """U13 — one executor, built with the engine, and the work runs on its one thread."""
@@ -1342,6 +1947,166 @@ class TestTheLazyImport:
         assert modules == [], (
             "build_engine with INFERENCE_BACKEND=fake must not import the vendor runtime, "
             f"but these modules were loaded: {modules}"
+        )
+
+
+class TestTheExecutionModeWord:
+    """ADR-0017 §7 — the adapter's two words pass, any other word is refused.
+
+    ``_execution_mode`` is pure and imports no runtime, so the refusal is measurable on a
+    host that installed no extra (ADR-0016). The defect this class exists to catch is the
+    silent fall-through: before the helper existed, every word but ``"sequential"`` mapped
+    to ``ORT_PARALLEL``, which drops §7's single-threading with no error anywhere.
+    """
+
+    @pytest.mark.parametrize("word", ["sequential", "parallel"], ids=["sequential", "parallel"])
+    def test_the_adapter_own_words_pass_through_unchanged(self, word: str) -> None:
+        """A word the adapter names comes back as it was given.
+
+        Args:
+            word: One of the two words the adapter names.
+
+        """
+        assert _execution_mode(word) == word, (
+            f"the adapter names {word!r}, so the helper must return it unchanged"
+        )
+
+    @pytest.mark.parametrize(
+        "word",
+        ["sequental", "", "Sequential", "sequential "],
+        ids=["misspelt", "empty", "capitalised", "trailing-space"],
+    )
+    def test_a_word_the_adapter_does_not_name_is_refused(self, word: str) -> None:
+        """Every other word is a caller defect, so it must not reach the vendor mapping.
+
+        Args:
+            word: A word the adapter does not name.
+
+        """
+        with pytest.raises(ValueError) as refusal:
+            _execution_mode(word)
+
+        message = str(refusal.value)
+        assert repr(word) in message, f"the refusal must name the word it rejected; got {message!r}"
+        assert "sequential" in message, (
+            f"the refusal must name the accepted word 'sequential'; got {message!r}"
+        )
+        assert "parallel" in message, (
+            f"the refusal must name the accepted word 'parallel'; got {message!r}"
+        )
+
+    @pytest.mark.parametrize("word", ["sequental", ""], ids=["misspelt", "empty"])
+    def test_the_refusal_is_not_a_retried_taxonomy_failure(self, word: str) -> None:
+        """A caller's typo is a code defect, so it must not carry a retryable verdict.
+
+        ``ModelLoadFailed`` is retryable (§8.1), which would loop the queue on a word that
+        can never become valid; the refusal must stay outside the taxonomy.
+
+        Args:
+            word: A word the adapter does not name.
+
+        """
+        with pytest.raises(ValueError) as refusal:
+            _execution_mode(word)
+
+        assert not getattr(refusal.value, "retryable", False), (
+            "an unknown execution-mode word is a caller defect, not infrastructure, so the "
+            f"refusal must not be retried; got {refusal.value!r}"
+        )
+        assert not isinstance(refusal.value, ModelLoadFailed), (
+            "the load-time failure is retryable infrastructure and must not stand for a "
+            f"caller's typo; got {refusal.value!r}"
+        )
+
+
+class TestTheVendorExecutionModeMapping:
+    """ADR-0017 §7 — the factory asks the runtime for the constant the word names.
+
+    ``_vendor_factory`` is the helper's only production caller and imports the vendor
+    lazily (ADR-0017 §8), so the module's ``importlib`` is replaced with
+    ``FakeOnnxRuntime``: each named word must select its own constant, and an unknown word
+    must refuse before ``InferenceSession`` is constructed at all.
+    """
+
+    @pytest.fixture()
+    def vendor_runtime(self, monkeypatch: pytest.MonkeyPatch) -> FakeOnnxRuntime:
+        """Install the runtime double the factory's lazy import returns.
+
+        Args:
+            monkeypatch: The seam that replaces the module's own ``importlib``.
+
+        Returns:
+            The double every spec in this class reads.
+
+        """
+        runtime = FakeOnnxRuntime()
+        monkeypatch.setattr("openpic_worker.adapters.inference.onnx.importlib", runtime)
+        return runtime
+
+    @pytest.mark.parametrize(
+        ("word", "constant"),
+        [("sequential", "ORT_SEQUENTIAL"), ("parallel", "ORT_PARALLEL")],
+        ids=["sequential", "parallel"],
+    )
+    def test_the_word_selects_the_vendor_constant_by_name(
+        self, tmp_path: Path, vendor_runtime: FakeOnnxRuntime, word: str, constant: str
+    ) -> None:
+        """One constant per word, so neither can be hardcoded for both.
+
+        Args:
+            tmp_path: The directory the model file is named in.
+            vendor_runtime: The runtime double and its recorded constructions.
+            word: The adapter word the factory is asked to map.
+            constant: The ``ExecutionMode`` name that word must select.
+
+        """
+        factory = _vendor_factory()
+
+        factory(
+            tmp_path / "detection.onnx",
+            providers=("CPUExecutionProvider",),
+            execution_mode=word,
+            intra_op_num_threads=1,
+            inter_op_num_threads=1,
+        )
+
+        assert vendor_runtime.imported == ["onnxruntime"], (
+            f"the factory must import the vendor module once, got {vendor_runtime.imported}"
+        )
+        selected = [call.options.execution_mode for call in vendor_runtime.sessions]
+        assert selected == [getattr(vendor_runtime.ExecutionMode, constant)], (
+            f"the word {word!r} must select {constant}, got {selected}"
+        )
+
+    @pytest.mark.parametrize("word", ["sequental", ""], ids=["misspelt", "empty"])
+    def test_an_unknown_word_refuses_before_a_session_is_constructed(
+        self, tmp_path: Path, vendor_runtime: FakeOnnxRuntime, word: str
+    ) -> None:
+        """The defect this pin exists for: an unknown word opened a parallel session.
+
+        Args:
+            tmp_path: The directory the model file is named in.
+            vendor_runtime: The runtime double and its recorded constructions.
+            word: A word the adapter does not name.
+
+        """
+        factory = _vendor_factory()
+
+        with pytest.raises(ValueError) as refusal:
+            factory(
+                tmp_path / "detection.onnx",
+                providers=("CPUExecutionProvider",),
+                execution_mode=word,
+                intra_op_num_threads=1,
+                inter_op_num_threads=1,
+            )
+
+        assert vendor_runtime.sessions == [], (
+            "an unknown execution-mode word must refuse before the vendor session is "
+            f"constructed; got {vendor_runtime.sessions}"
+        )
+        assert repr(word) in str(refusal.value), (
+            f"the refusal must name the word it rejected, got {str(refusal.value)!r}"
         )
 
 
