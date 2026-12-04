@@ -125,8 +125,10 @@ _KEY_VALUE = re.compile(
 #: ``|2``, ``|+2``, ``>2-`` and ``|9`` all open the body, and ``|+-`` opens nothing.
 _BLOCK_SCALAR_HEADER = re.compile(r"[|>](?:[+-][1-9]?|[1-9][+-]?)?")
 
-#: The comment a header may carry: whitespace, then ``#``, and the line is the comment.
-_HEADER_COMMENT = re.compile(r"\s+#.*\Z")
+#: The comment a header may carry: spaces, then ``#``, and the line is the comment.
+#: YAML separates a header from its comment with a space; a tab is content, so a tab
+#: leaves the value header-shaped but outside the grammar and it is reported below.
+_HEADER_COMMENT = re.compile(r" +#.*\Z")
 
 #: A heredoc opener in a shell script: the tag alone, never a variable.
 _HEREDOC_OPEN = re.compile(r"<<'(?P<tag>[A-Za-z_][A-Za-z0-9_]*)'")
