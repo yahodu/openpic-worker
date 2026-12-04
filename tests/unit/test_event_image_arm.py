@@ -1,4 +1,4 @@
-"""U1, U5, U7, U9, U11, U12, F3 — the arm's order, outcomes, verdicts and its one line.
+"""U1, U5, U7, U9, U11, U12, F3, F4b — the arm's order, outcomes, verdicts and its lines.
 
 Contract: `docs/API Contract.md` §10.3.1 (the claim, the lease renewal, the
 idempotent upsert and "the message is a pointer"), §10.3.2 (the report item shape
@@ -82,6 +82,11 @@ CLAIMED_EVENT = "pipeline.item.claimed"
 
 #: The line the report flush emits, one per posted batch.
 FLUSHED_EVENT = "pipeline.report.flushed"
+
+#: The one ``info`` line a skipped item emits, naming its ``reason`` (§6.4). The
+#: claim spells the same string at ``debug`` for a lost lease (``pipeline/claim.py``),
+#: so every row here asserts the level as well as the name.
+SKIPPED_EVENT = "pipeline.item.skipped"
 
 #: The seam's one retry line, at ``debug`` (conventions §6.2).
 SCHEDULED_EVENT = "runtime.retry.scheduled"
@@ -271,11 +276,18 @@ class TestTheZeroFaceOutcome:
 
 
 class TestTheSkippedItem:
-    """U7 — a hidden or soft-deleted image is skipped exactly as if it were absent."""
+    """U7, F4b — a hidden or soft-deleted image is skipped, says why, and writes nothing.
+
+    The third reason ``_skip_reason`` can answer, ``absent``, is not reachable from
+    ``arm_harness``: the claim and the arm's read address the same row, so a row that
+    is gone by the read is already a lost claim — the claim's own ``debug`` line of
+    the same name — and never the arm's ``info`` one. The fixture seeds every row the
+    envelope names and cannot remove one, and this pin adds no fixture.
+    """
 
     @pytest.mark.parametrize(
-        "overrides",
-        [{"visibility": "hidden"}, {"deletedAt": ARM_INSTANT}],
+        ("overrides", "expected_reason"),
+        [({"visibility": "hidden"}, "hidden"), ({"deletedAt": ARM_INSTANT}, "deleted")],
         ids=["hidden", "soft-deleted"],
     )
     async def test_an_unreadable_image_is_skipped_without_faces_or_a_count(
@@ -283,8 +295,9 @@ class TestTheSkippedItem:
         tmp_path: Path,
         worker_environment: dict[str, str],
         overrides: dict[str, object],
+        expected_reason: str,
     ) -> None:
-        """No inference, no face rows, no face count, one ``skipped`` outcome."""
+        """No inference, no face rows, no count, one ``skipped`` outcome and its one line."""
         harness = arm_harness(
             spool_dir=tmp_path,
             environ=worker_environment,
@@ -313,6 +326,27 @@ class TestTheSkippedItem:
         assert outcome is not None
         assert outcome.status is PipelineStatus.skipped
         assert records_for(harness.sink, DONE_EVENT) == []
+
+        skipped = records_for(harness.sink, SKIPPED_EVENT)
+        assert len(skipped) == 1, (
+            "a skipped item says why exactly once: one ``pipeline.item.skipped`` line "
+            f"per run; got {len(skipped)}"
+        )
+        line = skipped[0]
+        assert line.level == "info", (
+            "the skipped line is an ``info`` lifecycle fact, never the claim's "
+            f"``debug`` lost-lease line of the same name; got {line.level!r}"
+        )
+        assert line.kind == "event_image"
+        assert line.item_id == harness.envelope.id, (
+            "the line names the item the envelope pointed at; got "
+            f"{line.item_id!r} for {harness.envelope.id!r}"
+        )
+        reason = (line.model_extra or {}).get("reason")
+        assert reason == expected_reason, (
+            f"the line names the reason the item was skipped for, ``{expected_reason}``; "
+            f"got {reason!r}"
+        )
 
 
 class TestTheReportItem:
