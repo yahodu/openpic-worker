@@ -37,14 +37,15 @@ human can start would hold every pull request open forever, and conventions
 | Item | Requirement |
 | ---- | ----------- |
 | GPU + driver | A CUDA device whose driver makes `nvidia-smi` exit 0; the preflight runs `nvidia-smi --query-gpu=name,driver_version --format=csv,noheader`. |
-| CUDA | 12.x |
-| cuDNN | The major `onnxruntime-gpu` 1.32 is built against (9.x at decision time). |
+| CUDA | 12.x, the major the 1.32 wheel is built against. |
+| cuDNN | The major `onnxruntime-gpu` 1.32 is built against. |
 
-The CUDA/cuDNN pair must match the wheel, not the other way round: a wheel built
-for one CUDA major silently falls back to the CPU provider on a host with
-another. Before bumping `onnxruntime-gpu` in `pyproject.toml`, read that
-release's documented CUDA/cuDNN pair and move the host with it — which is why
-`.github/dependabot.yml` ignores that dependency.
+Neither pair was measured on this host — it has no GPU — so read the wheel's
+release notes before bumping `onnxruntime-gpu` in `pyproject.toml`, and move the
+host with it. The CUDA/cuDNN pair must match the wheel, not the other way round:
+a wheel built for one CUDA major cannot load its CUDA provider on a host with
+another and serves from the CPU instead, which looks like a slow worker rather
+than a broken install.
 
 Python needs no provisioning: `astral-sh/setup-uv` installs 3.12 and `uv sync`
 builds the environment.
