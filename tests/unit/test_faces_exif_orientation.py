@@ -33,11 +33,21 @@ bytes, and the working copy carries no orientation tag. The alternative — forw
 tag inside the working copy — contradicts ADR-0018 D3 and the strip's whole purpose, so it
 is not what this file accepts.
 
-This file is a RED specification: both cases fail on the merged tree because the strip
-drops the tag and nothing rotates the pixels. The GREEN that makes it pass changes the
-media layer and the engine's input, which is a decision, so it must land with its own ADR
-record — the number comes from that card's `Consumes`, never from this file and never from
-`docs/adr/README.md`.
+The GREEN landed in ADR-0022: the media layer applies the orientation to the stripped
+working copy with `ImageOps.exif_transpose`, so the pins below characterize the matrix
+instead of demanding code. They cover orientations 3, 5, 6, 7 and 8: 8 is the remaining
+quarter turn and 5 and 7 are the transpose/transverse pairs, so a literal map of the two
+rotations the first version pinned (3 and 6) reddens three of the five rows instead of
+passing.
+
+The fixture is the one those first pins built, and its 8x8 marker block is symmetric about
+the frame's horizontal centreline. A row therefore proves the engine was handed an upright
+frame at that value; it cannot tell a flip pair from the quarter turn that differs from it
+by that symmetry, because both land on the same pixels here (measured: a hand-written
+table that turns 5 and 7 passes). Separating them needs a marker that is asymmetric about
+that line, which changes every row's fixture and is a separate decision. Orientation 4 is
+absent for the same symmetry — its stored pixels equal the twin's, so the row would assert
+nothing — and orientation 2 is outside this follow-up.
 """
 
 from __future__ import annotations
@@ -110,7 +120,11 @@ def _stored_pixels(orientation: int) -> Image.Image:
     An orientation tag names the rotation that turns the stored pixels into the
     displayed ones, so the stored image is the displayed image turned the other way:
     ``6`` means "rotate 90 degrees clockwise to display", hence a stored image that is
-    the display rotated 90 degrees counter-clockwise.
+    the display rotated 90 degrees counter-clockwise. The map is the inverse of the
+    table ``ImageOps.exif_transpose`` applies, which is why the rotation pair is
+    ``ROTATE_90`` here for a tag ``6`` whose display rotation is ``ROTATE_270``, and
+    ``ROTATE_270`` here for a tag ``8``. The transpose (``5``) and transverse (``7``)
+    forms are their own inverse, so the stored image carries the same transform.
 
     Args:
         orientation: The Exif orientation value, e.g. ``6``.
@@ -124,7 +138,10 @@ def _stored_pixels(orientation: int) -> Image.Image:
     """
     stored_rotation = {
         3: Image.Transpose.ROTATE_180,
+        5: Image.Transpose.TRANSPOSE,
         6: Image.Transpose.ROTATE_90,
+        7: Image.Transpose.TRANSVERSE,
+        8: Image.Transpose.ROTATE_270,
     }[orientation]
     return _displayed().transpose(stored_rotation)
 
@@ -388,6 +405,9 @@ def _floats(result: FaceResult) -> tuple[float, ...]:
     [
         pytest.param(6, id="orientation-6"),
         pytest.param(3, id="orientation-3"),
+        pytest.param(8, id="orientation-8"),
+        pytest.param(5, id="orientation-5"),
+        pytest.param(7, id="orientation-7"),
     ],
 )
 class TestTheOrientationAcrossTheStrip:
