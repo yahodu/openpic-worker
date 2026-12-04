@@ -58,6 +58,7 @@ from factories import (
     build_thresholds,
 )
 from factories._common import FIXTURE_INSTANT
+from factories.inference import PACK_REPO, PACK_REVISION
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -361,6 +362,11 @@ def media_asset_fields(**overrides: object) -> dict[str, object]:
 def face_model_fields(**overrides: object) -> dict[str, object]:
     """Return a ``faceModels`` document (schema §17.2).
 
+    The row names the pack its artifacts come from, because ADR-0017 §2 selects the
+    preprocessing by ``(role, source.repo)`` and §17.2 stores that on every row. The
+    sub-document is the wire spelling the control plane writes, so the fixture carries it
+    on the head that already reads it and on the head that still ignores it.
+
     Args:
         **overrides: Wire keys to replace, or fields to add.
 
@@ -381,7 +387,11 @@ def face_model_fields(**overrides: object) -> dict[str, object]:
         activated_at=FIXTURE_INSTANT,
         retired_at=None,
     )
-    return _wire(model, overrides, null_columns=("retiredAt",))
+    return _wire(
+        model,
+        {"source": {"repo": PACK_REPO, "revision": PACK_REVISION}, **overrides},
+        null_columns=("retiredAt",),
+    )
 
 
 def platform_settings_fields(**overrides: object) -> dict[str, object]:
