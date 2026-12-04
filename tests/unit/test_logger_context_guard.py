@@ -420,6 +420,24 @@ MARKER_IN_A_STRING_SOURCE = (
     'NOTE = "# logger-context-exempt: proves the refusal"\nlogger = Logger(sink, level="trace")\n'
 )
 
+#: The same spoof on the construction's own line: the ``#`` that opens the
+#: literal is not a comment start, so the marker is data.
+MARKER_IN_A_LEVEL_STRING_SOURCE = (
+    'logger = Logger(sink, level="# logger-context-exempt: spoofed")\n'
+)
+
+#: The spoof later in the line, inside a value the port never reads: the marker
+#: is still string data, not a comment.
+MARKER_IN_A_NOTE_STRING_SOURCE = (
+    'logger = Logger(sink, note="x # logger-context-exempt: spoofed")\n'
+)
+
+#: A real trailing comment still exempts when a string on the same line holds a
+#: ``#``: a line is not unexemptable just because one of its literals spells a hash.
+MARKED_TRAILING_AFTER_HASH_STRING_SOURCE = (
+    'logger = Logger(sink, level="#t")  # logger-context-exempt: proves the refusal\n'
+)
+
 #: The files the tree uses for its own logger construction sites. The scan must
 #: read all three, or the empty result below would prove nothing.
 KNOWN_CONSTRUCTION_FILES = frozenset(
@@ -603,6 +621,54 @@ class TestTheExemptionMarker:
 
         assert len(violations) == 1, (
             f"a string literal spelling the marker must not exempt anything, got {violations}"
+        )
+
+
+class TestTheMarkerIsACommentNotAStringLiteral:
+    """A ``#`` inside a string literal opens no comment, on any line.
+
+    The documented placements, the unreasoned marker and the marker that excuses
+    nothing keep their pins in :class:`TestTheExemptionMarker`. This class widens
+    only the "a string is not a comment" rule to the construction's **own** line,
+    so a marker spelled inside a string argument cannot buy an exemption from the
+    call it means to excuse.
+    """
+
+    @pytest.mark.parametrize(
+        ("shape", "source"),
+        [
+            ("level-string", MARKER_IN_A_LEVEL_STRING_SOURCE),
+            ("note-string", MARKER_IN_A_NOTE_STRING_SOURCE),
+        ],
+        ids=["level-string", "note-string"],
+    )
+    def test_a_marker_inside_a_string_on_the_construction_line_does_not_exempt(
+        self, shape: str, source: str
+    ) -> None:
+        """The spoof is data, so the construction is reported as missing its context."""
+        violations = logger_context_violations(((SAMPLE_LABEL, source),))
+
+        assert len(violations) == 1, (
+            f"the {shape} marker is inside a string literal, so it must not exempt the "
+            f"construction, got {violations}: {source!r}"
+        )
+        assert violations[0].startswith(f"{SAMPLE_LABEL}:{_line_of(source)}:"), (
+            f"the {shape} construction's report must open with its path and line, got "
+            f"{violations[0]!r}"
+        )
+        assert "no process context" in violations[0], (
+            f"the {shape} spoof is a missing context, not a marker failure: {violations[0]!r}"
+        )
+
+    def test_a_real_trailing_comment_still_exempts_a_string_that_holds_a_hash(self) -> None:
+        """A string's ``#`` must not hide the comment that follows it."""
+        violations = logger_context_violations(
+            ((SAMPLE_LABEL, MARKED_TRAILING_AFTER_HASH_STRING_SOURCE),)
+        )
+
+        assert violations == [], (
+            "a real trailing marker must still exempt a construction whose level argument "
+            f"holds a '#', got {violations}: {MARKED_TRAILING_AFTER_HASH_STRING_SOURCE!r}"
         )
 
 
