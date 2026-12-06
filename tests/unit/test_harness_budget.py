@@ -45,9 +45,19 @@ and that is the run that went over on `main` (63.1 s) and on PR #297 (61.6 s) wi
 every test green. ``TestInstrumentAwareCeiling`` pins the selection — 60 s plain,
 90 s instrumented, ``OPENPIC_UNIT_BUDGET_SECONDS`` over whichever applies — and
 ``TestInstrumentAwareCeilingEndToEnd`` runs the plugin under ``--cov`` and without
-it, so a hook that never looks at the instrument cannot pass both arms. The
-selection itself is one pure function, because a ceiling chosen by an expression
+it, so a hook that never looks at the instrument cannot pass both arms.
+The selection itself is one pure function, because a ceiling chosen by an expression
 inside the hook is a ceiling no spec can read.
+
+The selection is pinned at the hook as well (``TestTheHookSelectsTheCeiling``). The
+two nested arms above run with ``OPENPIC_UNIT_BUDGET_SECONDS`` lowered to an
+impossible value, and the override wins under *either* ceiling, so those arms prove
+the label and not the choice: reverting the hook to the pre-ADR-0027 single ceiling
+left the whole module green. A 70 s duration table called straight into
+``pytest_sessionfinish`` — no nested interpreter, no override — fits the 90 s
+instrumented ceiling and breaks the 60 s plain one, so a hook that ignores the
+instrument fails the first arm and a hook that applies 90 s to every run fails the
+second.
 
 ``TestTheSuiteDurationContract`` keeps the three statements of the same number
 honest: the standard (conventions §3), the harness constants, and the CI step that
@@ -74,7 +84,7 @@ from fixtures.budget import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
 
 pytestmark = pytest.mark.unit
@@ -750,6 +760,142 @@ class TestInstrumentAwareCeilingEndToEnd:
         assert COVERAGE_INSTRUMENT_FRAGMENT not in output, (
             "an uninstrumented run must not claim coverage instrumentation, or the label "
             f"carries no information; got:\n{output}"
+        )
+
+
+#: The node id the hook-level pin reports as the slowest test. It is made up on
+#: purpose: the spec supplies the duration table, so it never depends on a real
+#: test's measured time.
+HOOK_PIN_SLOWEST = "tests/unit/test_alpha.py::test_one"
+
+#: The one duration the hook-level pin feeds the hook. 70 s sits between the two
+#: documented ceilings, so the selection — and nothing else — decides the verdict:
+#: 70 s fits 90 s and breaks 60 s.
+BETWEEN_THE_CEILINGS_SECONDS = 70.0
+
+
+class _FakePluginManager:
+    """The plugin registry ``pytest_sessionfinish`` asks for a terminal reporter."""
+
+    def get_plugin(self, _name: str) -> None:
+        """Return ``None``, so the violation is observable only through the exit status.
+
+        Args:
+            _name: The plugin name the hook asked for. Unused, and underscored so the
+                unused-argument rule reads it as deliberate.
+
+        Returns:
+            ``None``, because the fake session has no terminal reporter to write to.
+
+        """
+        return None
+
+
+class _FakeConfig:
+    """The parsed options and the plugin registry the ceiling hook reads."""
+
+    def __init__(self, options: Mapping[str, object]) -> None:
+        """Wrap the parsed option table in the two attributes the hook consults.
+
+        Args:
+            options: The value each parsed option name carries for this fake run.
+
+        """
+        self.pluginmanager = _FakePluginManager()
+        self._options = options
+
+    def getoption(self, name: str, default: object = None) -> object:
+        """Return the parsed option ``name``, or ``default`` when it was not parsed.
+
+        Args:
+            name: The option name the hook asked for.
+            default: The value to return when the option is absent.
+
+        Returns:
+            The option's value, or ``default``.
+
+        """
+        return self._options.get(name, default)
+
+
+class _FakeSession:
+    """The session surface the ceiling hook reads, with nothing else behind it."""
+
+    def __init__(self, *, markexpr: str, cov_source: Sequence[object] | None) -> None:
+        """Build a session whose exit status starts at ``OK``.
+
+        Args:
+            markexpr: The ``-m`` expression the session ran under.
+            cov_source: The ``cov_source`` value pytest-cov leaves on the config.
+
+        """
+        options: dict[str, object] = {"markexpr": markexpr, "cov_source": cov_source}
+        # `pytest.Config` is final, so a stand-in for it can only be reached through
+        # `object`; the two-step cast is what says "this stands in for the real one".
+        self.config = cast("pytest.Config", cast("object", _FakeConfig(options)))
+        self.exitstatus = pytest.ExitCode.OK
+
+
+def _fake_session(*, markexpr: str, cov_source: Sequence[object] | None) -> pytest.Session:
+    """Return a session the ceiling hook can be called with directly.
+
+    No interpreter starts and no option is overridden, so the ceiling the hook
+    selects from the parsed command line is the only thing a caller can observe.
+
+    Args:
+        markexpr: The ``-m`` expression the session ran under.
+        cov_source: The ``cov_source`` value pytest-cov leaves on the config —
+            ``[True]`` for a bare ``--cov``, ``[]`` when the flag was not passed.
+
+    Returns:
+        The fake, typed as the session the hook declares, so no cast sits at the call
+        site and the exit status the hook sets is read back off the same object.
+
+    """
+    return cast(
+        "pytest.Session",
+        cast("object", _FakeSession(markexpr=markexpr, cov_source=cov_source)),
+    )
+
+
+class TestTheHookSelectsTheCeiling:
+    """U8 — the hook picks 90 s under ``--cov`` and 60 s without it."""
+
+    def test_seventy_seconds_fits_the_instrumented_ceiling_and_breaks_the_plain_one(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """One duration, two command lines, two verdicts: only the instrument decides.
+
+        The nested arms of ``TestInstrumentAwareCeilingEndToEnd`` both override the
+        ceiling, and the override wins whichever ceiling the hook picks, so they
+        cannot tell 90 s from 60 s. This arm removes the override and gives the hook
+        a duration table that straddles the pair.
+
+        Args:
+            monkeypatch: Used to remove the override and to plant the duration table.
+
+        """
+        monkeypatch.delenv(UNIT_BUDGET_ENV_VAR, raising=False)
+        monkeypatch.setattr(budget, "_durations", {HOOK_PIN_SLOWEST: BETWEEN_THE_CEILINGS_SECONDS})
+
+        instrumented = _fake_session(markexpr="", cov_source=[True])
+        budget.pytest_sessionfinish(instrumented)
+
+        assert instrumented.exitstatus == pytest.ExitCode.OK, (
+            f"{BETWEEN_THE_CEILINGS_SECONDS:g} s of measured work must fit the 90 s "
+            "coverage-instrumented ceiling: a hook that applies the plain 60 s ceiling "
+            "to every run (the pre-ADR-0027 line) fails here, and that is the regression "
+            f"that reddened CI / Tests; exitstatus={instrumented.exitstatus!r}"
+        )
+
+        plain = _fake_session(markexpr="", cov_source=[])
+        budget.pytest_sessionfinish(plain)
+
+        assert plain.exitstatus == pytest.ExitCode.TESTS_FAILED, (
+            f"{BETWEEN_THE_CEILINGS_SECONDS:g} s of measured work must break the plain "
+            "60 s ceiling: a hook that applies 90 s to every run never fails this arm, "
+            f"so the selection is not pinned; exitstatus={plain.exitstatus!r}"
         )
 
 

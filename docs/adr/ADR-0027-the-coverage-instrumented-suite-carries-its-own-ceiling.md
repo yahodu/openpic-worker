@@ -94,3 +94,27 @@ G7 sweep. Precedent for minting under a card that carries no reservation: `ADR-0
   behind a variable, so CI would stop proving the rule it is supposed to enforce.
 - **Select on "am I in CI".** Rejected: the same command would then mean two different
   things on two machines, and §3 has to be readable from the command line alone.
+
+### Amendment (review `t_a44f5973`)
+
+This corrects two figures against measurement. It changes no decision: the plain run
+keeps 60 s, the instrumented run keeps 90 s, and the ceiling is still selected from
+the command line.
+
+- **The inflation is about a third, not "roughly half".** Conventions §3 said
+  "roughly half" (and the harness docstring repeats it); this record's Context stated
+  the inflation without a figure. Measured on the shared host at the squash
+  `4486667`, exact CI command, same selection, back to back, each run forced over
+  its ceiling with `OPENPIC_UNIT_BUDGET_SECONDS=0.0001` so the report names the
+  total: `budget: the suite took 53.5 s, over the 0.0001 s budget; …` plain and
+  `budget: the suite took 71.4 s, over the 0.0001 s budget (coverage-instrumented
+  run); …` under `--cov` → **33.5 %**. A second pair on the same host under a
+  different load measured 61.0 s and 82.9 s → **35.9 %**, so the ratio is stable at
+  about a third. The 90 s ceiling is unaffected: it is calibrated on CI's 61.6 s
+  instrumented run, and this host's absolute seconds say nothing about CI's.
+- **The remaining headroom is about 22 s, not 28 s.** The Consequences line "can
+  grow by a further ~28 s" counted `90 − 61.6`. The two nested-interpreter arms that
+  this record's fix added spend measured `call` time themselves — 3.53 s and 2.39 s
+  on the same host — so the room left above the CI measurement is about 22 s.
+
+Amended by card `t_2cc0c120` (review finding F2 on `t_a44f5973`).
