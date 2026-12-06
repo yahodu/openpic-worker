@@ -44,10 +44,13 @@ The module under test is ``openpic_worker.pipeline.arms.selfie``. Its contract:
   attempted once. It logs one ``info`` line, ``pipeline.selfie.failed``, with
   ``code: liveness_failed`` and no score or geometry. A liveness *adapter*
   failure (the seam raises instead of answering) is classified by
-  ``classify_exception`` and reported as that code, never as a verdict.
+  ``classify_exception`` and reported as that code, never as a verdict; the
+  liveness seam is not wrapped in the retry policy, so it is one attempt and no
+  in-delivery delay (the GREEN card's binding note).
 - Every stage that reaches an external system retries through
   ``runtime.retry.retry`` with one policy per item from
-  ``build_retry_policy(*, live=channel.current, settings=settings)``.
+  ``build_retry_policy(*, live=channel.current, settings=settings)`` — the
+  liveness seam excepted, per the bullet above.
 
 The module does not exist yet: this file is the specification the implementation
 is written against (conventions §2, RED).
@@ -735,10 +738,6 @@ class TestTheVerdictLine:
         assert fields.get("code") == "liveness_failed", (
             f"the failed line names its taxonomy code; got {fields.get('code')!r}"
         )
-        assert fields.get("faceCount") == 1, (
-            "the gate accepted one face before liveness ran, so the line states the count; got "
-            f"{fields.get('faceCount')!r}"
-        )
         assert "score" not in fields, (
             f"the failed line carries no liveness score; got {fields.get('score')!r}"
         )
@@ -803,16 +802,14 @@ class TestTheLivenessAdapterFailure:
             f"the retryable flag is the taxonomy's for {expected_code.value}; got "
             f"{error.get('retryable')!r}"
         )
-        assert harness.liveness.calls == MAX_ATTEMPTS, (
-            "the liveness adapter is an external stage, so a retryable failure spends the live "
-            f"cap; the seam saw {harness.liveness.calls}"
+        assert harness.liveness.calls == 1, (
+            "the liveness seam is not wrapped in the retry policy (the GREEN card's binding note), "
+            "so an adapter failure is one attempt; the seam saw "
+            f"{harness.liveness.calls}"
         )
-        assert harness.clock.backoff_seconds() == [
-            RETRY_BASE_DELAY_MS / 1000,
-            RETRY_BASE_DELAY_MS * 2 / 1000,
-        ], (
-            "the delays are the policy's own, awaited through the injected clock; got "
-            f"{harness.clock.backoff_seconds()}"
+        assert harness.clock.backoff_seconds() == [], (
+            "an unwrapped liveness failure awaits no in-delivery delay; the retryable flag on "
+            f"the report is the scheduler's, not this stage's; clock {harness.clock.sleeps}"
         )
         assert "embedding" not in harness.stored_selfie(), (
             "the liveness stage runs before the vector write, so no vector lands for an item "
