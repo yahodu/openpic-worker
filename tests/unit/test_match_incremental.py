@@ -771,10 +771,12 @@ class TestTheRecordAndItsLedgerRow:
         for heading in ("## Context", "## Decision", "## Consequences", "## Alternatives"):
             assert heading in text, f"the record is missing its {heading!r} section"
         decision = text.split("## Decision", 1)[1].split("## Consequences", 1)[0]
-        assert "active selfie" in decision.lower() or "activeSelfieId" in decision, (
+        # Markdown wraps prose, so a pin on the wording must not see line breaks.
+        prose = " ".join(decision.lower().split())
+        assert "active selfie" in prose or "activeSelfieId" in decision, (
             "the Decision must state the pointer guard on the active selfie that the worker owns"
         )
-        assert "lookback" in decision.lower(), (
+        assert "lookback" in prose, (
             "the Decision must state the lookback the incremental bound subtracts"
         )
         assert "| Status | Accepted |" in text, (
