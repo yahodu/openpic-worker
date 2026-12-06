@@ -95,7 +95,7 @@ G7 sweep. Precedent for minting under a card that carries no reservation: `ADR-0
 - **Select on "am I in CI".** Rejected: the same command would then mean two different
   things on two machines, and §3 has to be readable from the command line alone.
 
-### Amendment (review `t_a44f5973`)
+### Amendment 2026-12-06 — the measured coverage inflation (review `t_a44f5973`)
 
 This corrects two figures against measurement. It changes no decision: the plain run
 keeps 60 s, the instrumented run keeps 90 s, and the ceiling is still selected from

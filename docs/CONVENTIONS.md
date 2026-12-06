@@ -460,12 +460,28 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   merge ref only when a run starts, and a push to `main` starts no PR run, so a
   behind-base head can carry a green rollup from a merge ref built against an
   older `main` — the tree the squash will produce was never run. Before G1 is
-  accepted, `git merge-base --is-ancestor origin/main HEAD` must succeed. When it
-  fails, merge `origin/main` into the branch, push, wait for a fresh run that
-  builds the new merge ref, and re-evaluate G1–G7 on the new head. G6 is
-  unchanged; the repository-level equivalent is the owner's "Require branches to
-  be up to date before merging" toggle on the `main` ruleset, which is an owner
-  action, not an agent's.
+  accepted, the gate block fetches `origin/main` and then `git merge-base
+  --is-ancestor origin/main "$SHA"` must succeed; the local remote-tracking ref
+  is only as fresh as that fetch, and `HEAD` is the lander's checkout, not
+  necessarily the PR head. When it fails, merge `origin/main` into the branch,
+  push, wait for a fresh run that builds the new merge ref, and re-evaluate
+  G1–G7 on the new head. That push dismisses the standing approval, because the
+  `main` ruleset sets `pull_request.dismiss_stale_reviews_on_push: true`, so a
+  fresh approval — or the owner's `--admin` bypass — is needed before the merge.
+  **The rider is re-run immediately before `gh pr merge`**, not only when G1 is
+  accepted: a `main` push between the two lands a tree no PR run built, as on PR
+  #312, where the merge-ref job `146257623785` passed 21:37:46Z–21:38:56Z
+  against `main = e1548da`, `#310` squash `aa71b10` landed `main` at 21:41:17Z,
+  and `#312` merged at 21:43:13Z — 116 s later, behind base, on the stale PASS —
+  so its squash `b91d860` was built by no PR run; a moved `main` takes the
+  remedy above before the merge.
+  G6 is unchanged; the repository-level equivalent is the owner's "Require
+  branches to be up to date before merging" toggle on the `main` ruleset, which
+  is an owner action, not an agent's, and it binds only merges that do not
+  bypass the ruleset: every board merge is `gh pr merge --admin`, so the toggle
+  cannot enforce freshness for an agent merge and the re-check above stays the
+  enforcement for board merges (measured on PR #316: 0 reviews, `BLOCKED` at
+  22:04:57Z, merged four seconds later).
 - **G2** reads **per check name**, not per rollup entry: collapse the head's
   `statusCheckRollup` to one run per **workflow-qualified** name —
   `workflowName` + `" / "` + `name`, the spelling G3 uses; a `StatusContext`
@@ -544,6 +560,10 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   G6; the lander renumbers its own unmerged record and re-runs.
 
 ```
+# The G1 rider and the G4/G5 range read the local origin/main ref: refresh it
+# first, and paste the fetched sha beside the rest of the gate output.
+git fetch origin main
+git rev-parse origin/main
 N=<pr>; SHA=$(gh pr view "$N" --json headRefOid -q .headRefOid)
 gh pr view "$N" --json mergeable,mergeStateStatus
 gh pr view "$N" --json statusCheckRollup \
@@ -625,8 +645,9 @@ does not qualify. Measured on PR #152 (`84dbaa0`): `t_8fe399a8` wrote and
 `t_33102b05` merged in `.worktrees/pr-size-drop` under a `parents` edge.
 
 **One card, one worktree, decided at creation time.** Every card is created with
-`workspace_kind='worktree'` and its own
-`/root/openpic/openpic-worker/.worktrees/<card-id>` path, and the creator reads the
+`workspace_kind='worktree'` and its own `<repo>/.worktrees/<card-id>` path (for
+this repository's cards, `<repo>` is `/root/openpic/openpic-worker`), and the
+creator reads the
 row back before the card leaves `todo`:
 `kanban_create(workspace_kind="worktree")` defaulted `workspace_path` to
 `/root/openpic/openpic-webapp` — the **webapp's** shared main checkout — for a card
