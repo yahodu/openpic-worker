@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+from openpic_worker.adapters.storage.keys import build_selfie_key
+
 __all__ = [
     "ARM_INSTANT",
     "BRIGHT_RGB",
@@ -62,8 +64,9 @@ RETRY_SEED = 20261204
 SPACE_KEY = "space_inference_a"
 
 #: The content-addressed key the fixture original lives under (ADR-0013 grammar:
-#: ``selfies/<64-hex>``, no extension).
-ORIGINAL_KEY = f"selfies/{'cd' * 32}"
+#: ``selfies/<64-hex>``, no extension). Derived from the builder, which is the
+#: only spelling of the grammar, so a change there cannot silently break a spec.
+ORIGINAL_KEY = build_selfie_key("cd" * 32)
 
 #: An unmistakable element the stored vector carries, so a spec can prove the
 #: embedding (or any form of it) never reached a log line (§6.5).
