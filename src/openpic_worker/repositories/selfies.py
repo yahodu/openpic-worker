@@ -19,8 +19,6 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from datetime import timedelta
 
-    from openpic_worker.repositories.bson_types import Binary
-
 __all__ = ["SelfiesRepository"]
 
 #: The kind a tenant or event mismatch is logged with.
