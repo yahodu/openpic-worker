@@ -28,7 +28,7 @@ would return, which at this layer is the only thing a search can hand back.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, cast
 
@@ -66,6 +66,7 @@ from openpic_worker.repositories.face_models import FaceModelsRepository
 from openpic_worker.repositories.image_faces import ImageFacesRepository
 from openpic_worker.repositories.platform_settings import PlatformSettingsRepository
 from openpic_worker.repositories.profiles import ProfilesRepository
+from openpic_worker.repositories.selfies import SelfiesRepository
 from openpic_worker.runtime.config_channel import ConfigChannel, LiveConfig
 
 from fixtures.determinism import seeded_random
@@ -99,8 +100,10 @@ __all__ = [
     "THRESHOLD",
     "VECTOR",
     "MatchHarness",
+    "ProfileCase",
     "RunClock",
     "decision_row",
+    "incremental_harness",
     "match_harness",
 ]
 
@@ -263,6 +266,7 @@ class MatchHarness:
     model: FaceModelDoc
     platform: PlatformSettingsDoc
     query_vector: Binary
+    selfies: SelfiesRepository
     timeline: list[str]
 
     @property
@@ -338,7 +342,7 @@ def _profile(
     *,
     match_count: int,
     watermark: datetime | None,
-    active_selfie_id: str,
+    active_selfie_id: str | None,
 ) -> AttendeeEventProfileDoc:
     """Build the attendee profile the run reads its watermark from.
 
@@ -362,6 +366,25 @@ def _profile(
         created_at=ARM_INSTANT - timedelta(days=1),
         updated_at=ARM_INSTANT - timedelta(days=1),
     )
+
+
+def _pointer(*, selfie_state: str, active_selfie_pointer: str) -> str | None:
+    """Return the profile's stored ``activeSelfieId`` for the harness's knobs.
+
+    Args:
+        selfie_state: The selfie row's state; ``superseded`` implies a pointer at
+            the superseding selfie.
+        active_selfie_pointer: ``selfie``, ``none`` or ``other``.
+
+    Returns:
+        The selfie id the profile points at, or ``None``.
+
+    """
+    if active_selfie_pointer == "none":
+        return None
+    if selfie_state == "superseded" or active_selfie_pointer == "other":
+        return SUPERSEDING_SELFIE_ID
+    return SELFIE_ID
 
 
 def _selfie(*, is_active: bool) -> SelfieDoc:
@@ -530,6 +553,7 @@ def match_harness(
 
     tenant = tenant_repo(TENANT_ID, store, clock=handle_clock, logger=logger)
     platform_handle = platform_repo(store, logger=logger)
+    selfies = SelfiesRepository(tenant)
     wiring = MatchWiring(
         face_models=FaceModelsRepository(platform_handle),
         platform_settings=PlatformSettingsRepository(platform_handle),
@@ -565,5 +589,106 @@ def match_harness(
         model=model,
         platform=platform,
         query_vector=query_vector if query_vector is not None else VECTOR,
+        selfies=selfies,
         timeline=timeline,
     )
+
+
+@dataclass(frozen=True)
+class ProfileCase:
+    """The stored profile, selfie and vector state one incremental spec seeds.
+
+    The defaults are the healthy case: a seeded ``ready`` profile pointing at an
+    ``active`` selfie that carries its stored vector.
+    """
+
+    profile_state: str = "present"
+    profile_status: str = "ready"
+    active_selfie_pointer: str = "selfie"
+    selfie_state: str = "active"
+    vector_state: str = "stored"
+
+
+def _applied(harness: MatchHarness, *, case: ProfileCase) -> None:
+    """Apply one :class:`ProfileCase` to the harness's stored documents.
+
+    The rows are still the factories' output; the case replaces only the fields
+    the incremental arm resolves — the profile's state and pointer, the selfie's
+    liveness and the presence of its vector — so a spec can seed a state the
+    ``match_harness`` knobs do not cover.
+
+    Args:
+        harness: The run under test.
+        case: The stored state the run must see.
+
+    """
+    profiles = harness.store.get_collection(ATTENDEE_EVENT_PROFILES).documents
+    if case.profile_state == "absent":
+        profiles.clear()
+    elif profiles:
+        profile = cast("dict[str, object]", profiles[0])
+        profile["status"] = case.profile_status
+        pointer = _pointer(
+            selfie_state=case.selfie_state,
+            active_selfie_pointer=case.active_selfie_pointer,
+        )
+        profile["activeSelfieId"] = ObjectId(pointer) if pointer is not None else None
+    selfies = harness.store.get_collection(SELFIES).documents
+    if case.selfie_state == "absent":
+        selfies.clear()
+    elif selfies:
+        selfie = cast("dict[str, object]", selfies[0])
+        selfie["isActive"] = case.selfie_state != "inactive"
+        if case.vector_state == "stored":
+            selfie["embedding"] = VECTOR
+        else:
+            selfie.pop("embedding", None)
+
+
+def incremental_harness(
+    *,
+    environ: Mapping[str, str],
+    decisions: Sequence[Mapping[str, object]] = (),
+    match_count: int = 0,
+    watermark: datetime | None = None,
+    case: ProfileCase | None = None,
+    lookback_seconds: int = LOOKBACK_SECONDS,
+    start: datetime = ARM_INSTANT,
+) -> MatchHarness:
+    """Build one ``match_incremental`` run over a full :class:`ProfileCase`.
+
+    Args:
+        environ: The worker environment the ``Settings`` are validated from.
+        decisions: The projected rows the search answers.
+        match_count: The stored matches before the run.
+        watermark: The profile's stored ``lastMatchRunAt``.
+        case: The stored profile, selfie and vector state; the healthy one when
+            unset.
+        lookback_seconds: The configured lookback; a value other than the
+            documented default rebuilds the ``Settings`` the run is given.
+        start: The instant the run starts at.
+
+    Returns:
+        The harness whose envelope names the profile.
+
+    """
+    harness = match_harness(
+        environ=environ,
+        kind=QueueKind.match_incremental,
+        decisions=decisions,
+        match_count=match_count,
+        watermark=watermark,
+        start=start,
+    )
+    _applied(harness, case=case if case is not None else ProfileCase())
+    if lookback_seconds == LOOKBACK_SECONDS:
+        return harness
+    settings = load_settings(
+        {
+            **dict(environ),
+            "RETRY_BASE_DELAY_MS": str(RETRY_BASE_DELAY_MS),
+            "RETRY_JITTER_MS": str(RETRY_JITTER_MS),
+            "INCREMENTAL_LOOKBACK_SECONDS": str(lookback_seconds),
+        }
+    )
+    return replace(harness, settings=settings, wiring=replace(harness.wiring, settings=settings))

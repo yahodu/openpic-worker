@@ -987,8 +987,10 @@ class TestTheMatchUpsertIsIdempotent:
             "_id": ObjectId(PROFILE_ID),
             "eventId": ObjectId(EVENT_ID),
             "activeSelfieId": ObjectId(SELFIE_ID),
+            "status": {"$ne": "withdrawn"},
         }, (
-            "the projection must be pointer-guarded on the selfie it was computed from, "
+            "the projection must be pointer-guarded on the selfie it was computed from "
+            "and refuse a withdrawn profile, "
             f"got {dict(record.filter)!r}"
         )
         fields = record.update["$set"]
