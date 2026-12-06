@@ -61,8 +61,9 @@ RETRY_SEED = 20261204
 #: The embedding space the fixture registry serves.
 SPACE_KEY = "space_inference_a"
 
-#: The content-addressed key the fixture original lives under (ADR-0013 grammar).
-ORIGINAL_KEY = f"selfies/{'cd' * 32}.png"
+#: The content-addressed key the fixture original lives under (ADR-0013 grammar:
+#: ``selfies/<64-hex>``, no extension).
+ORIGINAL_KEY = f"selfies/{'cd' * 32}"
 
 #: An unmistakable element the stored vector carries, so a spec can prove the
 #: embedding (or any form of it) never reached a log line (§6.5).
