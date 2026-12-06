@@ -42,6 +42,7 @@ import pytest
 from fixtures.api_values import TIMEOUT_MS, WORKER_ID
 from fixtures.derivative_builders import DERIVATIVE_URL, derivative_harness
 from fixtures.log_records import logged_text, records_for
+from openpic_worker.adapters.storage.keys import build_derivative_key
 from openpic_worker.contracts.derivative import DerivativeFormat, DerivativeKind
 
 pytestmark = pytest.mark.unit
@@ -54,9 +55,11 @@ OTHER_ASSET_ID = "6704bb000000000000000302"
 CONTENT_HASH = "d3" * 32
 OTHER_CONTENT_HASH = "e4" * 32
 
-#: The stored keys the worker wrote, derived server-side as ``<location>/<hash>.<fmt>``.
-OBJECT_KEY = f"thumbnails/{CONTENT_HASH}.webp"
-OTHER_OBJECT_KEY = f"thumbnails/{OTHER_CONTENT_HASH}.webp"
+#: The stored keys the worker wrote, derived server-side as ``<location>/<hash>.<fmt>``
+#: (ADR-0013 grammar: ``thumbnails/<64-hex>.webp``). Built by the builder, which is
+#: the only spelling of the grammar, so a change there cannot silently break a spec.
+OBJECT_KEY = build_derivative_key("thumbnails", CONTENT_HASH, "webp")
+OTHER_OBJECT_KEY = build_derivative_key("thumbnails", OTHER_CONTENT_HASH, "webp")
 
 #: The ten keys the route's ``z.strictObject`` accepts, in contract §10.3.2 order.
 DERIVATIVE_FIELDS: frozenset[str] = frozenset(
