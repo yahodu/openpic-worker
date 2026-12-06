@@ -275,6 +275,13 @@ CALLS: tuple[Call, ...] = (
         writes=True,
     ),
     Call(
+        "selfies.stored_vector",
+        SELFIES,
+        SelfiesRepository,
+        "stored_vector",
+        {"selfie_id": SELFIE_ID, "event_id": EVENT_ID},
+    ),
+    Call(
         "image_faces.upsert_face",
         IMAGE_FACES,
         ImageFacesRepository,

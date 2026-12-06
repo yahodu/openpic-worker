@@ -78,6 +78,12 @@ FAILED_EVENT = "pipeline.match.failed"
 #: The one ``debug`` line that makes a silent run diagnosable.
 CANDIDATES_EVENT = "pipeline.match.candidates"
 
+#: The one ``warn`` line a projection whose guard matched nothing emits (Q2a).
+DISCARDED_EVENT = "pipeline.match_run_discarded"
+
+#: The reason a discarded projection carries when the active selfie moved.
+SUPERSEDED_REASON = "superseded_selfie"
+
 #: The epoch a first run searches from (schema §17.4: ``?? new Date(0)``).
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -263,7 +269,7 @@ async def run_match(
     )
 
     if envelope.kind is QueueKind.match_incremental:
-        await wiring.profiles.write_match_projection(
+        projected = await wiring.profiles.write_match_projection(
             profile.id,
             event_id=envelope.event_id,
             active_selfie_id=selfie.id,
@@ -271,6 +277,14 @@ async def run_match(
             match_count=profile.match_count + inserted,
             last_match_run_at=run_started_at,
         )
+        if not projected:
+            wiring.logger.log(
+                "warn",
+                DISCARDED_EVENT,
+                kind=envelope.kind.value,
+                itemId=envelope.id,
+                reason=SUPERSEDED_REASON,
+            )
 
     wiring.logger.info(
         DONE_EVENT,
