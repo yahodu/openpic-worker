@@ -9,11 +9,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy
 
-# The pinned base digest predates Debian's security fix for libzstd1
-# (CVE-2026-124851); take that one fix so the CD scan stays CRITICAL,HIGH with
-# no allow-list. Remove once a base digest ships it.
+# The pinned base digest predates Debian's security fixes for libzstd1
+# (CVE-2026-124851) and openssl (CVE-2026-107494, CVE-2026-124709); take those
+# fixes so the CD scan stays CRITICAL,HIGH with no allow-list. openssl is the
+# only name needed: it pulls the matching libssl3t64 and openssl-provider-legacy
+# from the same point release. Remove once a base digest ships them.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends libzstd1 \
+ && apt-get install -y --no-install-recommends libzstd1 openssl \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
