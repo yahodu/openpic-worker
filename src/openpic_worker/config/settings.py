@@ -74,6 +74,16 @@ _INTEGER_BOUNDS: dict[str, tuple[int, int]] = {
     "WATERMARK_OPACITY": (1, 100),
     "WATERMARK_SCALE": (1, 100),
     "WATERMARK_VERSION": (1, 1000),
+    "SELFIE_MIN_FACE_PIXELS": (1, 4096),
+}
+
+#: Inclusive bounds of every score field: the unit interval, in the unit
+#: ``.env.example`` documents. A score is a fraction of one, so a value above
+#: 1.0 or below 0.0 is a boot error instead of a gate that refuses every selfie.
+_FLOAT_BOUNDS: dict[str, tuple[float, float]] = {
+    "SELFIE_MIN_BLUR_SCORE": (0.0, 1.0),
+    "SELFIE_BRIGHTNESS_MIN": (0.0, 1.0),
+    "SELFIE_BRIGHTNESS_MAX": (0.0, 1.0),
 }
 
 #: A matching decision in its environment spelling, mapped to the dotted key the
@@ -105,6 +115,20 @@ def _range(environment_name: str) -> FieldInfo:
 
     """
     lower, upper = _INTEGER_BOUNDS[environment_name]
+    return cast("FieldInfo", Field(ge=lower, le=upper))
+
+
+def _score_range(environment_name: str) -> FieldInfo:
+    """Return the pydantic range metadata for a score key in the unit interval.
+
+    Args:
+        environment_name: The environment key the domain belongs to.
+
+    Returns:
+        The field metadata carrying both inclusive ends of the unit interval.
+
+    """
+    lower, upper = _FLOAT_BOUNDS[environment_name]
     return cast("FieldInfo", Field(ge=lower, le=upper))
 
 
@@ -227,6 +251,13 @@ class Settings(BaseModel):
     watermark_opacity: Annotated[int, _range("WATERMARK_OPACITY")] = 50
     watermark_scale: Annotated[int, _range("WATERMARK_SCALE")] = 20
     watermark_version: Annotated[int, _range("WATERMARK_VERSION")] = 1
+
+    # Selfie quality gate (ADR-0026). A photograph outside one of these bounds is
+    # refused with a reason, so a refusal is a configured verdict, never a literal.
+    selfie_min_face_pixels: Annotated[int, _range("SELFIE_MIN_FACE_PIXELS")] = 100
+    selfie_min_blur_score: Annotated[float, _score_range("SELFIE_MIN_BLUR_SCORE")] = 0.3
+    selfie_brightness_min: Annotated[float, _score_range("SELFIE_BRIGHTNESS_MIN")] = 0.2
+    selfie_brightness_max: Annotated[float, _score_range("SELFIE_BRIGHTNESS_MAX")] = 0.9
 
     @field_validator("storage_allowed_hosts", mode="before")
     @classmethod
@@ -353,6 +384,22 @@ def _validation_problems(error: ValidationError) -> list[tuple[str, str]]:
     return problems
 
 
+def _bounds_for(environment_name: str) -> tuple[float, float] | None:
+    """Return the inclusive bounds a knob documents, or ``None`` for a free key.
+
+    Args:
+        environment_name: The environment key the reason is stated for.
+
+    Returns:
+        Both inclusive ends of the key's range, or ``None`` when the key has none.
+
+    """
+    integer_bounds = _INTEGER_BOUNDS.get(environment_name)
+    if integer_bounds is not None:
+        return integer_bounds
+    return _FLOAT_BOUNDS.get(environment_name)
+
+
 def _reason(environment_name: str, error_type: str, message: str) -> str:
     """Return the value-free reason a boot error states for one failure.
 
@@ -367,7 +414,7 @@ def _reason(environment_name: str, error_type: str, message: str) -> str:
     """
     if error_type == "missing":
         return "is required"
-    bounds = _INTEGER_BOUNDS.get(environment_name)
+    bounds = _bounds_for(environment_name)
     if bounds is not None and error_type in {"greater_than_equal", "less_than_equal"}:
         lower, upper = bounds
         return f"must be within {lower}-{upper} (inclusive)"
@@ -412,6 +459,28 @@ def _retry_timing_problems(settings: Settings) -> list[tuple[str, str]]:
     return []
 
 
+def _selfie_brightness_problems(settings: Settings) -> list[tuple[str, str]]:
+    """Return both brightness keys when the band is empty or inverted.
+
+    The gate reads a band, so a minimum that is not below the maximum would
+    refuse every photograph. The pair rule is stated here, not in a model
+    validator, so the boot error can name the two environment keys (``_reason``'s
+    contract).
+
+    Args:
+        settings: The validated settings.
+
+    Returns:
+        Both band keys when ``selfie_brightness_min >= selfie_brightness_max``,
+        otherwise an empty list.
+
+    """
+    if settings.selfie_brightness_min < settings.selfie_brightness_max:
+        return []
+    reason = "must be below the maximum brightness"
+    return [("SELFIE_BRIGHTNESS_MIN", reason), ("SELFIE_BRIGHTNESS_MAX", reason)]
+
+
 def load_settings(environ: Mapping[str, str]) -> Settings:
     """Validate one environment mapping and return the frozen settings.
 
@@ -450,6 +519,7 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
         raise ConfigError([*problems, *_validation_problems(error)]) from error
     problems.extend(_overlap_problems(settings))
     problems.extend(_retry_timing_problems(settings))
+    problems.extend(_selfie_brightness_problems(settings))
     if problems:
         raise ConfigError(problems)
     return settings

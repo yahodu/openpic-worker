@@ -109,6 +109,17 @@ cannot arbitrate (ADR-0830 §7, ADR-0834 §3, ADR-0837).
   through `workflow_dispatch` — never on `pull_request`.
 - **Markers are enforced.** `unit`, `integration`, `gpu`, `e2e`, `docs`; the
   default `pytest` run is `-m "not gpu and not e2e"` and must stay under 60 s.
+  The coverage-instrumented run carries its own ceiling: `pytest --cov` — the
+  command the CI `Tests` step runs — must stay under 90 s, because coverage's
+  tracer observes every line the suite executes and inflates each measured `call`
+  phase by roughly half. Measured with every test passing: 61.6 s on PR #297 head
+  `3e431e7` (3204 tests), 63.1 s on `main` `2dfd222` (3129 tests) and 62.7 s
+  locally with the exact CI command, against a plain run of the same selection
+  that stays inside 60 s. Both ceilings are enforced by
+  `tests/fixtures/budget.py`, chosen from the command line rather than from the
+  machine, and `OPENPIC_UNIT_BUDGET_SECONDS` overrides whichever applies
+  (`ADR-0027`). A violation names the ceiling it broke and, for an instrumented
+  run, the instrument, so a report can never be read against the wrong number.
 - **Determinism.** No `sleep` for synchronisation, no wall-clock assertions, no
   ordering assumptions that the contract does not state. Time comes from an
   injected `Clock`; randomness from an injected `Random`/seeded jitter.
@@ -354,16 +365,17 @@ redaction filter is applied at the port, so no adapter can bypass it; tests in
 
 ### 8.1 Error taxonomy
 
-The worker's errors are the contract's seven reportable codes (`§10.3.3`), plus
-two codes that table does not list — `liveness_failed` and `internal_error` —
-both of which cross the boundary on the `failed` arm (`ADR-0010`):
+The worker's errors are **twelve** closed rows. **Ten** may cross the report
+boundary; the two that may not are `no_faces_detected` (a `done` verdict) and
+`lease_lost` (abandon silently). Both internal codes cross on the `failed` arm
+(`ADR-0010`), and `quality_rejected` is ADR-0026's row:
 
 | Code | Retryable | Meaning |
 |---|---|---|
 | `download_failed` | yes | transient storage failure |
 | `corrupt_image` | no | unreadable bytes |
 | `unsupported_format` | no | upload guard gap — log as a validation gap |
-| `no_faces_detected` | — | **not an error**: `done` with `faceCount: 0` |
+| `no_faces_detected` | — | **not an error**: `done` with `faceCount: 0` — `event_images` only; a selfie with zero faces is a `quality_rejected` refusal |
 | `model_load_failed` | yes | infrastructure |
 | `inference_timeout` | yes | |
 | `oom` | yes | retry elsewhere |
@@ -371,6 +383,7 @@ both of which cross the boundary on the `failed` arm (`ADR-0010`):
 | `lease_lost` | — | abandon silently, write nothing |
 | `liveness_failed` | no | terminal even if the engine says retryable |
 | `internal_error` | yes | unclassified; always logged with `err` |
+| `quality_rejected` | no | the quality gate refused the photograph; retake |
 
 ---
 
@@ -678,24 +691,25 @@ a larger candidate set.
 - **Route:** ADR-0007 here; the durable fix is the sweep carrying the pre-claim
   watermark in the envelope (a §10.4 change), which needs a webapp lane card.
 
-**Q3 — the contract's §10.3.3 table lists nine codes; the worker reports nine
-reportable ones, two of which that table omits.**
+**Q3 — the contract's §10.3.3 table lists nine codes; the worker reports ten
+reportable ones, three of which that table omits.**
 §10.3.3 names seven reportable codes: its nine rows minus the two that are not
-errors (`no_faces_detected`, `lease_lost`). The worker reports two more —
-`liveness_failed` (retryable no) and `internal_error` (retryable yes) — and both
-cross the boundary on the `failed` arm. Neither appears in §10.3.3, yet the
-shipped reducer treats `liveness_failed` as terminal and the route accepts any
-non-empty `error.code`.
+errors (`no_faces_detected`, `lease_lost`). The worker reports three more —
+`liveness_failed` (retryable no), `internal_error` (retryable yes) and
+`quality_rejected` (retryable no, ADR-0026) — and all three cross the boundary on
+the `failed` arm. None appears in §10.3.3, yet the shipped reducer treats
+`liveness_failed` as terminal and the route accepts any non-empty `error.code`.
 
 - **Evidence:** `docs/API Contract.md` §10.3.3 (`:3515-3527` at `70bf7e1e`);
   `openpic-webapp` `apps/web/src/server/internal/worker-report.ts:72` with
   `reduceReportItem` at `:80-104`, and
   `apps/web/src/app/api/v1/internal/worker/report/route.ts:53-57`;
-  `tests/unit/test_contracts_errors.py:32-51` here.
-- **Until resolved:** report both on the `outcome: "failed"` arm. Without them
-  the item never goes terminal — §1.2 makes the route the owner of
+  `tests/unit/test_contracts_errors.py:25-38` here.
+- **Until resolved:** report all three on the `outcome: "failed"` arm. Without
+  them the item never goes terminal — §1.2 makes the route the owner of
   `processing.status`, so an expired lease requeues it forever.
-- **Route:** ADR-0010 here; ask the webapp lane to amend §10.3.3.
+- **Route:** ADR-0010 and ADR-0026 here; ask the webapp lane to amend §10.3.3
+  (card `t_338c89e5`).
 
 **Q4 — §10.3.2's report sample omits the top-level `workerId` the shipped route
 requires.**
@@ -728,7 +742,7 @@ stale rule.
 | **Q1** | Does the worker emit domain events, or does the report route publish every outcome? §10.3.2 documents `POST /internal/domain-events` as available to the worker and the §10.3 diagram shows the call; the shipped report route publishes the arm itself (`attendee.selfie.rejected` at `report/route.ts:296`, match outcomes per ADR-0808 §3) and no worker producer exists. | `openpic-webapp` `apps/web/src/app/api/v1/internal/worker/report/route.ts`, ADR-0808 §3, ADR-0830 §1 | **Report-only.** The worker opens no outbox client and emits nothing; a duplicate publisher would double-send match notifications. | ADR-0004 here; ask the webapp lane to amend §10.3.2 (remove the worker's outbox option or scope it to future events). |
 | **Q2a** | `match_incremental` has no report kind, so how is the profile projection (`status`, `matchCount`, `lastMatchRunAt`) written? The report body's discriminated union is `event_image \| selfie` only, and its lease predicate cannot match a profile row that was never leased. | `report/route.ts:70-90` (union), `report/route.ts:255-285` (pointer-guarded profile write on the selfie arm only) | The worker writes the projection directly for this kind, pointer-guarded on `activeSelfieId`, and reports nothing. | ADR-0007 here; ask for a `match_incremental` report kind or an explicit "the worker owns this projection" clause. |
 | **Q2b** | The sweep sets `lastMatchRunAt = now` **before** enqueueing, as its claim (`pipeline-sweep.ts:300-305`). The worker's incremental query uses that field as its lower bound, so the faces that triggered the run — created between the last run and the sweep's `now` — fall below it and are never scored. §10.3.1's watermark rule assumes the worker owns the write. | `apps/web/src/server/jobs/pipeline-sweep.ts` step 4; §10.3.1 "watermark rule"; schema §18.1 | Query from `lastMatchRunAt - INCREMENTAL_LOOKBACK_SECONDS` (default 300 s), relying on idempotent upserts to make re-scoring free. | ADR-0007 here; the durable fix is the sweep carrying the pre-claim watermark in the envelope (a §10.4 change), which needs a webapp lane card. |
-| **Q3** | The contract's §10.3.3 table names nine codes, two of which are not errors (`no_faces_detected`, `lease_lost`), so it names seven reportable ones. The worker reports nine: it adds `liveness_failed` (retryable no) and `internal_error` (retryable yes), both on the `failed` arm, and neither appears in §10.3.3. | `docs/API Contract.md` §10.3.3 (`:3515-3527` at `70bf7e1e`); `openpic-webapp` `worker-report.ts:72`, `report/route.ts:53-57`; `tests/unit/test_contracts_errors.py:32-51` here | Report both on the `outcome: "failed"` arm; without them the item never goes terminal (§1.2 makes the route the owner of `processing.status`) and an expired lease requeues it forever. | ADR-0010 here; ask the webapp lane to amend §10.3.3. |
+| **Q3** | The contract's §10.3.3 table names nine codes, two of which are not errors (`no_faces_detected`, `lease_lost`), so it names seven reportable ones. The worker reports ten: it adds `liveness_failed` (retryable no), `internal_error` (retryable yes) and `quality_rejected` (retryable no, ADR-0026), all on the `failed` arm, and none of them appears in §10.3.3. | `docs/API Contract.md` §10.3.3 (`:3515-3527` at `70bf7e1e`); `openpic-webapp` `worker-report.ts:72`, `report/route.ts:53-57`; `tests/unit/test_contracts_errors.py:25-38` here | Report all three on the `outcome: "failed"` arm; without them the item never goes terminal (§1.2 makes the route the owner of `processing.status`) and an expired lease requeues it forever. | ADR-0010 and ADR-0026 here; ask the webapp lane to amend §10.3.3. |
 | **Q4** | §10.3.2's report sample shows `{ "items": [...] }` only, but the shipped body schema is `{ workerId: z.string().min(1), items }` and every item is matched against its row's `processing.workerId`: a mismatch counts in `leaseLost` and writes nothing, and a missing `workerId` fails validation before any item is read. | `report/route.ts:86-90`, `:119-159`; `apps/web/src/test/integration/internal-worker-endpoints.test.ts:17-22`; `tests/unit/test_contracts_report.py:75-97` here | Send `workerId` on every report; it is the same value the heartbeat carries (§6.3). | ADR-0010 here; ask the webapp lane to amend §10.3.2. |
 
 Two further ownership facts are **not** open — they were verified in code and are

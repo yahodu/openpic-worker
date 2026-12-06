@@ -49,6 +49,10 @@ __all__ = [
 #: silently writing nothing, because a write nobody applied must never look clean.
 _OPERATORS = frozenset({"$set", "$setOnInsert", "$inc", "$addToSet"})
 
+#: The collections whose single-row read is a work-item read: a spec measuring the
+#: arm's stage order sees the same ``read`` stage for a selfie and an event image.
+_WORK_ITEM_COLLECTIONS = frozenset({"event_images", "selfies"})
+
 
 @dataclass(frozen=True)
 class WriteRecord:
@@ -431,7 +435,7 @@ class StoreCollection:
         """
         del session
         self.reads.append(dict(criteria))
-        self.timeline.append("read" if self.name == "event_images" else f"read:{self.name}")
+        self.timeline.append("read" if self.name in _WORK_ITEM_COLLECTIONS else f"read:{self.name}")
         self._raise_if_failing()
         index = self._matching_index(criteria)
         return None if index is None else copy.deepcopy(self.documents[index])
@@ -459,6 +463,8 @@ class StoreCollection:
         """
         del session
         stage = "face_count" if _touches(update, "faceCount") else "renew"
+        if _touches(update, "embedding"):
+            stage = "embedding"
         self._record("update_one", criteria, update, upsert=upsert, stage=stage)
         self._raise_if_failing()
         index = self._matching_index(criteria)
@@ -685,6 +691,7 @@ class StoreDatabase:
 #: written whole: enumerating its paths would restate the schema, not the surface.
 _COLLECTION_PATHS = {
     "event_images": ("$set", "$setOnInsert", "$inc"),
+    "selfies": ("$set", "$setOnInsert", "$inc"),
 }
 
 

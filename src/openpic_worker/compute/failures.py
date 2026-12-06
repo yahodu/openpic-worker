@@ -1,14 +1,14 @@
 """Classify a provider SDK failure once, and drop the vendor's own code.
 
 Contract: `docs/CONVENTIONS.md` §8 (catch the narrowest type and map it into the
-error taxonomy), §8.1 (the eleven codes and their retryable flags) and
+error taxonomy), §8.1 (the twelve codes and their retryable flags) and
 `docs/adr/ADR-0021` (item 4: a provider failure is ``provider_unavailable``,
 retryable, and still ``internal_error``). `docs/adr/ADR-0013` is the precedent: an
 adapter states its own classification, and the report boundary stays closed.
 
 A vendor's code, sentence and type never leave this module. The scheduler branches
 on the taxonomy code and the retryable flag only, so a second provider cannot mint
-a twelfth reportable code by raising a new exception.
+a new reportable code by raising a new exception.
 """
 
 from __future__ import annotations
