@@ -609,6 +609,31 @@ card stops and reports. A merge/review card that edits the file **is** a writer 
 does not qualify. Measured on PR #152 (`84dbaa0`): `t_8fe399a8` wrote and
 `t_33102b05` merged in `.worktrees/pr-size-drop` under a `parents` edge.
 
+**One card, one worktree, decided at creation time.** Every card is created with
+`workspace_kind='worktree'` and its own
+`/root/openpic/openpic-worker/.worktrees/<card-id>` path, and the creator reads the
+row back before the card leaves `todo`:
+`kanban_create(workspace_kind="worktree")` defaulted `workspace_path` to
+`/root/openpic/openpic-webapp` — the **webapp's** shared main checkout — for a card
+that edits this repository, and the row had to be repointed (comment on
+`t_9cafb196`, 2026-12-06 20:48). No card is created on another card's path. A card
+that must use an existing `dir` worktree is serialised by the graph, not by a note
+in its body (`ADR-0008`): it is created with `parents=[<the live holder>]` and
+takes the exception above — the holder's branch at the head the holder reported,
+and the entry check — or it stops and reports rather than proceed on an unknown
+tree.
+
+**Measured on the OP-175 lane, 2026-12-06.** `t_60161ec9` (FIX Critical) and
+`t_d882c7a1` (DOCS Medium) were both minted with `dir` and `.worktrees/t_b5290025`
+and both dispatched; the DOCS worker checked out
+`OP-175-task-adr-0026-citation-amendment` in the lane while the FIX worker was
+still finishing (HEAD moved `afd1544` → `33c68d3`, tree clean), and nothing was
+lost only because the implementer happened to check. `t_35ef3767` and `t_430abe6f`
+were `ready` with `dir` and the same path while `t_d882c7a1` was `running` there,
+with `t_ae446595` / `t_d5c89751` carrying the same path behind them; any dispatcher
+tick in that window would have put two workers in one checkout (`git switch` over a
+live branch, `.git/index` contention).
+
 ### 10.3 Protected agent-instruction files
 
 `AGENTS.md`, `CLAUDE.md`, `SOUL.md` and `.cursorrules` are protected. Hermes
