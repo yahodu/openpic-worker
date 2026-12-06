@@ -468,6 +468,13 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   G1–G7 on the new head. That push dismisses the standing approval, because the
   `main` ruleset sets `pull_request.dismiss_stale_reviews_on_push: true`, so a
   fresh approval — or the owner's `--admin` bypass — is needed before the merge.
+  **The rider is re-run immediately before `gh pr merge`**, not only when G1 is
+  accepted: a `main` push between the two lands a tree no PR run built, as on PR
+  #312, where the merge-ref job `146257623785` passed 21:37:46Z–21:38:56Z
+  against `main = e1548da`, `#310` squash `aa71b10` landed `main` at 21:41:17Z,
+  and `#312` merged at 21:43:13Z — 116 s later, behind base, on the stale PASS —
+  so its squash `b91d860` was built by no PR run; a moved `main` takes the
+  remedy above before the merge.
   G6 is unchanged; the repository-level equivalent is the owner's "Require
   branches to be up to date before merging" toggle on the `main` ruleset, which
   is an owner action, not an agent's.
@@ -634,8 +641,9 @@ does not qualify. Measured on PR #152 (`84dbaa0`): `t_8fe399a8` wrote and
 `t_33102b05` merged in `.worktrees/pr-size-drop` under a `parents` edge.
 
 **One card, one worktree, decided at creation time.** Every card is created with
-`workspace_kind='worktree'` and its own
-`/root/openpic/openpic-worker/.worktrees/<card-id>` path, and the creator reads the
+`workspace_kind='worktree'` and its own `<repo>/.worktrees/<card-id>` path (for
+this repository's cards, `<repo>` is `/root/openpic/openpic-worker`), and the
+creator reads the
 row back before the card leaves `todo`:
 `kanban_create(workspace_kind="worktree")` defaulted `workspace_path` to
 `/root/openpic/openpic-webapp` — the **webapp's** shared main checkout — for a card
