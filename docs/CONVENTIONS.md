@@ -111,8 +111,10 @@ cannot arbitrate (ADR-0830 §7, ADR-0834 §3, ADR-0837).
   default `pytest` run is `-m "not gpu and not e2e"` and must stay under 60 s.
   The coverage-instrumented run carries its own ceiling: `pytest --cov` — the
   command the CI `Tests` step runs — must stay under 90 s, because coverage's
-  tracer observes every line the suite executes and inflates each measured `call`
-  phase by roughly half. Measured with every test passing: 61.6 s on PR #297 head
+  tracer observes every line the suite executes and inflates the measured `call`
+  total by roughly a third: 53.5 s plain against 71.4 s instrumented for the same
+  selection, back to back on one host, so +33.5 % (`ADR-0027` amendment).
+  Measured with every test passing: 61.6 s on PR #297 head
   `3e431e7` (3204 tests), 63.1 s on `main` `2dfd222` (3129 tests) and 62.7 s
   locally with the exact CI command, against a plain run of the same selection
   that stays inside 60 s. Both ceilings are enforced by
