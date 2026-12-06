@@ -42,7 +42,7 @@ The module under test is ``openpic_worker.pipeline.arms.selfie``. Its contract:
 - A liveness failure is reported on the ``failed`` arm as ``liveness_failed``
   with ``retryable: false``; the worker never marks it retryable, and it is
   attempted once. It logs one ``info`` line, ``pipeline.selfie.failed``, with
-  ``code: liveness_failed`` and no score or geometry. A liveness *adapter*
+  ``code: liveness_failed`` and no face count, score or geometry. A liveness *adapter*
   failure (the seam raises instead of answering) is classified by
   ``classify_exception`` and reported as that code, never as a verdict; the
   liveness seam is not wrapped in the retry policy, so it is one attempt and no
@@ -738,16 +738,25 @@ class TestTheVerdictLine:
         assert fields.get("code") == "liveness_failed", (
             f"the failed line names its taxonomy code; got {fields.get('code')!r}"
         )
-        assert "score" not in fields, (
-            f"the failed line carries no liveness score; got {fields.get('score')!r}"
-        )
-        assert "geometry" not in fields, (
-            f"the failed line carries no face geometry; got {fields.get('geometry')!r}"
-        )
-        assert "faceCount" not in fields, (
-            "the failed line's enumeration is its code and no measurement, so a face count "
-            "here would be a field no contract names; a later card that wants one must grow "
-            f"its enumeration and this spec together; got {fields.get('faceCount')!r}"
+        assert set(fields) == {
+            "ts",
+            "level",
+            "event",
+            "traceId",
+            "workerId",
+            "tenantId",
+            "eventId",
+            "kind",
+            "itemId",
+            "attempt",
+            "code",
+            "durationMs",
+        }, (
+            "the failed line's dump is exactly these twelve fields: the envelope it came "
+            "from, its classification and its timing, and no measurement — no face count, "
+            "score, geometry, accepted, modelKeys or quality. A later card that wants a new "
+            "field here must grow this enumeration and this spec together; got "
+            f"{sorted(fields)}"
         )
         info_events = [record.event for record in harness.sink.records if record.level == "info"]
         assert set(info_events) == {CLAIMED_EVENT, FAILED_EVENT, FLUSHED_EVENT}, (
