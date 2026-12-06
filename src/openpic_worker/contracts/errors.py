@@ -3,8 +3,10 @@
 Contract: `docs/CONVENTIONS.md` §8.1 and `docs/API Contract.md` §10.3.3. The
 enum is closed, so no module invents a string; each member carries the
 ``retryable`` flag the scheduler branches on, and ``is_reportable`` marks the
-nine codes that may cross the report boundary. ``no_faces_detected`` is a valid
-result and ``lease_lost`` is silent, so neither is reportable.
+ten codes that may cross the report boundary. ``no_faces_detected`` is a valid
+result and ``lease_lost`` is silent, so neither is reportable. ``quality_rejected``
+is ADR-0026's twelfth row: a quality refusal is a verdict about the photograph,
+so it is never retried and it does cross the boundary.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ __all__ = ["ErrorCode", "classify_exception"]
 
 
 class ErrorCode(StrEnum):
-    """The eleven §8.1 codes, each with its retryable flag and reportability."""
+    """The twelve §8.1 codes, each with its retryable flag and reportability."""
 
     download_failed = "download_failed"
     corrupt_image = "corrupt_image"
@@ -28,6 +30,7 @@ class ErrorCode(StrEnum):
     lease_lost = "lease_lost"
     liveness_failed = "liveness_failed"
     internal_error = "internal_error"
+    quality_rejected = "quality_rejected"
 
     @property
     def retryable(self) -> bool | None:
@@ -52,6 +55,7 @@ _RETRYABLE: dict[ErrorCode, bool | None] = {
     ErrorCode.lease_lost: None,
     ErrorCode.liveness_failed: False,
     ErrorCode.internal_error: True,
+    ErrorCode.quality_rejected: False,
 }
 
 _NOT_REPORTABLE = frozenset({ErrorCode.no_faces_detected, ErrorCode.lease_lost})

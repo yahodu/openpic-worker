@@ -354,16 +354,17 @@ redaction filter is applied at the port, so no adapter can bypass it; tests in
 
 ### 8.1 Error taxonomy
 
-The worker's errors are the contract's seven reportable codes (`§10.3.3`), plus
-two codes that table does not list — `liveness_failed` and `internal_error` —
-both of which cross the boundary on the `failed` arm (`ADR-0010`):
+The worker's errors are **twelve** closed rows. **Ten** may cross the report
+boundary; the two that may not are `no_faces_detected` (a `done` verdict) and
+`lease_lost` (abandon silently). Both internal codes cross on the `failed` arm
+(`ADR-0010`), and `quality_rejected` is ADR-0026's row:
 
 | Code | Retryable | Meaning |
 |---|---|---|
 | `download_failed` | yes | transient storage failure |
 | `corrupt_image` | no | unreadable bytes |
 | `unsupported_format` | no | upload guard gap — log as a validation gap |
-| `no_faces_detected` | — | **not an error**: `done` with `faceCount: 0` |
+| `no_faces_detected` | — | **not an error**: `done` with `faceCount: 0` — `event_images` only; a selfie with zero faces is a `quality_rejected` refusal |
 | `model_load_failed` | yes | infrastructure |
 | `inference_timeout` | yes | |
 | `oom` | yes | retry elsewhere |
@@ -371,6 +372,7 @@ both of which cross the boundary on the `failed` arm (`ADR-0010`):
 | `lease_lost` | — | abandon silently, write nothing |
 | `liveness_failed` | no | terminal even if the engine says retryable |
 | `internal_error` | yes | unclassified; always logged with `err` |
+| `quality_rejected` | no | the quality gate refused the photograph; retake |
 
 ---
 
