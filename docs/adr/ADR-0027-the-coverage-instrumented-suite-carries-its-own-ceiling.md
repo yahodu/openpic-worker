@@ -143,3 +143,31 @@ keeps 90 s, and the ceiling is still selected from the command line.
   cite; this host's seconds say nothing about CI's.
 
 Amended by card `t_57e6bdd8` (review finding F5 on `t_2fd04b91`).
+
+### Amendment 2026-12-06 — the inflation has no reproducible band; the figure is a span
+
+This corrects one figure from the amendment above. It changes no decision and does
+not retract either amendment's bullets: the plain run keeps 60 s, the instrumented run
+keeps 90 s, and the ceiling is still selected from the command line.
+
+- **The band is withdrawn.** The amendment above closed with "+33.5 % to +63.9 %,
+  1.33×–1.64×". Two fresh pairs on the merged tree that carries it (squash `1581b38`),
+  same recipe, one session, measured 62.2 s plain against 70.1 s instrumented →
+  **+12.7 %** at host load ≈3.6, and 62.4 s against 74.3 s → **+19.1 %** at ≈3.5. Both
+  fall below the band, so the band is dropped rather than widened a third time: a
+  figure a fresh pair contradicts by being simply outside it is not worth stating.
+- **What is stated instead: the observed span and what it counts.** The inflation
+  follows host load, so nothing is derived from it and no narrower band reproduces
+  across sessions. Over every session recorded so far — **thirteen back-to-back
+  pairs**: the two in the first amendment, the two in the second, the three in review
+  `t_2fd04b91`, the two in review `t_57e6bdd8`, the two in card `t_a44f5973` and the two
+  above — it spans **+10.9 % to +126.6 % (1.11×–2.27×)**. Both ends come from review
+  `t_57e6bdd8` at similar load (63.3 s / 70.2 s and 54.9 s / 124.4 s), so the spread is
+  not one load level either, and a pair outside the span is not evidence of a
+  regression.
+- **The calibration never used the ratio.** The 90 s ceiling comes from CI's absolute
+  instrumented measurement — 61.6 s when it was chosen (Context above), and this
+  record's own CI figures — and that is what this record and conventions §3 cite; this
+  host's seconds say nothing about CI's.
+
+Amended by card `t_c3833c39` (review findings F1/F2 on `t_57e6bdd8`).
