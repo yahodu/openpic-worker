@@ -50,6 +50,8 @@ from openpic_worker.pipeline.outcome import (
 )
 from openpic_worker.pipeline.quality import (
     LOW_QUALITY,
+    MULTIPLE_FACES,
+    NO_FACE_DETECTED,
     QualityVerdict,
     evaluate_quality,
 )
@@ -92,8 +94,8 @@ STAGE_EVENT = "pipeline.selfie.stage"
 
 #: The one sentence each refusal reason is reported with; no score or geometry.
 _REFUSAL_MESSAGES = {
-    "no_face_detected": "no face was detected in the photograph",
-    "multiple_faces": "more than one face was detected in the photograph",
+    NO_FACE_DETECTED: "no face was detected in the photograph",
+    MULTIPLE_FACES: "more than one face was detected in the photograph",
     LOW_QUALITY: "the photograph did not pass the quality check",
 }
 

@@ -384,6 +384,22 @@ def _validation_problems(error: ValidationError) -> list[tuple[str, str]]:
     return problems
 
 
+def _bounds_for(environment_name: str) -> tuple[float, float] | None:
+    """Return the inclusive bounds a knob documents, or ``None`` for a free key.
+
+    Args:
+        environment_name: The environment key the reason is stated for.
+
+    Returns:
+        Both inclusive ends of the key's range, or ``None`` when the key has none.
+
+    """
+    integer_bounds = _INTEGER_BOUNDS.get(environment_name)
+    if integer_bounds is not None:
+        return integer_bounds
+    return _FLOAT_BOUNDS.get(environment_name)
+
+
 def _reason(environment_name: str, error_type: str, message: str) -> str:
     """Return the value-free reason a boot error states for one failure.
 
@@ -398,14 +414,10 @@ def _reason(environment_name: str, error_type: str, message: str) -> str:
     """
     if error_type == "missing":
         return "is required"
-    bounds = _INTEGER_BOUNDS.get(environment_name)
+    bounds = _bounds_for(environment_name)
     if bounds is not None and error_type in {"greater_than_equal", "less_than_equal"}:
         lower, upper = bounds
         return f"must be within {lower}-{upper} (inclusive)"
-    score_bounds = _FLOAT_BOUNDS.get(environment_name)
-    if score_bounds is not None and error_type in {"greater_than_equal", "less_than_equal"}:
-        lower_score, upper_score = score_bounds
-        return f"must be within {lower_score}-{upper_score} (inclusive)"
     return message.removeprefix("Value error, ")
 
 
