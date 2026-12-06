@@ -701,7 +701,7 @@ class TestTheVerdictLine:
     async def test_a_liveness_failure_logs_one_failed_line_with_its_code(
         self, tmp_path: Path, worker_environment: dict[str, str]
     ) -> None:
-        """The failed verdict names its code and face count, and no score or geometry."""
+        """The failed verdict names its code, and no face count, score or geometry."""
         harness = selfie_harness(
             spool_dir=tmp_path,
             environ=worker_environment,
@@ -743,6 +743,11 @@ class TestTheVerdictLine:
         )
         assert "geometry" not in fields, (
             f"the failed line carries no face geometry; got {fields.get('geometry')!r}"
+        )
+        assert "faceCount" not in fields, (
+            "the failed line's enumeration is its code and no measurement, so a face count "
+            "here would be a field no contract names; a later card that wants one must grow "
+            f"its enumeration and this spec together; got {fields.get('faceCount')!r}"
         )
         info_events = [record.event for record in harness.sink.records if record.level == "info"]
         assert set(info_events) == {CLAIMED_EVENT, FAILED_EVENT, FLUSHED_EVENT}, (
