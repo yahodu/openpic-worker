@@ -41,7 +41,7 @@ if TYPE_CHECKING:
     from openpic_worker.runtime.clock import Clock
     from openpic_worker.runtime.config_channel import LiveConfig
 
-__all__ = ["RetryPolicy", "build_retry_policy", "retry"]
+__all__ = ["RetryPolicy", "backoff_delay_seconds", "build_retry_policy", "retry"]
 
 #: The default growth of the delay per attempt.
 _DEFAULT_MULTIPLIER = 2.0
@@ -103,6 +103,9 @@ def build_retry_policy(*, live: LiveConfig, settings: Settings) -> RetryPolicy:
 def _delay_ms(policy: RetryPolicy, attempt: int, rng: random.Random) -> float:
     """Return the jittered exponential delay after a failed attempt.
 
+    An idle streak long enough to overflow a float is the caller's ceiling, not an
+    exception: the caller caps the value it spends.
+
     Args:
         policy: The budget the delay belongs to.
         attempt: The 1-based attempt that just failed.
@@ -112,9 +115,36 @@ def _delay_ms(policy: RetryPolicy, attempt: int, rng: random.Random) -> float:
         The delay in milliseconds: the exponential base plus one seeded draw.
 
     """
-    exponential: float = policy.base_delay_ms * math.pow(policy.multiplier, float(attempt - 1))
+    try:
+        exponential: float = policy.base_delay_ms * math.pow(policy.multiplier, float(attempt - 1))
+    except OverflowError:
+        exponential = math.inf
     delay: float = exponential + rng.uniform(-policy.jitter_ms, policy.jitter_ms)
     return delay
+
+
+def backoff_delay_seconds(policy: RetryPolicy, attempt: int, *, rng: random.Random) -> float:
+    """Return one delay of the shared back-off arithmetic, in seconds.
+
+    This is the one public spelling of the delay ``retry()`` computes, so a caller
+    that needs a delay outside a retry (the scheduler's nack and its idle back-off)
+    spends the same arithmetic and the two cannot drift apart.
+
+    Determinism contract: the draw comes from the injected generator, so one seed
+    replays the sequence value for value; cancellation does not apply, because
+    nothing here awaits.
+
+    Args:
+        policy: The budget the delay belongs to.
+        attempt: The 1-based attempt the delay follows.
+        rng: The injected generator the jitter is drawn from.
+
+    Returns:
+        The delay in seconds: ``base_delay_ms * multiplier ** (attempt - 1)`` plus
+        one draw from ``rng.uniform(-jitter_ms, +jitter_ms)``.
+
+    """
+    return _delay_ms(policy, attempt, rng) / 1000
 
 
 async def retry[Result](
