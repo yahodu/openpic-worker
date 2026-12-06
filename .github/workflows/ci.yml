@@ -142,6 +142,52 @@ jobs:
       - name: Run tests
         run: uv run --frozen pytest -q --cov --cov-report=term-missing
 
+  # The merge result is its own required check. GitHub builds a PR's merge ref
+  # only when a run starts; a push to `main` starts no new PR run, so a
+  # behind-base head keeps the green rollup a run built against an older `main`.
+  # PR #297 is the measured case: its last run merged cleanly, `main` advanced
+  # with cbdc2d9, and the squash kept a duplicate `Binary` import that no run had
+  # seen (`main` red at CD run 47696545670). This job names the merged tree
+  # explicitly and re-runs the three commands a semantic merge can change plus
+  # the default test selection; §10.1 G1's up-to-date rider is what forces a new
+  # run after `main` moves.
+  merge-result:
+    name: Merge result (merge ref)
+    needs: project
+    # A conflicting head has no merge ref, so the checkout fails and the check is
+    # red — the honest result for a tree GitHub cannot build.
+    if: github.event_name == 'pull_request' && needs.project.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout (merge ref)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/pull/${{ github.event.number }}/merge
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Sync environment (merge result)
+        run: uv sync --frozen
+
+      - name: Ruff check (merge result)
+        run: uv run --frozen ruff check --output-format=github .
+
+      - name: Ruff format check (merge result)
+        run: uv run --frozen ruff format --check --diff .
+
+      - name: Type check (merge result)
+        run: uv run --frozen ty check
+
+      - name: Tests (merge result)
+        run: uv run --frozen pytest -q
+
   # The integration layer runs against the real compose stack (conventions §3:
   # a real mongod replica set, real Redis, real MinIO). It starts the stack
   # first and always tears it down, so the compose contract is enforced by the

@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from datetime import timedelta
 
+    from openpic_worker.repositories.bson_types import Binary
+
 __all__ = ["SelfiesRepository"]
 
 #: The kind a tenant or event mismatch is logged with.
@@ -121,3 +123,7 @@ class SelfiesRepository(_Repository):
             {"_id": _object_id(selfie_id), "eventId": _object_id(event_id)},
             {"$set": {"embedding": list(embedding), "spaceKey": space_key}},
         )
+
+    def _typing_probe(self, value: Binary | None) -> Binary | None:
+        """Return ``value``: a typing-only use of ``Binary`` for the merge proof."""
+        return value
