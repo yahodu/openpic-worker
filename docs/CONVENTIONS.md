@@ -456,6 +456,16 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
 
 - **G1** `mergeable == "MERGEABLE"` and `mergeStateStatus` ∉ {`DIRTY`, `UNKNOWN`};
   re-poll up to 5 × 3 s when `UNKNOWN`.
+  **Up-to-date rider.** `MERGEABLE` alone is not enough: GitHub builds the PR's
+  merge ref only when a run starts, and a push to `main` starts no PR run, so a
+  behind-base head can carry a green rollup from a merge ref built against an
+  older `main` — the tree the squash will produce was never run. Before G1 is
+  accepted, `git merge-base --is-ancestor origin/main HEAD` must succeed. When it
+  fails, merge `origin/main` into the branch, push, wait for a fresh run that
+  builds the new merge ref, and re-evaluate G1–G7 on the new head. G6 is
+  unchanged; the repository-level equivalent is the owner's "Require branches to
+  be up to date before merging" toggle on the `main` ruleset, which is an owner
+  action, not an agent's.
 - **G2** reads **per check name**, not per rollup entry: collapse the head's
   `statusCheckRollup` to one run per **workflow-qualified** name —
   `workflowName` + `" / "` + `name`, the spelling G3 uses; a `StatusContext`
@@ -498,7 +508,8 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   exempt on any `dependabot/` or `renovate/` head.
 - **G3** the gating name set is present on the head:
   `CI / Detect project layout`, `CI / Lint & format`,
-  `CI / Type check`, `CI / Tests`, `CI / Dependency audit (runtime)`,
+  `CI / Type check`, `CI / Tests`, `CI / Merge result (merge ref)`,
+  `CI / Dependency audit (runtime)`,
   `CI / Integration (compose stack)`,
   `CI / Secret scan (gitleaks)`, `PR Checks / Branch name`,
   `PR Checks / PR title (conventional commits)`,
@@ -507,8 +518,9 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   `CodeQL / Detect project layout`, `Security / Dependency review`.
   **Bootstrap carve-out (G2 and G3).** Each Python name follows its own
   detector. While `CI / Detect project layout` reports no Python project
-  (`pyproject.toml` absent), the five `CI / …` names — `CI / Lint & format`,
-  `CI / Type check`, `CI / Tests`, `CI / Dependency audit (runtime)`,
+  (`pyproject.toml` absent), the six `CI / …` names — `CI / Lint & format`,
+  `CI / Type check`, `CI / Tests`, `CI / Merge result (merge ref)`,
+  `CI / Dependency audit (runtime)`,
   `CI / Integration (compose stack)` — report `SKIPPED` and are neither a G2
   failure nor required by G3: *not applicable*, never passing.
   `CodeQL / Analyze (python)` follows `CodeQL / Detect project
@@ -544,6 +556,9 @@ gh pr view "$N" --json statusCheckRollup -q '
    | sort_by([(.startedAt // .createdAt // ""), (.id // 0)]) | last]
   | .[] | "\(if (.workflowName // "") == "" then "" else "\(.workflowName) / " end)\(.name)\t\(.status)\t\(.conclusion)"'
 BASE=$(git merge-base "$SHA" origin/main)
+# G1 up-to-date rider: a behind-base head means the last PR run built its merge
+# ref against an older `main`; merge origin/main, push, and re-evaluate.
+git merge-base --is-ancestor origin/main "$SHA" || echo G1-STALE
 git log --format='%cI %h %s' "$BASE"..origin/main -- \
   uv.lock pyproject.toml Dockerfile .github/workflows/ci.yml
 git diff --quiet "$BASE" origin/main -- \
