@@ -30,9 +30,10 @@ DEFAULT_UNIT_BUDGET_SECONDS = 60.0
 
 #: The documented ceiling of the coverage-instrumented run, in seconds. Coverage's
 #: tracer observes every line the suite executes, so the same selection measures
-#: roughly half again under `--cov`: 61.6 s on PR #297 head `3e431e7`, 63.1 s on
-#: `main` `2dfd222` and 62.7 s locally all broke 60 s with every test green
-#: (conventions §3, ADR-0027).
+#: about a third longer under `--cov`: 53.5 s plain against 71.4 s instrumented for
+#: the same selection, back to back — +33.5 %, and 33-37 % over three measured
+#: pairs. With every test green, 61.6 s on PR #297 head `3e431e7`, 63.1 s on `main`
+#: `2dfd222` and 62.7 s locally all broke 60 s (conventions §3, ADR-0027).
 COVERAGE_UNIT_BUDGET_SECONDS = 90.0
 
 #: The label an instrumented violation carries, so its ceiling is never mistaken
