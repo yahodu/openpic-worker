@@ -14,7 +14,8 @@ The OP-175 pins (`tests/unit/test_selfie_arm.py::TestTheQualityGate`, PR #294 at
 `57e8c56`) send a quality refusal across the report boundary as `outcome: "failed"`
 with an `error` object, and `_ErrorWhenFailed` refuses a failed item without one
 (`src/openpic_worker/contracts/report.py:114-117`). `ReportError.code` is the closed
-eleven-row table of conventions §8.1 (`src/openpic_worker/contracts/errors.py:17-30`),
+eleven-row table of conventions §8.1 (`src/openpic_worker/contracts/errors.py:17-30`
+at `2dfd222`),
 whose only non-retryable codes are `corrupt_image` (unreadable bytes),
 `unsupported_format` (an upload-guard gap) and `liveness_failed` (a property of the
 photograph's liveness). None of them means "the photograph was refused by the quality
@@ -23,20 +24,32 @@ gate", so the GREEN would otherwise pick a code silently.
 §8.1's `no_faces_detected` row is a `done` verdict with `faceCount: 0`, and that
 reading is about `event_images`, whose empty result is a valid answer. A selfie is a
 query: `done` makes the report route set the profile `ready`
-(`apps/web/src/app/api/v1/internal/worker/report/route.ts:258-273`), which §6.4
-renders as `no_match` ("we haven't found you yet",
-`apps/web/src/server/attendee/status-detail.ts:116-119`) — the wrong screen for a
-photo that must be retaken.
+(`apps/web/src/app/api/v1/internal/worker/report/route.ts:258-273` at
+`4d77827c`), which §6.4 renders as `no_match` ("we haven't found you yet",
+`apps/web/src/server/attendee/status-detail.ts:116-119` at `4d77827c`) — the
+wrong screen for a photo that must be retaken.
 
 The attendee reason is never written: the route publishes
 `attendee.selfie.rejected` with `reason: row.quality?.rejectionReason ?? null`
-(`route.ts:310`) while its `$set` writes only `quality.faceCount` and
-`quality.accepted` (`:234-239`), and conventions §1.2 forbids the worker writing
-`selfies.quality` at all, so the payload carries `null`. The webapp already fixes
-the vocabulary: `REJECTION_DETAILS` maps `no_face_detected`, `multiple_faces` and
-`low_quality` to §6.4 copy (`status-detail.ts:60-79`) and collapses anything
-unknown to `processing_failed` (`:93-98`). The wire carries exactly two quality
-facts, which is exactly enough to derive those three.
+(`route.ts:310` at `4d77827c`) while its `$set` writes only `quality.faceCount`
+and `quality.accepted` (`:234-239` at `4d77827c`), and conventions §1.2 forbids
+the worker writing `selfies.quality` at all, so the payload carries `null`. The
+webapp already fixes the vocabulary: `REJECTION_DETAILS` maps `no_face_detected`,
+`multiple_faces` and `low_quality` to §6.4 copy (`status-detail.ts:60-79` at
+`4d77827c`) and collapses anything unknown to `processing_failed` (`:93-98` at
+`4d77827c`). The wire carries exactly two quality facts, which is exactly enough
+to derive those three.
+
+**Amendment, 2026-12-06.** This record was written against `openpic-webapp`
+`4d77827c` and worker main `2dfd222`, and every citation in it — including the
+two in D3 — is exact at those trees. The webapp's own OP-175 GREEN then landed
+D3 as PR #1086 (`ecc2e4c6`): the row read stays `route.ts:144`, the quality `$set`
+moves to `:242-247` and now also writes the derived reason at `:249`, the profile
+projection moves to `:269-283`, and `attendee.selfie.rejected` publishes the
+derived value at `:320` instead of `:310`; `worker-report.ts` gains
+`selfieRejectionReason` (`:81-91`) and moves `TERMINAL_FAILURE_CODES` to `:99` and
+`reduceReportItem` to `:107-131`; `status-detail.ts` did not move. Those current
+numbers are read at webapp `8124b208`. D1–D3 are unchanged — #1086 implements D3.
 
 ## Decision
 
