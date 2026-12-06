@@ -118,3 +118,28 @@ the command line.
   on the same host — so the room left above the CI measurement is about 22 s.
 
 Amended by card `t_2cc0c120` (review finding F2 on `t_a44f5973`).
+
+### Amendment 2026-12-06 — the coverage-inflation figure is a spread, not a constant
+
+This corrects one figure from the amendment above. It changes no decision and does
+not retract that amendment's bullets: the plain run keeps 60 s, the instrumented run
+keeps 90 s, and the ceiling is still selected from the command line.
+
+- **The ratio is a spread, not "stable at about a third".** The amendment above closed
+  with "so the ratio is stable at about a third". Re-measured on the merged tree that
+  carries that amendment (squash `32c0421`), two back-to-back pairs with the same
+  recipe — `OPENPIC_UNIT_BUDGET_SECONDS=0.0001` to force the report, the plugin's own
+  `budget: the suite took <N> s` `call`-sum read from each run — measured 46.0 s plain
+  against 68.6 s instrumented → **+49.1 %**, and 45.7 s against 74.9 s → **+63.9 %**.
+- **Every pair recorded so far, paired back to back.** The record's own two pairs
+  (53.5/71.4 → +33.5 %, 61.0/82.9 → +35.9 %), the three measured in review
+  `t_2fd04b91` on the same merged tree (50.2/73.1 → +45.6 %, 45.0/73.3 → +62.9 %,
+  50.7/73.3 → +44.6 %) and the two above span **+33.5 % to +63.9 %, 1.33×–1.64×**.
+  The inflation follows host load, so it is not a measurable constant and no ceiling
+  may be derived from it.
+- **The calibration never used the ratio.** The 90 s ceiling comes from CI's absolute
+  instrumented measurement — 61.6 s when it was chosen (Context above), and the
+  section above's own CI figures — and that is what this record and conventions §3
+  cite; this host's seconds say nothing about CI's.
+
+Amended by card `t_57e6bdd8` (review finding F5 on `t_2fd04b91`).
