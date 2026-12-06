@@ -48,6 +48,7 @@ from fixtures.thumbnail_builders import (
     WATERMARK_VERSION,
     thumbnail_harness,
 )
+from openpic_worker.adapters.storage.keys import build_derivative_key
 from openpic_worker.contracts.errors import ErrorCode
 from openpic_worker.contracts.report import ReportOutcome
 from openpic_worker.pipeline.derivative import (
@@ -75,8 +76,9 @@ ASSET_ID = "6704bb000000000000000301"
 CONTENT_HASH = "d3" * 32
 
 #: The stored key the worker must write and report, derived server-side from the
-#: asset's own hash (ADR-0013, ADR-0835 §2).
-OBJECT_KEY = f"thumbnails/{CONTENT_HASH}.webp"
+#: asset's own hash (ADR-0013, ADR-0835 §2). Built by the builder, which is the
+#: only spelling of the grammar, so a change there cannot silently break a spec.
+OBJECT_KEY = build_derivative_key("thumbnails", CONTENT_HASH, "webp")
 
 #: The one event a completed derivative is reported on (conventions §6.4).
 REPORTED_EVENT = "media.derivative.reported"
