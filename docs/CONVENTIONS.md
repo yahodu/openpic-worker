@@ -460,12 +460,17 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   merge ref only when a run starts, and a push to `main` starts no PR run, so a
   behind-base head can carry a green rollup from a merge ref built against an
   older `main` — the tree the squash will produce was never run. Before G1 is
-  accepted, `git merge-base --is-ancestor origin/main HEAD` must succeed. When it
-  fails, merge `origin/main` into the branch, push, wait for a fresh run that
-  builds the new merge ref, and re-evaluate G1–G7 on the new head. G6 is
-  unchanged; the repository-level equivalent is the owner's "Require branches to
-  be up to date before merging" toggle on the `main` ruleset, which is an owner
-  action, not an agent's.
+  accepted, the gate block fetches `origin/main` and then `git merge-base
+  --is-ancestor origin/main "$SHA"` must succeed; the local remote-tracking ref
+  is only as fresh as that fetch, and `HEAD` is the lander's checkout, not
+  necessarily the PR head. When it fails, merge `origin/main` into the branch,
+  push, wait for a fresh run that builds the new merge ref, and re-evaluate
+  G1–G7 on the new head. That push dismisses the standing approval, because the
+  `main` ruleset sets `pull_request.dismiss_stale_reviews_on_push: true`, so a
+  fresh approval — or the owner's `--admin` bypass — is needed before the merge.
+  G6 is unchanged; the repository-level equivalent is the owner's "Require
+  branches to be up to date before merging" toggle on the `main` ruleset, which
+  is an owner action, not an agent's.
 - **G2** reads **per check name**, not per rollup entry: collapse the head's
   `statusCheckRollup` to one run per **workflow-qualified** name —
   `workflowName` + `" / "` + `name`, the spelling G3 uses; a `StatusContext`
@@ -544,6 +549,10 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   G6; the lander renumbers its own unmerged record and re-runs.
 
 ```
+# The G1 rider and the G4/G5 range read the local origin/main ref: refresh it
+# first, and paste the fetched sha beside the rest of the gate output.
+git fetch origin main
+git rev-parse origin/main
 N=<pr>; SHA=$(gh pr view "$N" --json headRefOid -q .headRefOid)
 gh pr view "$N" --json mergeable,mergeStateStatus
 gh pr view "$N" --json statusCheckRollup \
