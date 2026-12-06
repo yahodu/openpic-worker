@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from openpic_worker.contracts.work_items import SelfieDoc
 from openpic_worker.repositories.base import _object_id, _Repository
+from openpic_worker.repositories.bson_types import Binary
 from openpic_worker.repositories.collections import SELFIES
 
 if TYPE_CHECKING:
@@ -95,6 +96,32 @@ class SelfiesRepository(_Repository):
             },
             {"$set": {"processing.leaseExpiresAt": self._handle.clock.now() + lease}},
         )
+
+    async def stored_vector(self, selfie_id: str, *, event_id: str) -> Binary | None:
+        """Read the stored float32 vector, refusing a foreign or unembedded row.
+
+        The read is the raw document, not the validated ``SelfieDoc``, because the
+        embedding is biometric data the read model does not carry (schema §16.4).
+        A foreign tenant or event is treated as absent, exactly as the read model
+        path does, so no vector ever crosses an event boundary (conventions §1.3).
+
+        Args:
+            selfie_id: The selfie's id.
+            event_id: The event the envelope names.
+
+        Returns:
+            The stored ``Binary`` subtype 9 vector, or ``None`` when the row is
+            absent, foreign or was never embedded.
+
+        """
+        document = await self._handle.find_one(
+            SELFIES,
+            {"_id": _object_id(selfie_id), "eventId": _object_id(event_id)},
+        )
+        if document is None or not self._owns(document, event_id=event_id):
+            return None
+        embedding = document.get("embedding")
+        return embedding if isinstance(embedding, Binary) else None
 
     async def store_embedding(
         self,

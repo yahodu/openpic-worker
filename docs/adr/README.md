@@ -16,6 +16,7 @@ here, landing in the same pull request as the record.
 | ADR | Title | Status | Date |
 | --- | ----- | ------ | ---- |
 | `ADR-0004` | No worker domain events: the report route publishes every outcome | Accepted | 2026-12-03 |
+| `ADR-0007` | The worker owns the incremental match projection and looks back under the watermark | Accepted | 2026-12-06 |
 | `ADR-0008` | Test-spec labels are class-owned, and one card writes the guard module at a time | Accepted | 2026-11-30 |
 | `ADR-0009` | The PR size gate is removed from `pr-checks.yml` | Accepted | 2026-12-01 |
 | `ADR-0010` | The report boundary follows the shipped route: two extra reportable codes and a top-level workerId | Accepted | 2026-12-02 |
@@ -45,9 +46,7 @@ These numbers are already spoken for by the open contract questions in
 each question mints the record and adds its ledger row together. Do not take one
 for unrelated work, and do not renumber them.
 
-| ADR | Reserved for | Owner |
-| --- | ------------ | ----- |
-| `ADR-0007` | Q2a/Q2b — `match_incremental` projection ownership, and the incremental watermark lookback | card resolving §11.1 Q2a/Q2b |
+None are outstanding: every reserved number has landed as a record above.
 
 ## Naming
 
