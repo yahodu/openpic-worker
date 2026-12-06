@@ -339,7 +339,10 @@ async def _measure(
         downloaded.unlink(missing_ok=True)
 
     gate_started = wiring.clock.monotonic()
-    gate = evaluate_quality(
+    # The gate re-decodes the working copy for its brightness histogram, so it
+    # runs off the loop (conventions §7).
+    gate = await asyncio.to_thread(
+        evaluate_quality,
         detections,
         decoded.data,
         face_settings=wiring.face_settings,
