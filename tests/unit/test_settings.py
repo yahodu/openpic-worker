@@ -127,6 +127,12 @@ FIELD_CASES: tuple[tuple[str, str, object], ...] = (
     ("WATERMARK_SCALE", "25", 25),
     ("WATERMARK_VERSION", "4", 4),
     ("WATERMARK_ASSET_PATH", "/srv/openpic/watermark.png", Path("/srv/openpic/watermark.png")),
+    # the selfie quality gate (OP-175): the four bounds the gate reads, so a
+    # refusal is a configured verdict and never a literal in the arm
+    ("SELFIE_MIN_FACE_PIXELS", "160", 160),
+    ("SELFIE_MIN_BLUR_SCORE", "0.45", 0.45),
+    ("SELFIE_BRIGHTNESS_MIN", "0.25", 0.25),
+    ("SELFIE_BRIGHTNESS_MAX", "0.85", 0.85),
 )
 
 #: The defaults the documentation states, so a deployment that omits a knob is
@@ -203,6 +209,11 @@ DEFAULT_CASES: tuple[tuple[str, object], ...] = (
     ("watermark_scale", 20),
     ("watermark_version", 1),
     ("watermark_asset_path", None),
+    # the selfie quality gate (OP-175)
+    ("selfie_min_face_pixels", 100),
+    ("selfie_min_blur_score", 0.3),
+    ("selfie_brightness_min", 0.2),
+    ("selfie_brightness_max", 0.9),
 )
 
 #: U3 — the card's four bounded knobs, with the inclusive range the error must
@@ -272,6 +283,7 @@ NUMERIC_ENVIRONMENT_NAMES = (
     "WATERMARK_OPACITY",
     "WATERMARK_SCALE",
     "WATERMARK_VERSION",
+    "SELFIE_MIN_FACE_PIXELS",
 )
 
 #: U5 — the six closed selectors and their complete legal set. An unknown value

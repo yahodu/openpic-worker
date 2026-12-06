@@ -269,6 +269,7 @@ CALLS: tuple[Call, ...] = (
         {
             "selfie_id": SELFIE_ID,
             "event_id": EVENT_ID,
+            "worker_id": WORKER_ID,
             "embedding": EMBEDDING,
             "space_key": SPACE_KEY,
         },
