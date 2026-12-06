@@ -12,13 +12,12 @@ appear"), plus ADR-0018 D2 (the encoder) and ADR-0014 (an absent value is absent
 
 The module under test is ``openpic_worker.repositories.selfies``. Its contract:
 
-- ``store_embedding(selfie_id, *, event_id, worker_id=None, embedding, space_key)
-  -> bool`` writes the vector and its space in one conditional update. When
-  ``worker_id`` is given the filter also carries ``processing.workerId ==
-  worker_id`` — the form ``EventImagesRepository.set_face_count`` already ships —
-  so a row the sweep reclaimed matches nothing and no vector is written at all.
-  The arm always passes the worker id; the parameter is optional only so the
-  payload's own form can be pinned without a lease.
+- ``store_embedding(selfie_id, *, event_id, worker_id, embedding, space_key)
+  -> bool`` writes the vector and its space in one conditional update. The
+  ``worker_id`` is required, so the lease predicate cannot be omitted by a
+  caller: the filter carries ``processing.workerId == worker_id`` — the form
+  ``EventImagesRepository.set_face_count`` already ships — so a row the sweep
+  reclaimed matches nothing and no vector is written at all.
 - The stored value is the encoded payload the caller built with
   ``contracts.faces.encode_embedding`` — a ``bson.Binary`` subtype 9 — never a
   list of Python floats, and never a ``list()`` of a payload it was handed. The
@@ -130,7 +129,7 @@ def _stored(store: StoreDatabase) -> Mapping[str, object]:
 
 
 async def _store_payload(repository: SelfiesRepository, *, event_id: str) -> bool:
-    """Write the encoded payload in its own form, as the index form is pinned.
+    """Write the encoded payload in its own form, under this worker's lease.
 
     Args:
         repository: The repository under test.
@@ -143,6 +142,7 @@ async def _store_payload(repository: SelfiesRepository, *, event_id: str) -> boo
     return await repository.store_embedding(
         documents.hex_id("selfie"),
         event_id=event_id,
+        worker_id=HOLDER,
         embedding=ENCODED,
         space_key=MODEL_SPACE,
     )

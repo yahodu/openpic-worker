@@ -27,7 +27,8 @@ its own.
 
 ``SelfieScript`` is the one value a spec varies: how many faces the detector
 answers, the largest face's side, its blur score, the uploaded image's colour and
-the liveness verdict. A solid-colour PNG is the upload, so the gate's brightness
+the liveness verdict or the failure its seam raises. A solid-colour PNG is the
+upload, so the gate's brightness
 band is measured on a real decoded image and never on a scripted number; a dark,
 a mid-grey and a blown-out upload make "outside the band" the photograph's own
 property (schema §16.4 ``quality.brightnessScore``).
@@ -219,6 +220,7 @@ class SelfieScript:
     blur: float | None = 0.9
     image_rgb: tuple[int, int, int] = INSIDE_BAND_RGB
     verdict: SelfieReportLiveness | None = None
+    liveness_failure: BaseException | None = None
     detect_failure: BaseException | None = None
     embed_failure: BaseException | None = None
 
@@ -669,7 +671,9 @@ def selfie_harness(
         detect_failure=acted.detect_failure,
         embed_failure=acted.embed_failure,
     )
-    liveness = FakeLiveness(verdict=acted.verdict, timeline=timeline)
+    liveness = FakeLiveness(
+        verdict=acted.verdict, timeline=timeline, failure=acted.liveness_failure
+    )
     transport = StageTransport(timeline)
     model_set = build_model_set(space_key=SPACE_A, dimensions=DIMENSIONS)
 

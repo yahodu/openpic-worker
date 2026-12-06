@@ -33,14 +33,18 @@ The module under test is ``openpic_worker.pipeline.arms.selfie``. Its contract:
   the order tolerates.
 - The quality gate runs on the detections and the decoded image, **before** any
   embedding: a photo the gate refuses spends no inference beyond the detector,
-  writes no vector, runs no match and is reported ``failed`` with ``retryable:
-  false`` — a verdict, not an exception and not a retry. The card names no
-  taxonomy code for a quality refusal and the contract has none, so this file
-  pins the refusal's terminality, its quality object and its absent side effects,
-  never a code.
+  writes no vector, runs no match and is reported ``failed`` with ``quality:
+  {faceCount, accepted: false}``, ``error.code: quality_rejected`` and
+  ``retryable: false`` — a verdict, not an exception and not a retry (ADR-0026).
+  It logs one ``info`` line, ``pipeline.selfie.refused``, whose ``reason`` is
+  ``no_face_detected`` (no face), ``multiple_faces`` (more than one) or
+  ``low_quality`` (one face, refused).
 - A liveness failure is reported on the ``failed`` arm as ``liveness_failed``
   with ``retryable: false``; the worker never marks it retryable, and it is
-  attempted once.
+  attempted once. It logs one ``info`` line, ``pipeline.selfie.failed``, with
+  ``code: liveness_failed`` and no score or geometry. A liveness *adapter*
+  failure (the seam raises instead of answering) is classified by
+  ``classify_exception`` and reported as that code, never as a verdict.
 - Every stage that reaches an external system retries through
   ``runtime.retry.retry`` with one policy per item from
   ``build_retry_policy(*, live=channel.current, settings=settings)``.
@@ -71,6 +75,8 @@ from fixtures.selfie_arm import (
     QUALITY_ENV,
     RETRY_BASE_DELAY_MS,
     SELFIE_VECTOR_SENTINEL,
+    TRACE_ID,
+    WORKER_ID,
     SelfieHarness,
     SelfieScript,
     report_bodies,
@@ -95,6 +101,12 @@ pytestmark = pytest.mark.unit
 
 #: The one ``info`` line a completed item emits (conventions §6.4).
 DONE_EVENT = "pipeline.selfie.done"
+
+#: The one ``info`` line a quality refusal emits (ADR-0026): a verdict, not a fault.
+REFUSED_EVENT = "pipeline.selfie.refused"
+
+#: The one ``info`` line a selfie whose liveness check failed emits (ADR-0026).
+FAILED_EVENT = "pipeline.selfie.failed"
 
 #: The line the claim emits, one per claimed item (``pipeline/claim.py``).
 CLAIMED_EVENT = "pipeline.item.claimed"
@@ -340,6 +352,14 @@ class TestTheQualityGate:
             "a bad photograph never improves on a retry, so the refusal is terminal; got "
             f"{error.get('retryable')!r}"
         )
+        assert error["code"] == "quality_rejected", (
+            "a refusal carries its own taxonomy code (ADR-0026), so a corrupt image keeps "
+            f"the corrupt_image signal to itself; got {error.get('code')!r}"
+        )
+        assert frozenset(error) == {"code", "message", "retryable"}, (
+            "the refused item's error object is exactly the three wire fields of contract "
+            f"§10.3.2; got {sorted(error)}"
+        )
         assert item["quality"] == {"faceCount": expected_count, "accepted": False}, (
             "the reported quality carries the measured face count and the refusal; got "
             f"{item.get('quality')!r}"
@@ -580,6 +600,13 @@ class TestTheCompletionLine:
         assert line.item_id == harness.envelope.id
         assert line.attempt == 1, f"the line names the claimed attempt; got {line.attempt!r}"
         assert line.duration_ms is not None and line.duration_ms >= 0
+        assert line.trace_id == TRACE_ID, (
+            "the line is written through the process logger's trace context, so it carries "
+            f"the envelope's trace; got {line.trace_id!r}"
+        )
+        assert line.worker_id == WORKER_ID, (
+            f"the line names the worker that ran the item; got {line.worker_id!r}"
+        )
         assert line.tenant_id == harness.cases[0].tenant_id
         assert line.event_id == harness.cases[0].event_id
         info_events = [record.event for record in harness.sink.records if record.level == "info"]
@@ -593,6 +620,209 @@ class TestTheCompletionLine:
             "noise conventions §6.2 forbids, and the match run names its own completion "
             f"(OP-174); the run emitted {sorted(set(info_events))}"
         )
+
+
+class TestTheVerdictLine:
+    """F2 — a refused item logs one refusal line; a liveness failure logs one failed line."""
+
+    @pytest.mark.parametrize(
+        ("script", "expected_count", "expected_reason"),
+        [
+            (SelfieScript(faces=0), 0, "no_face_detected"),
+            (SelfieScript(faces=2), 2, "multiple_faces"),
+            (SelfieScript(faces=1, face_side=40.0), 1, "low_quality"),
+        ],
+        ids=["no-face", "two-faces", "one-face-refused"],
+    )
+    async def test_a_refused_selfie_logs_one_refused_line_with_its_reason(
+        self,
+        tmp_path: Path,
+        worker_environment: dict[str, str],
+        script: SelfieScript,
+        expected_count: int,
+        expected_reason: str,
+    ) -> None:
+        """The refusal names its reason and face count, and never claims a done or a match."""
+        harness = selfie_harness(spool_dir=tmp_path, environ=worker_environment, script=script)
+        harness.transport.answer(answer(applied=1))
+
+        await _run(harness)
+
+        refused = records_for(harness.sink, REFUSED_EVENT)
+        assert len(refused) == 1, (
+            f"one refusal line per refused item; got {len(refused)}: "
+            f"{[record.event for record in harness.sink.records]}"
+        )
+        line = refused[0]
+        assert line.level == "info", (
+            "a verdict is not a fault, so the refusal is an info line and never an error; got "
+            f"{line.level!r}"
+        )
+        assert (line.trace_id, line.worker_id) == (TRACE_ID, WORKER_ID), (
+            "the refusal is written through the envelope's own logger, so it carries the "
+            f"process trace and the worker id; got {(line.trace_id, line.worker_id)!r}"
+        )
+        assert line.kind == "selfie"
+        assert line.item_id == harness.envelope.id
+        assert line.attempt == 1, f"the line names the claimed attempt; got {line.attempt!r}"
+        assert line.duration_ms is not None and line.duration_ms >= 0
+        case = harness.cases[0]
+        assert (line.tenant_id, line.event_id) == (case.tenant_id, case.event_id), (
+            "an item-scoped line names the envelope its own item came from; got "
+            f"{(line.tenant_id, line.event_id)!r}"
+        )
+        fields = line.model_dump(exclude_none=True)
+        assert fields.get("reason") == expected_reason, (
+            "the refusal's reason is derived from the measured faces: none, several, or one "
+            "photograph that cannot be used; got "
+            f"{fields.get('reason')!r} for {expected_count} face(s)"
+        )
+        assert fields.get("faceCount") == expected_count, (
+            f"the line carries the measured face count; got {fields.get('faceCount')!r}"
+        )
+        info_events = [record.event for record in harness.sink.records if record.level == "info"]
+        assert set(info_events) == {CLAIMED_EVENT, REFUSED_EVENT, FLUSHED_EVENT}, (
+            "a refused item logs its claim, its own refusal and the report flush, and no "
+            f"completion line; the run emitted {sorted(set(info_events))}"
+        )
+        assert records_for(harness.sink, DONE_EVENT) == [], (
+            "a refused item is never done; a done line here would set the profile ready"
+        )
+        assert records_for(harness.sink, MATCH_DONE_EVENT) == [], (
+            "the gate runs before the match, so a refused selfie names no match run"
+        )
+        assert [record.event for record in harness.sink.records if record.level == "error"] == [], (
+            "a refusal is a verdict, not a fault: no line of it is an error"
+        )
+
+    async def test_a_liveness_failure_logs_one_failed_line_with_its_code(
+        self, tmp_path: Path, worker_environment: dict[str, str]
+    ) -> None:
+        """The failed verdict names its code and face count, and no score or geometry."""
+        harness = selfie_harness(
+            spool_dir=tmp_path,
+            environ=worker_environment,
+            script=SelfieScript(verdict=SelfieReportLiveness(passed=False, score=0.11)),
+        )
+        harness.transport.answer(answer(applied=1))
+
+        await _run(harness)
+
+        failed = records_for(harness.sink, FAILED_EVENT)
+        assert len(failed) == 1, (
+            f"one failed line per liveness failure; got {len(failed)}: "
+            f"{[record.event for record in harness.sink.records]}"
+        )
+        line = failed[0]
+        assert line.level == "info", (
+            "a liveness verdict is not a fault, so the failure is an info line and never an "
+            f"error; got {line.level!r}"
+        )
+        assert (line.trace_id, line.worker_id) == (TRACE_ID, WORKER_ID), (
+            "the failed line is written through the envelope's own logger, so it carries the "
+            f"process trace and the worker id; got {(line.trace_id, line.worker_id)!r}"
+        )
+        assert line.kind == "selfie"
+        assert line.item_id == harness.envelope.id
+        assert line.attempt == 1, f"the line names the claimed attempt; got {line.attempt!r}"
+        assert line.duration_ms is not None and line.duration_ms >= 0
+        case = harness.cases[0]
+        assert (line.tenant_id, line.event_id) == (case.tenant_id, case.event_id), (
+            "an item-scoped line names the envelope its own item came from; got "
+            f"{(line.tenant_id, line.event_id)!r}"
+        )
+        fields = line.model_dump(exclude_none=True)
+        assert fields.get("code") == "liveness_failed", (
+            f"the failed line names its taxonomy code; got {fields.get('code')!r}"
+        )
+        assert fields.get("faceCount") == 1, (
+            "the gate accepted one face before liveness ran, so the line states the count; got "
+            f"{fields.get('faceCount')!r}"
+        )
+        assert "score" not in fields, (
+            f"the failed line carries no liveness score; got {fields.get('score')!r}"
+        )
+        assert "geometry" not in fields, (
+            f"the failed line carries no face geometry; got {fields.get('geometry')!r}"
+        )
+        info_events = [record.event for record in harness.sink.records if record.level == "info"]
+        assert set(info_events) == {CLAIMED_EVENT, FAILED_EVENT, FLUSHED_EVENT}, (
+            "a liveness-failed item logs its claim, its own failure and the report flush, and "
+            f"no completion line; the run emitted {sorted(set(info_events))}"
+        )
+        assert records_for(harness.sink, DONE_EVENT) == [], (
+            "a liveness failure is never done; a done line here would set the profile ready"
+        )
+        assert records_for(harness.sink, MATCH_DONE_EVENT) == [], (
+            "the liveness stage runs before the match, so a failed check names no match run"
+        )
+        assert [record.event for record in harness.sink.records if record.level == "error"] == [], (
+            "a liveness verdict is not a fault: no line of it is an error"
+        )
+
+
+class TestTheLivenessAdapterFailure:
+    """F7 — a raising liveness seam is classified, never mistaken for a verdict."""
+
+    @pytest.mark.parametrize(
+        ("failure", "expected_code"),
+        [
+            (InferenceTimeout("the liveness model did not answer"), ErrorCode.inference_timeout),
+            (RuntimeError("something nobody modelled"), ErrorCode.internal_error),
+        ],
+        ids=["timeout", "unclassified"],
+    )
+    async def test_a_raising_liveness_seam_is_classified_on_the_failed_arm(
+        self,
+        tmp_path: Path,
+        worker_environment: dict[str, str],
+        failure: BaseException,
+        expected_code: ErrorCode,
+    ) -> None:
+        """The adapter's own exception maps into the taxonomy, and no verdict is invented."""
+        harness = selfie_harness(
+            spool_dir=tmp_path,
+            environ=worker_environment,
+            script=SelfieScript(liveness_failure=failure),
+        )
+        harness.transport.answer(answer(applied=1))
+
+        outcome = await _run(harness)
+
+        item = _item(harness)
+        assert frozenset(item) == REFUSED_KEYS, (
+            "the seam raised instead of answering, so the item carries no liveness object, no "
+            f"matchesCreated and no match start; got {sorted(item)}"
+        )
+        error = _error(item)
+        assert error["code"] == expected_code.value, (
+            "a liveness adapter failure is classified by conventions §8, never reported as the "
+            f"liveness_failed verdict; got {error.get('code')!r}"
+        )
+        assert error["retryable"] is expected_code.retryable, (
+            f"the retryable flag is the taxonomy's for {expected_code.value}; got "
+            f"{error.get('retryable')!r}"
+        )
+        assert harness.liveness.calls == MAX_ATTEMPTS, (
+            "the liveness adapter is an external stage, so a retryable failure spends the live "
+            f"cap; the seam saw {harness.liveness.calls}"
+        )
+        assert harness.clock.backoff_seconds() == [
+            RETRY_BASE_DELAY_MS / 1000,
+            RETRY_BASE_DELAY_MS * 2 / 1000,
+        ], (
+            "the delays are the policy's own, awaited through the injected clock; got "
+            f"{harness.clock.backoff_seconds()}"
+        )
+        assert "embedding" not in harness.stored_selfie(), (
+            "the liveness stage runs before the vector write, so no vector lands for an item "
+            "that never proved a live face"
+        )
+        assert harness.store.get_collection(IMAGE_FACES).aggregates == [], (
+            "a failed liveness stage runs no vector search"
+        )
+        assert harness.matches() == (), "a failed liveness stage writes no match row"
+        assert outcome is not None
 
 
 class TestTheBiometricBan:
