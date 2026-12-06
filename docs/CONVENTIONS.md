@@ -112,8 +112,10 @@ cannot arbitrate (ADR-0830 §7, ADR-0834 §3, ADR-0837).
   The coverage-instrumented run carries its own ceiling: `pytest --cov` — the
   command the CI `Tests` step runs — must stay under 90 s, because coverage's
   tracer observes every line the suite executes and inflates the measured `call`
-  total by roughly a third: 53.5 s plain against 71.4 s instrumented for the same
-  selection, back to back on one host, so +33.5 % (`ADR-0027` amendment).
+  total by between a third and two thirds: +33.5 % to +63.9 % (1.33×–1.64×) over
+  seven back-to-back pairs measured on one host, so the inflation is a spread and
+  not a constant; the ceiling is calibrated on CI's absolute instrumented run,
+  never on the ratio (`ADR-0027` amendments).
   Measured with every test passing: 61.6 s on PR #297 head
   `3e431e7` (3204 tests), 63.1 s on `main` `2dfd222` (3129 tests) and 62.7 s
   locally with the exact CI command, against a plain run of the same selection
