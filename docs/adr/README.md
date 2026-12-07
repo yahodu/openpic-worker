@@ -37,6 +37,7 @@ here, landing in the same pull request as the record.
 | `ADR-0025` | A failed session release is named on one warn line through an optional logger seam | Accepted | 2026-12-04 |
 | `ADR-0026` | A quality refusal gets its own code, and the server derives the attendee reason | Accepted | 2026-12-06 |
 | `ADR-0027` | The coverage-instrumented suite carries its own 90 s duration ceiling | Accepted | 2026-12-06 |
+| `ADR-0028` | The attempt count is carried by the envelope | Accepted | 2026-12-07 |
 | `ADR-0029` | An item's log scope is bound once, at the item's entry | Accepted | 2026-12-07 |
 
 **Next free: 0030** — informational only. Never derive a number from this cell;
