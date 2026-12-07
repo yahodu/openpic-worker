@@ -636,15 +636,43 @@ class TestThroughputAccounting:
     async def test_in_flight_reflects_the_items_the_scheduler_holds(
         self, worker_environment: dict[str, str]
     ) -> None:
-        """Three dispatched items are three in flight in the reported state."""
+        """Three held items are three in flight mid-run, and zero once they settle.
+
+        The held count is observed **while the three gated items are still held**,
+        because the stop sequence releases every gate before it sets ``stop``: a
+        loop that drains its in-flight items (conventions §7, "SIGTERM → stop
+        claiming → drain", and E1's own ``metrics.in_flight == 0``) reports zero by
+        the time ``run`` returns, so a post-stop reading of this count could never
+        be three. The same run still pins the settle: the three items complete.
+        """
         scenario = Scenario(worker_environment, capacity=3, batch_max=10)
         for envelope in scenario.enqueue(3, kind=QueueKind.event_image):
             scenario.gate(envelope.id)
 
-        await drive(scenario, lambda: scenario.in_flight == 3, what="held three items")
+        task = start(scenario)
+        assert await wait_until(lambda: scenario.in_flight == 3), "three items must be in flight"
 
-        assert scenario.metrics.in_flight == 3
-        assert scenario.scheduler.state.in_flight == 3
+        assert scenario.metrics.in_flight == 3, (
+            "the heartbeat's in-flight count is the items the scheduler holds; got "
+            f"{scenario.metrics.in_flight}"
+        )
+        assert scenario.scheduler.state.in_flight == 3, (
+            f"three held items leave three in flight in the state; got {scenario.scheduler.state}"
+        )
+
+        await finish(scenario, task)
+
+        assert scenario.metrics.in_flight == 0, (
+            "a drained worker reports nothing in flight once it returns; got "
+            f"{scenario.metrics.in_flight}"
+        )
+        assert scenario.scheduler.state.in_flight == 0, (
+            f"every held item settles before the loop returns; got {scenario.scheduler.state}"
+        )
+        assert scenario.scheduler.state.completed == 3, (
+            "a drained item is a completion, never a loss; got "
+            f"{scenario.scheduler.state.completed} of 3"
+        )
 
 
 class TestTheBoundedNack:

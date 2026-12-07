@@ -89,6 +89,12 @@ SHIPPED_TEST_SLEEPS: dict[tuple[str, str], int] = {
     ("fakes/inference_onnx.py", "time.sleep"): 1,
     ("unit/test_inference_lifecycle.py", "asyncio.sleep"): 1,
     ("unit/test_inference_onnx_engine.py", "asyncio.sleep"): 1,
+    # The single poll of the deadline-based wait helper itself
+    # (``fixtures.awaiting.wait_until``): a compose-layer condition must be
+    # awaited against real services, and the one place that yields is the helper,
+    # never a spec. It polls a predicate inside a bounded deadline, so it is a
+    # wait on the condition rather than a delay standing in for observation.
+    ("fixtures/awaiting.py", "asyncio.sleep"): 1,
 }
 
 #: One forbidden clock or random read, with the canonical call name it must report.

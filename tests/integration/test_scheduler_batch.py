@@ -17,6 +17,23 @@ E1 ("enqueue, claim, process, report and observable state, both kinds") is
 delivered here rather than under ``tests/e2e`` because in this repository the
 ``e2e`` marker is the toolchain-gate layer and never runs the compose stack: a
 compose journey marked ``e2e`` would never execute in CI.
+
+Three harness decisions follow from running a *drain loop* against *real* services:
+
+- the client is ``tz_aware=True``, as in every sibling module, because the shipped
+  ``EventImageDoc`` validator refuses a naive ``processing.queued_at``;
+- the arm's collaborators get a logger bound to the batch's one tenant/event pair,
+  because every arm line is item-scoped (conventions §6.3);
+- ``throughputPerMin`` is read off a metrics clock the spec alone advances. The
+  window is 60 s of real time and this harness compresses time — the lease renewal
+  and the idle back-off move the loop's clock by the full delay while the awaiting
+  task resumes at once — so a virtual run crosses minutes of "clock time" in a few
+  loop turns and would age a completion out of a window no real time entered. E1
+  therefore pins that both completions are recorded and read back; the window's
+  arithmetic is pinned in ``tests/unit/test_heartbeat.py`` on the same hand-driven
+  clock. The wait helper is ``fixtures.awaiting.wait_until`` — a bounded deadline,
+  not a turn budget, because turns run out in microseconds while a real mongod is
+  still answering.
 """
 
 from __future__ import annotations
@@ -33,15 +50,16 @@ from factories import build_face_settings, build_queue_envelope
 from factories import mongo as documents
 from factories.images import solid_png
 from factories.inference import DIMENSIONS, SPACE_A
-from fakes.clock import YieldingClock
+from fakes.clock import RecordingClock, YieldingClock
 from fakes.mongo import FixedInstantClock
 from fakes.recording_storage import RecordingStorage
 from fakes.scheduler_queue import SchedulerQueue
 from fixtures.api_builders import internal_api
+from fixtures.awaiting import wait_until
 from fixtures.event_image_arm import ArmEngine, FakeThumbnails, StageTransport
 from fixtures.inference_contract import build_model_set
 from fixtures.report_builders import answer
-from fixtures.scheduler_scenario import TRACE_ID, wait_until
+from fixtures.scheduler_scenario import TRACE_ID
 from fixtures.services import Identities, mint_identities, replica_set_uri
 from openpic_worker.adapters.api.report import ReportBatcher, ReportClient
 from openpic_worker.config.settings import Settings, load_settings
@@ -83,8 +101,12 @@ BATCH_SEED = 20_261_206
 BATCH_SIZE = 50
 FACES_PER_IMAGE = 1
 
-#: How many event-loop turns a bounded wait may take before it is a failure.
-YIELD_BUDGET = 20_000
+#: How long a condition may take to hold before it is a failure, and how long a
+#: driven loop may take to stop once it was asked to. The compose layer talks to a
+#: real mongod, so the wait is the deadline-based ``fixtures.awaiting.wait_until``
+#: and not the unit layer's event-loop-turn budget: thousands of turns pass in
+#: microseconds while one cold pymongo handshake is still in flight.
+WAIT_TIMEOUT_SECONDS = 60.0
 STOP_TIMEOUT_SECONDS = 30.0
 
 #: The payload every fixture original holds: a decodable PNG the guards admit.
@@ -101,11 +123,17 @@ IMAGE_QUEUE = "q:image"
 async def client() -> AsyncIterator[AsyncMongoClient[dict[str, object]]]:
     """Open the worker's own async client against the compose replica set.
 
+    ``tz_aware=True`` as in every sibling integration module
+    (``test_match_upsert.py``, ``test_incremental_gap.py``,
+    ``test_repository_mongo.py``, ``test_claim_race.py``): without it pymongo
+    returns naive datetimes, and the shipped ``EventImageDoc`` validator refuses a
+    row whose ``processing.queued_at`` is not an aware UTC instant.
+
     Yields:
         The client, closed when the test ends.
 
     """
-    opened: AsyncMongoClient[dict[str, object]] = AsyncMongoClient(replica_set_uri())
+    opened: AsyncMongoClient[dict[str, object]] = AsyncMongoClient(replica_set_uri(), tz_aware=True)
     try:
         yield opened
     finally:
@@ -157,7 +185,21 @@ class Batch:
         self.database = database
         self.sink = MemorySink()
         self.logger = Logger(self.sink, "trace", {"traceId": TRACE_ID, "workerId": WORKER_ID})
+        #: The arm's lines are item-scoped, so they name the envelope's tenant and
+        #: event (conventions §6.3); a batch holds exactly one pair, so binding the
+        #: shared logger once is the whole arm's context.
+        self.item_logger = self.logger.bind(
+            tenantId=identities.tenant_id, eventId=identities.event_id
+        )
         self.clock = YieldingClock(INSTANT)
+        #: ``throughputPerMin`` is a window of real time, and this harness compresses
+        #: time: the lease renewal's interval and the idle back-off move the loop's
+        #: clock by the full delay while the awaiting task resumes at once, so a run
+        #: crosses minutes of "clock time" in a few loop turns. The window is
+        #: therefore measured on a clock only the spec advances, which makes the
+        #: reading the count of recorded completions; the window arithmetic itself is
+        #: pinned in ``tests/unit/test_heartbeat.py`` (``TestTheThroughputWindow``).
+        self.metrics_clock = RecordingClock(INSTANT)
         self.settings: Settings = load_settings(dict(environ))
         self.storage = RecordingStorage(spool_dir=tmp_path, timeline=[])
         self.storage.seed("originals", ORIGINAL_KEY, ORIGINAL_PAYLOAD)
@@ -171,7 +213,7 @@ class Batch:
         self.metrics = WorkerMetrics(
             capacity=self.settings.max_concurrency,
             queue=self.queue,
-            clock=self.clock,
+            clock=self.metrics_clock,
             logger=self.logger,
         )
         self.channel = ConfigChannel(logger=self.logger)
@@ -254,13 +296,13 @@ class Batch:
             identities.tenant_id,
             database,
             clock=FixedInstantClock(INSTANT),
-            logger=self.logger,
+            logger=self.item_logger,
         )
         api = internal_api(
-            httpx.MockTransport(self.transport), logger=self.logger, clock=self.clock
+            httpx.MockTransport(self.transport), logger=self.item_logger, clock=self.clock
         )
         batcher = ReportBatcher(
-            client=ReportClient(client=api, logger=self.logger), worker_id=WORKER_ID
+            client=ReportClient(client=api, logger=self.item_logger), worker_id=WORKER_ID
         )
         return ArmWiring(
             storage=self.storage,
@@ -276,7 +318,7 @@ class Batch:
             clock=self.clock,
             rng=seeded_random(BATCH_SEED),
             settings=self.settings,
-            logger=self.logger,
+            logger=self.item_logger,
             worker_id=WORKER_ID,
         )
 
@@ -367,7 +409,7 @@ async def drive(batch: Batch, until: Callable[[], bool], *, what: str) -> None:
     """
     stop = asyncio.Event()
     task = asyncio.create_task(batch.scheduler.run(stop=stop), name="scheduler")
-    reached = await wait_until(until)
+    reached = await wait_until(until, deadline_seconds=WAIT_TIMEOUT_SECONDS)
     stop.set()
     await asyncio.wait_for(task, timeout=STOP_TIMEOUT_SECONDS)
     if not reached:
@@ -493,7 +535,15 @@ class TestTheWholeJourney:
         assert len(batch.report_items()) == 1, "the image's report must reach the control plane"
         assert len(batch.selfie_items) == 1, "the selfie must be processed"
         assert batch.metrics.in_flight == 0
+        assert batch.scheduler.state.completed == 2, (
+            "both items settled as completions, so the state counts two; got "
+            f"{batch.scheduler.state}"
+        )
+        assert batch.scheduler.state.failed == 0
         assert batch.metrics.throughput_per_min == 2, (
-            f"both completions count toward throughput; got {batch.metrics.throughput_per_min}"
+            "the heartbeat's throughput is the completions the scheduler recorded, so both "
+            "count; got "
+            f"{batch.metrics.throughput_per_min} (the window's arithmetic is pinned in "
+            "tests/unit/test_heartbeat.py on a clock the spec advances)"
         )
         assert batch.queue.nacks == [], f"nothing failed; got {batch.queue.nacks}"
