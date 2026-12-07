@@ -20,12 +20,12 @@ F1 follow-up (OP-168, finding of the ``t_43126553`` review of PR #295): the suit
 above drives every sink against a *healthy* environment, so the promise it states —
 a sink may never fail the caller — is not measured for the one broken environment
 that occurs in production, a container whose stdout is closed. ``Logger.log`` calls
-``self.sink.emit(record)`` with no guard and ``StdoutSink.emit`` writes and flushes
-the process stdout with none either, so today a closed stdout raises ``ValueError``
-(or ``BrokenPipeError`` on a closed pipe) into every call site in the worker. The
-two classes at the end of this module pin the promise at the ``Logger`` boundary —
-never at the guard's location — so a guard inside ``StdoutSink.emit`` and a guard
-inside ``Logger.log`` satisfy it equally.
+``self.sink.emit(record)``; before OP-168 neither side of that call had a guard, so a
+closed stdout raised ``ValueError`` (or ``BrokenPipeError`` on a closed pipe) at every
+call site in the worker. ``StdoutSink.emit`` now guards that shape (PR #333); the flush
+leg is pinned by the F1c rows below. The two classes at the end of this module pin the
+promise at the ``Logger`` boundary — never at the guard's location — so a guard inside
+``StdoutSink.emit`` and a guard inside ``Logger.log`` satisfy it equally.
 
 F1c follow-up (OP-168, finding of the ``t_7e4100a1`` review of PR #333): that guard
 covers ``StdoutSink.emit`` only, and its sibling ``StdoutSink.flush`` still calls
