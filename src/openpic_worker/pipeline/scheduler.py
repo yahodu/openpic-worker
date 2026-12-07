@@ -325,6 +325,11 @@ class Scheduler:
                 eventId=envelope.event_id,
                 queueKey=message.queue_key,
                 attempt=live.max_attempts,
+                err={
+                    "type": type(failure).__name__,
+                    "code": ErrorCode.internal_error.value,
+                    "message": safe_message(failure),
+                },
             )
             await retire_claim(self._queue, message)
         else:
