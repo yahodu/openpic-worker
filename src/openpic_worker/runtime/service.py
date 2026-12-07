@@ -10,9 +10,10 @@ ADR-0007 (the incremental arm owns its profile projection).
 
 `boot.main` builds the process's logger and validates ``Settings``; this module is
 everything after that. It builds the one engine host, resolves the first model
-set, starts the heartbeat (which is also the config channel), runs the scheduler
-inside `WorkerLifecycle` — so the signal handlers are installed before the first
-claim — and closes the pooled MongoDB client on the way out.
+set, starts the heartbeat (which is also the config channel), installs the
+shutdown handlers, runs the scheduler inside `WorkerLifecycle` — the handlers are
+armed before the ready line, so a signal at that line drains rather than killing
+the process before it can — and closes the pooled MongoDB client on the way out.
 
 Nothing here creates a task outside the scheduler: the arms, the lease renewals
 and the derivative stage all run inside the loop's supervised group, and the
@@ -67,7 +68,11 @@ from openpic_worker.repositories.selfies import SelfiesRepository
 from openpic_worker.runtime.clock import system_clock
 from openpic_worker.runtime.config_channel import ConfigChannel
 from openpic_worker.runtime.errors import ClassifiedError
-from openpic_worker.runtime.lifecycle import ShutdownSignal, WorkerLifecycle
+from openpic_worker.runtime.lifecycle import (
+    ShutdownSignal,
+    WorkerLifecycle,
+    install_signal_handlers,
+)
 from openpic_worker.runtime.metrics import WorkerMetrics
 from openpic_worker.runtime.random import seeded_random
 
@@ -511,8 +516,14 @@ async def serve(*, settings: Settings, worker_id: str, logger: Logger) -> int:
             clock=clock,
             interval_seconds=settings.heartbeat_seconds,
         )
-        logger.info(_READY_EVENT, providers=_providers(settings))
         trigger = ShutdownSignal()
+        # Armed before the ready line, so a SIGTERM that arrives the instant the
+        # worker reports itself ready drains instead of meeting SIGTERM's default
+        # disposition (conventions §7); WorkerLifecycle.run re-registers the same
+        # trigger, which replaces the handler and is harmless.
+        trigger.watch(held=lambda: scheduler.state.in_flight, now=clock.monotonic)
+        install_signal_handlers(trigger)
+        logger.info(_READY_EVENT, providers=_providers(settings))
         auxiliary = [asyncio.create_task(heartbeat.run(stop=trigger.stop), name="heartbeat")]
         lifecycle = WorkerLifecycle(
             drain=scheduler,
