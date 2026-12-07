@@ -24,7 +24,7 @@ from __future__ import annotations
 import secrets
 import socket
 from collections.abc import Mapping
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import pytest
@@ -36,6 +36,8 @@ from openpic_worker.repositories.collections import EVENT_IMAGES, IMAGE_FACES
 from e2e.control_plane_stub import DERIVATIVE_PATH, HEARTBEAT_PATH, REPORT_PATH
 from e2e.journey import (
     ARM_COMPLETION_EVENTS,
+    INCREMENTAL_KIND,
+    ITEM_FAILED_EVENT,
     JOURNEY_DEADLINE_SECONDS,
     SHUTDOWN_DEADLINE_SECONDS,
     TRACE_HEADER,
@@ -214,28 +216,65 @@ class TestE3TheReportReachesTheControlPlane:
 
 
 class TestE4TheIncrementalArmReportsNothing:
-    """E4 — an incremental envelope writes the profile projection and calls no report."""
+    """E4 — the incremental arm calls no report and writes no projection it cannot."""
 
-    def test_the_projection_is_written_and_no_report_names_the_profile(
+    def test_a_non_atlas_server_refuses_the_search_and_leaves_the_profile_untouched(
         self, primary_journey: JourneyObservation
     ) -> None:
-        """The profile's watermark moves and the request log carries no report for it."""
+        """The refusal is the arm's terminal line: no watermark, no projection, no report.
+
+        ``$vectorSearch`` is an Atlas stage, so the compose ``mongo:7`` refuses it
+        and ``run_match`` never reaches its projection write (ADR-0007). The
+        documented outcome is therefore a retryable ``vector_search_failed`` search
+        failure, an item the scheduler reports as failed, and a profile row that
+        the worker left exactly as the sweep put it.
+        """
         profile = primary_journey.profile
         profile_id = primary_journey.seeded.ids.profile
+        events = primary_journey.events()
         reported_ids = [str(item.get("id")) for _kind, item in primary_journey.report_items]
+        refusals = [
+            record
+            for record in primary_journey.records
+            if record.get("event") == "pipeline.match.failed"
+        ]
+        failures = [
+            record for record in primary_journey.records if record.get("event") == ITEM_FAILED_EVENT
+        ]
 
         assert profile is not None, (
             f"the incremental arm must leave the profile row in place\n{_context(primary_journey)}"
         )
-        watermark = profile.get("lastMatchRunAt")
-        assert isinstance(watermark, datetime), (
-            f"the profile must carry an aware watermark after the run; got {watermark!r}\n"
+        assert profile.get("lastMatchRunAt") == WATERMARK, (
+            "the run writes its projection only after a successful search, so a "
+            "refused search must leave the watermark at the seeded value ADR-0007 "
+            f"lets the sweep advance; profile={profile}\n{_context(primary_journey)}"
+        )
+        assert profile.get("status") == "processing", (
+            "a refused search must not advance the profile's status either; "
+            f"profile={profile}\n{_context(primary_journey)}"
+        )
+        assert refusals, (
+            "the search failure is the arm's own error line and the journey must "
+            f"carry it\n{_context(primary_journey)}"
+        )
+        assert {str(record.get("code")) for record in refusals} == {"vector_search_failed"}, (
+            "a non-Atlas server refuses the stage with the taxonomy's retryable "
+            f"code (contract §10.3.3); got {[record.get('code') for record in refusals]}\n"
             f"{_context(primary_journey)}"
         )
-        assert watermark > WATERMARK, (
-            "the run must move the profile's watermark forward from the seeded value; "
-            "the worker owns this projection (ADR-0007). "
-            f"profile={profile}\n{_context(primary_journey)}"
+        assert failures, (
+            "the scheduler reports the failed item, which is how the arm's terminal "
+            f"state is observable\n{_context(primary_journey)}"
+        )
+        assert {str(record.get("kind")) for record in failures} == {INCREMENTAL_KIND}, (
+            "the failed item must be the incremental one and not an image or a "
+            f"selfie; got {[record.get('kind') for record in failures]}\n"
+            f"{_context(primary_journey)}"
+        )
+        assert "pipeline.match.done" not in events, (
+            "a run the server refused must never also report itself complete; "
+            f"events={events}\n{_context(primary_journey)}"
         )
         assert profile_id not in reported_ids, (
             "match_incremental has no report kind (ADR-0007): the profile must not be reported\n"

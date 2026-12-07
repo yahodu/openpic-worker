@@ -7,9 +7,12 @@ and §7 (the process exits 0 for a valid environment).
 
 I1 drives the real entry point — ``python -m openpic_worker`` — as a subprocess
 with a fully controlled environment: the log stream is a process boundary, so it
-is measured there. I2 drives the port over a memory-free stdout sink in-process
+is measured there. A valid environment now runs the claim loop (OP-180), so the
+spec waits for ``worker.boot.ready`` and then sends ``SIGTERM``: the stream it
+parses is the one a booted, draining worker wrote, and its exit code is the one
+the drain resolved. I2 drives the port over a memory-free stdout sink in-process
 with a 500-item workload, because it measures the stream a batch produces, not
-the process. No container and no network are involved.
+the process.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
+from fixtures.entry_point import booted_environment, run_booted_entry_point
 from openpic_worker.logging.get_logger import get_logger
 from openpic_worker.logging.stdout_sink import StdoutSink
 
@@ -33,6 +37,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from openpic_worker.logging.port import Logger
+    from pymongo.database import Database
 
 pytestmark = pytest.mark.integration
 
@@ -192,20 +197,37 @@ def _bound_logger(level: str) -> Logger:
 
 
 def test_the_entry_point_writes_one_parseable_record_per_line(
-    repo_root: Path, worker_environment: dict[str, str]
+    repo_root: Path,
+    worker_environment: dict[str, str],
+    credentials: dict[str, str],
+    mongo_database: Database[dict[str, object]],
+    tmp_path: Path,
 ) -> None:
-    """Every line of a valid boot parses, and every line carries event and traceId."""
-    with _listening_sockets(ENDPOINT_COUNT) as listeners:
-        environment = _loopback_environment(worker_environment, listeners)
+    """Every line of a booted, drained run parses and carries event and traceId.
 
-        code, stdout, stderr = _run_entry_point(repo_root, environment)
+    The run is a booted worker, not a validated environment: it reads its
+    registry from the real stack, writes its ready line and runs until
+    ``SIGTERM``, so the stream measured here is every line the process wrote —
+    the model-load line, the ready line, the heartbeat's outage and the drain.
+    """
+    environment = booted_environment(
+        worker_environment,
+        credentials=credentials,
+        database=mongo_database,
+        spool_dir=tmp_path / "spool",
+        cache_dir=tmp_path / "model-cache",
+    )
 
-    records = _records(stdout)
+    run = run_booted_entry_point(repo_root, environment)
+
+    records = list(run.records)
+    stdout = run.stdout
     before = datetime.now(UTC) - timedelta(seconds=BOOT_TIMEOUT_SECONDS)
     after = datetime.now(UTC) + timedelta(seconds=1)
 
-    assert code == 0, (
-        f"a valid environment must exit 0, got {code}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    assert run.exit_code == 0, (
+        "a valid environment must boot, drain on SIGTERM and exit 0, got "
+        f"{run.exit_code}\nSTDOUT:\n{stdout}\nSTDERR:\n{run.stderr}"
     )
     assert records, f"the worker must write its stream to stdout, got {stdout!r}"
     assert len(records) == len([line for line in stdout.splitlines() if line.strip()]), (
@@ -233,7 +255,7 @@ def test_the_entry_point_writes_one_parseable_record_per_line(
             f"ts must be the moment of the line, got {ts!r}"
         )
 
-    assert "Traceback" not in stderr, f"a valid boot must not raise, got {stderr!r}"
+    assert "Traceback" not in run.stderr, f"a valid boot must not raise, got {run.stderr!r}"
 
 
 def test_the_entry_point_writes_one_fatal_record_on_an_invalid_environment(
@@ -260,28 +282,37 @@ def test_the_entry_point_writes_one_fatal_record_on_an_invalid_environment(
 
 
 def test_the_entry_point_generates_a_worker_id_when_the_environment_omits_one(
-    repo_root: Path, worker_environment: dict[str, str]
+    repo_root: Path,
+    worker_environment: dict[str, str],
+    credentials: dict[str, str],
+    mongo_database: Database[dict[str, object]],
+    tmp_path: Path,
 ) -> None:
     """An unset ``WORKER_ID`` is generated per process and never left empty (§6.3).
 
     ``.env.example`` documents the key as generated when unset, and the field
     dictionary makes ``workerId`` mandatory, so a boot that omits it must still
-    name the process: one generated id, stable across every line of the run.
+    name the process: one generated id, stable across every line of the run —
+    including the lines a booted worker writes after its ready line.
     """
-    with _listening_sockets(ENDPOINT_COUNT) as listeners:
-        environment = _loopback_environment(worker_environment, listeners)
-        del environment["WORKER_ID"]
-
-        code, stdout, stderr = _run_entry_point(repo_root, environment)
-
-    records = _records(stdout)
-    worker_ids = [record.get("workerId") for record in records]
-
-    assert code == 0, (
-        f"WORKER_ID is optional and must not fail the boot, got {code}\n"
-        f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    environment = booted_environment(
+        worker_environment,
+        credentials=credentials,
+        database=mongo_database,
+        spool_dir=tmp_path / "spool",
+        cache_dir=tmp_path / "model-cache",
     )
-    assert records, f"the worker must write its stream to stdout, got {stdout!r}"
+    del environment["WORKER_ID"]
+
+    run = run_booted_entry_point(repo_root, environment)
+
+    worker_ids = [record.get("workerId") for record in run.records]
+
+    assert run.exit_code == 0, (
+        f"WORKER_ID is optional and must not fail the boot, got {run.exit_code}\n"
+        f"STDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}"
+    )
+    assert run.records, f"the worker must write its stream to stdout, got {run.stdout!r}"
     assert all(isinstance(worker_id, str) and worker_id for worker_id in worker_ids), (
         "a boot without WORKER_ID must generate one and stamp every line "
         f"(conventions §6.3), got {worker_ids!r}"

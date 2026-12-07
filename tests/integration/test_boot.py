@@ -6,11 +6,14 @@ when the process cannot continue and ``info`` for a lifecycle fact), §7
 dies loudly at boot) and §9 (no secret in a log line).
 
 Both specs drive the real entry point — ``python -m openpic_worker`` — as a
-subprocess with a fully controlled environment. Every endpoint it is given points
-at a loopback listener this test owns, so "opened no connection" is measured
-rather than assumed: the listener's backlog records every connection attempt.
-No container, daemon or network is involved, so the layer stays hermetic even
-though it exercises the process boundary.
+subprocess with a fully controlled environment, and the two lanes differ in what
+a boot of the shipped worker still needs. A *misconfigured* boot dies before any
+client is built, so its spec owns four loopback listeners and measures that every
+one of them recorded zero connection attempts. A *valid* boot now runs the claim
+loop (OP-180): it reads ``platformSettings`` and the ``faceModels`` registry from
+the real replica set, loads the model set and runs until ``SIGTERM``, so its spec
+seeds those documents through the compose-backed fixtures and measures the ready
+record plus the exit code instead of a connection count.
 """
 
 from __future__ import annotations
@@ -25,10 +28,13 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, cast
 
 import pytest
+from fixtures.entry_point import BOOT_READY_EVENT, booted_environment, run_booted_entry_point
 
 if TYPE_CHECKING:
     from collections.abc import Generator
     from pathlib import Path
+
+    from pymongo.database import Database
 
 pytestmark = pytest.mark.integration
 
@@ -52,7 +58,8 @@ PROVIDER_ENVIRONMENT_NAMES = (
 )
 
 #: Four endpoints, four listeners: mongo, queue, storage, internal API, in that
-#: order. The API port is the only one the heartbeat may use.
+#: order. The misconfigured-boot spec measures that all four record zero
+#: connection attempts; a valid boot instead reaches the real stack.
 ENDPOINT_COUNT = 4
 MONGO_PORT_INDEX = 0
 QUEUE_PORT_INDEX = 1
@@ -283,44 +290,55 @@ def test_an_invalid_environment_exits_two_with_one_fatal_line(
 
 
 def test_a_valid_environment_logs_the_resolved_providers(
-    repo_root: Path, worker_environment: dict[str, str]
+    repo_root: Path,
+    worker_environment: dict[str, str],
+    credentials: dict[str, str],
+    mongo_database: Database[dict[str, object]],
+    tmp_path: Path,
 ) -> None:
-    """A valid environment boots to one boot record naming the resolved providers.
+    """A valid environment boots to one ready record naming the resolved providers.
 
-    The boot record is the first line of the log stream: it names the five
-    selectors and their values, never an endpoint or a credential. The only
-    endpoint allowed to see a connection is the internal API, because the
-    heartbeat is the one outbound call the boot may start.
+    A valid boot now runs the claim loop, so this spec starts the process, waits
+    for ``worker.boot.ready`` and then sends ``SIGTERM``: the boot has to read the
+    platform settings and the model registry from the real database before it may
+    report itself ready, and a valid configuration must drain and exit 0 rather
+    than hang. The record the process reports itself ready with is the one line
+    held to the boot contract — it names the five selectors and their values, and
+    never an endpoint or a credential.
 
-    The total number of info lines is deliberately not capped: conventions §6.2
-    requires one info line per lifecycle fact (``heartbeat started``, ``shutdown
-    drained``, one per item completion), so a later claim-loop line must not
-    redden this boot pin — only the first record is held to the boot contract.
+    The ``inference.model_loaded`` line that precedes it is the other lifecycle
+    fact conventions §6.2 requires, and the total number of info lines is
+    deliberately not capped: one info line per lifecycle fact (a loaded model set,
+    a heartbeat, one per item completion) must not redden this boot pin.
     """
-    with _listening_sockets(ENDPOINT_COUNT) as listeners:
-        environment = _loopback_environment(worker_environment, _ports(listeners))
+    environment = booted_environment(
+        worker_environment,
+        credentials=credentials,
+        database=mongo_database,
+        spool_dir=tmp_path / "spool",
+        cache_dir=tmp_path / "model-cache",
+    )
 
-        code, stdout, stderr = _run_entry_point(repo_root, environment)
+    run = run_booted_entry_point(repo_root, environment)
 
-        accepted = [_accepted_connections(listener) for listener in listeners]
-
-    records = _json_records(stdout)
     endpoints = (
         environment["MONGODB_URI"],
         environment["QUEUE_URL"],
         environment["STORAGE_ENDPOINT"],
         environment["INTERNAL_API_BASE_URL"],
     )
+    ready = [record for record in run.records if record.get("event") == BOOT_READY_EVENT]
 
-    assert code == 0, (
+    assert run.exit_code == 0, (
         "a valid configuration must start and exit cleanly (0), including on "
-        f"SIGTERM; got {code}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        f"SIGTERM; got {run.exit_code}\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}"
     )
-    assert records, (
-        "a valid configuration must log its boot record before it does anything "
-        f"else, got no JSON line\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    assert len(ready) == 1, (
+        "a boot reports itself ready exactly once, after it read the platform "
+        f"settings and loaded the model set; got {run.events()}\n"
+        f"STDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}"
     )
-    boot_record = records[0]
+    boot_record = ready[0]
     boot_line = json.dumps(boot_record)
     missing_names = [name for name in PROVIDER_ENVIRONMENT_NAMES if name not in boot_line]
     missing_values = [
@@ -330,7 +348,7 @@ def test_a_valid_environment_logs_the_resolved_providers(
     ]
 
     assert boot_record.get("level") == "info", (
-        f"the first record must be the boot record at level=info, got {boot_record!r}"
+        f"the ready record must be at level=info, got {boot_record!r}"
     )
     assert missing_names == [], (
         f"the boot record must name every resolved provider key, missing {missing_names}"
@@ -338,15 +356,12 @@ def test_a_valid_environment_logs_the_resolved_providers(
     assert missing_values == [], (
         f"the boot record must carry every resolved provider value, missing {missing_values}"
     )
-    assert [record for record in records if record.get("level") in {"error", "fatal"}] == [], (
-        f"a valid configuration must log no error, got {records}"
+    assert [record for record in run.records if record.get("level") in {"error", "fatal"}] == [], (
+        f"a valid configuration must log no error, got {run.records}"
     )
     assert [endpoint for endpoint in endpoints if endpoint in boot_line] == [], (
         f"the boot record must never render an endpoint, got {boot_line!r}"
     )
-    assert _leaked_secrets(environment, f"{stdout}{stderr}") == [], (
-        f"the boot must never render a secret value; got {stdout!r}{stderr!r}"
+    assert _leaked_secrets(environment, f"{run.stdout}{run.stderr}") == [], (
+        f"the boot must never render a secret value; got {run.stdout!r}{run.stderr!r}"
     )
-    assert accepted[MONGO_PORT_INDEX] == 0, "the boot must not open a Mongo connection"
-    assert accepted[QUEUE_PORT_INDEX] == 0, "the boot must not poll the queue"
-    assert accepted[STORAGE_PORT_INDEX] == 0, "the boot must not open a storage connection"
