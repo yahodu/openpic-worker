@@ -8,11 +8,17 @@ description = "The OpenPic background worker (OP-153 skeleton; docs/CONVENTIONS.
 requires-python = ">=3.12,<3.13"
 dynamic = ["version"]
 dependencies = [
+    # The HTTP client every adapter uses: the control-plane report route, the
+    # queue's REST transport and the object store all speak through it.
     "httpx>=0.29.0",
     # The decoder and the tensor maths the inference adapter imports on every host,
     # whatever runtime it installs (ADR-0016).
     "numpy>=2.5",
+    # Decodes each frame before inference and re-encodes the stripped
+    # derivative, so the media path cannot run without it.
     "pillow>=13",
+    # Validates the queue envelope, the settings objects and the report payload
+    # at every boundary (conventions §5).
     "pydantic>=2.11",
     # The document store's driver: the client adapter and the repository package
     # import it at runtime, so it belongs to the wheel's dependencies, not to the
