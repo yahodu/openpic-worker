@@ -57,10 +57,11 @@ licensing of the project coherent.
 ## 3. Local setup
 
 The Python tree is on `main` — `pyproject.toml`, `uv.lock`, `src/` and `tests/`
-are all present — so the Python CI jobs run and block: `CI / Lint & format`,
-`CI / Type check`, `CI / Tests`, `CI / Integration (compose stack)` and
-`CI / Dependency audit (runtime)` are part of the merge gate (see
-[`.github/CI-CD.md`](.github/CI-CD.md)). `pr-checks.yml`, `security.yml` and the
+are all present — so the Python CI jobs run and block: lint & format, type
+check, tests, integration and e2e on the compose stack, and the runtime
+dependency audit. Conventions §10.1 **G3** is the authoritative set of gating
+names; this list is illustrative, and [`.github/CI-CD.md`](.github/CI-CD.md)
+has the detail. `pr-checks.yml`, `security.yml` and the
 secret scan cover docs, workflows and config too; the secret scan sits outside
 the layout gate, so it reports on every pull request, and `CodeQL` runs off its
 own detector, which the `.py` sources satisfy. Set up locally:
