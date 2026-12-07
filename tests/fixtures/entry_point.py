@@ -46,7 +46,6 @@ __all__ = [
     "BOOT_DEADLINE_SECONDS",
     "BOOT_READY_EVENT",
     "DRAINED_EVENT",
-    "HEARTBEAT_OUTAGE_EVENT",
     "SHUTDOWN_DEADLINE_SECONDS",
     "BootedRun",
     "boot_environment",
@@ -61,12 +60,6 @@ BOOT_READY_EVENT = "worker.boot.ready"
 
 #: The one line the drain writes before the process exits 0 (conventions §6.4, §7).
 DRAINED_EVENT = "worker.shutdown_drained"
-
-#: The one ``warn`` the boot's only outbound call writes when it is refused. The
-#: beat is posted by an auxiliary task, so a record of it proves the process is
-#: inside its drain loop — and that the loop installed the signal handlers, which
-#: ``serve`` does at the top of ``WorkerLifecycle.run`` *after* the ready line.
-HEARTBEAT_OUTAGE_EVENT = "worker.heartbeat.failed"
 
 #: How long the boot may take to reach its ready line from a cold child process.
 BOOT_DEADLINE_SECONDS = 60.0
@@ -243,52 +236,44 @@ def run_booted_entry_point(
     repo_root: Path,
     environment: Mapping[str, str],
     *,
-    signal_after: str = HEARTBEAT_OUTAGE_EVENT,
     share_cpu: bool = False,
     deadline_seconds: float = BOOT_DEADLINE_SECONDS,
     shutdown_deadline_seconds: float = SHUTDOWN_DEADLINE_SECONDS,
 ) -> BootedRun:
     """Start the entry point, wait for its ready line, then stop it with ``SIGTERM``.
 
-    The signal waits for two records, in order: the ready line the boot writes
-    before its first claim, and the event ``signal_after`` names. The default
-    second wait is the heartbeat outage the loop's first beat writes, which is
-    what makes the signal land on a process that owns its handlers: ``boot.ready``
-    is written just before the composition root enters ``WorkerLifecycle.run``,
-    which installs them, so a signal sent the instant the ready record arrives
-    would reach the process before the handler exists and kill it with
-    ``SIGTERM``'s default disposition. The beat is posted from an auxiliary task
-    of that loop, so its refusal is the earliest observable proof that the
-    handlers are installed.
+    The signal is sent on the ready line itself, because the shipped composition
+    root installs the shutdown handlers immediately before it writes
+    ``worker.boot.ready`` (``runtime.service``): the process therefore honours a
+    ``SIGTERM`` from every point after that line exists, and a boot pin needs no
+    later record to arm it. The ready line is acted on by the stream reader, not
+    by this function — the reader thread is the first observer of a record, so it
+    sends the one ``SIGTERM`` before the record is even buffered.
 
-    ``signal_after`` is acted on by the stream reader, not by this function: the
-    reader thread is the first observer of a record, so it sends the one
-    ``SIGTERM`` before the record is even buffered. A spec that pins the window
-    itself therefore passes ``signal_after=BOOT_READY_EVENT`` and gets the
-    tightest signal the harness can send — the one that follows the ready line
-    with no wait at all. ``share_cpu`` completes that ordering: the child starts
-    in the idle scheduling class on this process's CPU, so the reader runs the
-    moment the record's write lands instead of racing a child that may install
-    its handlers first (see ``e2e.worker_process.shared_cpu``).
+    ``share_cpu`` gives a spec the tightest signal the harness can send: the child
+    starts in the idle scheduling class on this process's CPU, so the reader runs
+    the moment the record's write lands instead of racing a child that may have
+    moved on (see ``e2e.worker_process.shared_cpu``).
 
-    A run that never logs the ready line, or never logs ``signal_after``, fails
-    here and names the missing record together with both streams: the child is not
-    signalled, so "the boot died on a valid environment" stays a measured fact
-    instead of costing two deadlines before a later assertion fires.
+    A run that never logs the ready line fails here and names the missing record
+    together with both streams: the child is not signalled, so "the boot died on
+    a valid environment" stays a measured fact instead of costing a deadline
+    before a later assertion fires.
 
     Args:
         repo_root: The checkout the child runs from.
         environment: The complete environment for the child.
-        signal_after: The event whose record sends ``SIGTERM``.
         share_cpu: Whether the child is scheduled to yield to this process.
-        deadline_seconds: The budget for the ready line, and for ``signal_after``.
+        deadline_seconds: The budget for the ready line.
         shutdown_deadline_seconds: The budget the drain is given after the signal.
 
     Returns:
         The exit code, the decoded records and the two captured streams.
 
     """
-    process = WorkerProcess(repo_root=repo_root, environment=environment, signal_on=signal_after)
+    process = WorkerProcess(
+        repo_root=repo_root, environment=environment, signal_on=BOOT_READY_EVENT
+    )
     process.start()
     try:
         with contextlib.ExitStack() as side:
@@ -301,15 +286,6 @@ def run_booted_entry_point(
             assert ready is not None, (
                 f"the boot must log {BOOT_READY_EVENT} within {deadline_seconds}s; "
                 f"STDOUT:\n{process.stdout_text}\nSTDERR:\n{process.stderr_text}"
-            )
-            armed = process.wait_for_record(
-                lambda record: record.get("event") == signal_after,
-                deadline_seconds=deadline_seconds,
-            )
-            assert armed is not None, (
-                f"the boot must log {signal_after} within {deadline_seconds}s of "
-                f"{BOOT_READY_EVENT}; STDOUT:\n{process.stdout_text}\n"
-                f"STDERR:\n{process.stderr_text}"
             )
             exit_code = process.terminate(deadline_seconds=shutdown_deadline_seconds)
     finally:
