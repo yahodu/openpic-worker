@@ -92,6 +92,11 @@ cannot arbitrate (ADR-0830 §7, ADR-0834 §3, ADR-0837).
 | Integration / contract | `pytest` + a real `mongod` **replica set**, real Redis, real MinIO/S3-compatible store, `respx` | Claim/lease races, transactions, unique-index idempotency, queue semantics, signed requests, end-to-end item processing |
 | E2E | `pytest` against the docker-compose stack with a **fake** inference backend | Multi-component journeys: enqueue → claim → process → report → observable state |
 
+- **The e2e layer is a merge gate, not a local extra.** `CI / E2E (compose stack)`
+  boots the same compose services the integration job boots and runs
+  `uv run --frozen pytest -q -m e2e` on every PR. It is a G3 gating name (§10.1),
+  so a journey regression, or a return of the deadline burn the layer's own
+  budgets cap, reddens the PR head instead of waiting for a hand run.
 - **MongoDB integration tests run against a real replica set**, never a mock —
   multi-document transactions and `findOneAndUpdate` semantics are the thing under
   test. `mongodb-memory-server` is a Node package; here the fixture starts
@@ -536,7 +541,7 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   `CI / Detect project layout`, `CI / Lint & format`,
   `CI / Type check`, `CI / Tests`, `CI / Merge result (merge ref)`,
   `CI / Dependency audit (runtime)`,
-  `CI / Integration (compose stack)`,
+  `CI / Integration (compose stack)`, `CI / E2E (compose stack)`,
   `CI / Secret scan (gitleaks)`, `PR Checks / Branch name`,
   `PR Checks / PR title (conventional commits)`,
   `PR Checks / Lockfile consistency`,
@@ -544,10 +549,11 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   `CodeQL / Detect project layout`, `Security / Dependency review`.
   **Bootstrap carve-out (G2 and G3).** Each Python name follows its own
   detector. While `CI / Detect project layout` reports no Python project
-  (`pyproject.toml` absent), the six `CI / …` names — `CI / Lint & format`,
+  (`pyproject.toml` absent), the seven `CI / …` names — `CI / Lint & format`,
   `CI / Type check`, `CI / Tests`, `CI / Merge result (merge ref)`,
   `CI / Dependency audit (runtime)`,
-  `CI / Integration (compose stack)` — report `SKIPPED` and are neither a G2
+  `CI / Integration (compose stack)`, `CI / E2E (compose stack)` — report
+  `SKIPPED` and are neither a G2
   failure nor required by G3: *not applicable*, never passing.
   `CodeQL / Analyze (python)` follows `CodeQL / Detect project
   layout`, which also requires at least one `.py` source, so it is exempt on

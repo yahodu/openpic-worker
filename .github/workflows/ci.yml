@@ -240,6 +240,55 @@ jobs:
         if: always()
         run: docker compose down -v
 
+  # The e2e layer runs the shipped worker end to end on the same stack with the
+  # fake inference backend (conventions §3). Nothing else selects it — the
+  # default `addopts` deselects the marker — so without this job a journey
+  # regression would surface only on a developer machine. Bootstrap is the
+  # integration job's, step for step, because the journey needs the same real
+  # replica set, queue and store.
+  #
+  # The ceiling must sit above the deadlines a broken journey is allowed to
+  # burn (JOURNEY_DEADLINE_SECONDS=120, INCREMENTAL_DEADLINE_SECONDS=30,
+  # SHUTDOWN_DEADLINE_SECONDS=45) and above the quality-gate specs' 900 s
+  # subprocess timeout, so a regression is reported as a failing spec rather
+  # than as a job GitHub killed mid-run.
+  e2e:
+    name: E2E (compose stack)
+    needs: project
+    if: needs.project.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Sync environment
+        run: uv sync --frozen
+
+      - name: Seed the compose environment
+        run: cp .env.example .env
+
+      - name: Start the backing services
+        run: docker compose up -d --wait mongo redis redis-http minio
+
+      - name: Initialise the replica set
+        run: docker compose run --rm mongo-init
+
+      - name: Run the e2e layer
+        run: uv run --frozen pytest -q -m e2e
+
+      - name: Tear the compose stack down
+        if: always()
+        run: docker compose down -v
+
   # Blocking on purpose: a moderate+ advisory in a dependency that actually
   # ships to the GPU hosts is a supply-chain incident, not a chore.
   audit:
