@@ -56,7 +56,8 @@ uv run --frozen pytest -q tests/unit/test_log_sink_swap_surface.py
 ## 2. The broker
 
 - **Port:** `openpic_worker/ports/queue.py` — claim, ack, nack, depth. The
-  message is a pointer to a leased document, never a payload (§10.4).
+  message is a pointer to a leased document, never a payload (§10.4 of
+  `docs/API Contract.md`).
 - **Switch:** `QUEUE_PROVIDER`, `upstash` (default) or `memory`.
 - **Shipped adapters:** `openpic_worker/adapters/queue/upstash.py` (the
   Upstash-compatible REST protocol, which is what the compose stack's shim
@@ -72,7 +73,7 @@ uv run --frozen pytest -q tests/conformance/test_queue_port.py
 - **Rollback:** set `QUEUE_PROVIDER` back to `upstash` and point `QUEUE_URL` at
   the previous endpoint. A message claimed under the old broker is not lost by the
   swap itself: the lease is in MongoDB and expires, so the item is claimable
-  again (§18.2).
+  again (§18.2 of `docs/Notification and Database Design.md`).
 - **What does not change:** the pipeline, the contracts and the database schema.
   The two queue keys (`q:selfie` then `q:image`), the envelope and the claim
   semantics are the port's, not the vendor's.

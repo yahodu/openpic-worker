@@ -17,8 +17,10 @@ if a command errors, quote the error code and the `spaceKey`, never the payload.
 
 ## 1. The promotion procedure
 
-The procedure is seven steps, in this order. Steps 1, 2, 3 and 5 have a command
-or a pinned behaviour; steps 4, 6 and 7 are operator judgements and are marked
+`docs/Notification and Database Design.md` §17.2 fixes six steps; this runbook
+splits them into seven so the evaluation is its own gate rather than a clause of
+the backfill. In this order: steps 1, 2, 3 and 5 have a command or a pinned
+behaviour; steps 4, 6 and 7 are operator judgements and are marked
 **unexecuted**.
 
 1. Insert a **shadow** registry row into `faceModels`: the new `modelKey`, the new

@@ -24,17 +24,41 @@ The stack is the compose file in this repository (`docker-compose.yml`): mongo
 with a single-node replica set, redis plus the Upstash-compatible REST shim,
 MinIO, and the worker itself. Every port binds loopback only.
 
+A fresh stack is not runnable until three things exist that `docker compose up`
+does not create. **Boot preconditions**, in the order the boot reads them:
+
+1. **The `platformSettings` singleton.** It is a database document, not an
+   environment variable. Without it the worker exits 2 and logs
+   `worker.boot.failed` with `keys: ["platformSettings"]`
+   (`docs/Notification and Database Design.md` §20.4).
+2. **One active `faceModels` row per required role** — `detection`,
+   `landmark2d`, `attribute` and `recognition` — in the space the singleton's
+   `face.activeSpaceKey` names. A missing row exits 2 and logs
+   `inference.model_load_failed` with the role that is absent, not
+   `worker.boot.failed` (`docs/Notification and Database Design.md` §17.2).
+3. **The model artifacts in `MODEL_CACHE_DIR`, and a readable watermark asset at
+   `WATERMARK_ASSET_PATH`.** The cache is a mount, not a seed: this image has no
+   downloader, so a cold cache is a fatal `inference.model_load_failed` at boot
+   and not a slow first item (ADR-0016). `WATERMARK_ASSET_PATH` is required
+   whenever `WATERMARK_MODE` is `event`, which is the default.
+
+`tests/e2e/seeding.py` is the worked example: it writes the singleton, the four
+`faceModels` rows and the objects the journey reads, so the shape of each
+precondition is there to copy.
+
+Then start the stack:
+
 ```bash
 cp .env.example .env       # then fill in the placeholders; never commit .env
 docker compose up -d       # backing services first, then the worker
-docker compose ps          # every service must report healthy
+docker compose ps          # healthy only once the preconditions above exist
 ```
 
-The worker validates its whole configuration at boot and exits non-zero on a bad
-value **before it claims anything**: a container that cannot start is a
-configuration error, not a crash. On success it logs one `worker.boot.ready`
-with `workerId`; on failure it logs `worker.boot.failed` with the offending
-keys — the same entry point the healthcheck runs
+The worker validates its whole environment configuration at boot and exits
+non-zero on a bad value **before it claims anything**: a container that cannot
+start is a configuration error, not a crash. On success it logs one
+`worker.boot.ready` with `workerId`; on failure it logs `worker.boot.failed` with
+the offending environment keys — the same entry point the healthcheck runs
 (`tests/integration/test_boot.py`).
 
 Stop with a signal, never with a kill:
@@ -46,9 +70,12 @@ docker compose logs -f worker    # the last line of a clean stop is worker.shutd
 
 SIGTERM starts the drain, and the drain is bounded by `SHUTDOWN_GRACE_SECONDS`
 (default 25, allowed 1–300) which must stay inside the compose file's
-`stop_grace_period` of 30 s. A second signal exits immediately, because the
-process is crash-only on purpose: a stuck in-flight item must not hold a
-container open (`tests/unit/test_shutdown.py`, `tests/integration/test_shutdown_at_ready.py`).
+`stop_grace_period` of 30 s. An idle stop spends that whole budget: with nothing
+in flight, a measured stop logged `worker.shutdown_drained durationMs=25004
+count=0`, so `docker compose stop` waits about 25 s even on an empty queue. A
+second signal exits immediately, because the process is crash-only on purpose: a
+stuck in-flight item must not hold a container open
+(`tests/unit/test_shutdown.py`, `tests/integration/test_shutdown_at_ready.py`).
 
 Scale out by adding replicas, never by raising the concurrency past the GPU's
 budget:
@@ -158,10 +185,12 @@ renamed event is a compile-time-looking wire break, not a silent blind spot.
 
 | Symptom | Action |
 | --- | --- |
-| the container restarts in a loop | `docker compose logs worker \| grep worker.boot.failed` and fix the named key; the value itself is never printed |
+| the container restarts in a loop with `worker.boot.failed` | the `keys` list names the environment key that failed: fix that line in `.env`; the value itself is never printed |
+| `worker.boot.failed` carries `keys: ["platformSettings"]` | the database singleton is absent, not an environment value: seed `platformSettings` (§1). An unreadable singleton is the same exit 2 and names `MONGODB_URI` instead |
+| the container exits 2 with `inference.model_load_failed` | the registry or the cache is incomplete, not a bad environment value: check that the active space has one active `faceModels` row per required role and that `MODEL_CACHE_DIR` holds the artifacts (§1). The line names the missing roles |
 | no work at all, queue non-empty | check `worker.heartbeat.failed` (the control plane is unreachable) and `worker.heartbeat.depth_unknown` (the queue depth cannot be read) before touching the worker |
 | items claim and never finish | look for `runtime.retry.exhausted` and `pipeline.item.failed`; a single item that repeats is a poison payload, a whole batch is a backing service |
-| the model cache is empty after a restart | expected: the cache is a mount, not a seed. The first item pays the load, and `inference.model_loaded` names the model, its role and the source revision |
+| the model cache is empty after a restart | not expected at runtime: `start_engine` loads the model set before the first claim, so an empty `MODEL_CACHE_DIR` is a fatal `inference.model_load_failed` at boot (`_NoModelSource`, ADR-0016). Provision the artifacts before starting (§1) |
 | a promotion is half-done | stop claiming with `pauseRequested`, then run the index and space commands below; both are read-only |
 
 The one-off admin commands, none of which run at boot (§7):
