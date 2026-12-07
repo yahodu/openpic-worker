@@ -221,28 +221,28 @@ class GatedStorage:
         self.release = asyncio.Event()
         self.downloads: list[str] = []
 
-    async def get_object(self, location_key: str, key: str, destination: str | Path) -> Path:
+    async def get_object(self, location_key: str, object_key: str, destination: str | Path) -> Path:
         """Stream one object, holding the one key the spec parked.
 
         Args:
             location_key: The logical location the object lives in.
-            key: The validated object key.
+            object_key: The validated object key.
             destination: A spool-relative name or an absolute spool path.
 
         Returns:
             The resolved path inside the spool.
 
         """
-        self.downloads.append(key)
-        if key == self._held_key:
+        self.downloads.append(object_key)
+        if object_key == self._held_key:
             self.entered.set()
             await self.release.wait()
-        return await self._inner.get_object(location_key, key, destination)
+        return await self._inner.get_object(location_key, object_key, destination)
 
     async def put_object(
         self,
         location_key: str,
-        key: str,
+        object_key: str,
         source: bytes | Path,
         content_type: str,
         *,
@@ -252,7 +252,7 @@ class GatedStorage:
 
         Args:
             location_key: The logical location to write into.
-            key: The validated object key.
+            object_key: The validated object key.
             source: The bytes, or a spooled file, to upload.
             content_type: The MIME type the store records.
             variant: The derivative variant, for the upload log line.
@@ -262,7 +262,7 @@ class GatedStorage:
 
         """
         return await self._inner.put_object(
-            location_key, key, source, content_type, variant=variant
+            location_key, object_key, source, content_type, variant=variant
         )
 
     async def aclose(self) -> None:
@@ -566,7 +566,7 @@ async def run_until_signal(batch: Batch, *, until: Callable[[], bool]) -> None:
 
 async def face_rows(
     database: AsyncDatabase[dict[str, object]],
-) -> list[Mapping[str, object]]:
+) -> list[dict[str, object]]:
     """Return every face row in the database.
 
     Args:
@@ -637,17 +637,21 @@ class TestASigtermDuringABatch:
         assert not [key for key in keys if key[0] == image_id(0)], (
             "the abandoned item wrote no face row after the deadline"
         )
-        processing = abandoned["processing"]
+        processing = cast("Mapping[str, object]", abandoned["processing"])
         assert processing["workerId"] == WORKER_ID, (
             "the abandoned row still names the worker that held it, until the lease expires"
         )
-        assert processing["leaseExpiresAt"] > INSTANT, (
+        assert cast("datetime", processing["leaseExpiresAt"]) > INSTANT, (
             "the abandoned row keeps a live lease, so the item is not lost: the sweep owns it "
             f"when the lease expires; got {processing['leaseExpiresAt']}"
         )
-        assert batch.queue.acks == [
+        retired = sorted(batch.queue.acks)
+        finished_ids = sorted(
             message.message_id for message in batch.queue.claimed if _is_finished(message, batch)
-        ], "only the finished items retire their claim; an abandoned one is left to the sweep"
+        )
+        assert retired == finished_ids, (
+            "only the finished items retire their claim; an abandoned one is left to the sweep"
+        )
         assert not list(await asyncio.to_thread(lambda: sorted(tmp_path.rglob("*.tmp")))), (
             "the abandoned download leaves no staging file behind for the next process"
         )
@@ -702,7 +706,7 @@ class TestARestartAfterAKill:
         after_kill = await database[EVENT_IMAGES].find_one({"_id": ObjectId(image_id(0))})
         assert after_kill is not None
         killed_faces = await face_rows(database)
-        processing = after_kill["processing"]
+        processing = cast("Mapping[str, object]", after_kill["processing"])
 
         assert first.report_items() == [], "the kill lands before the report flushed"
         assert len(killed_faces) == FACES_PER_IMAGE, (
@@ -711,7 +715,7 @@ class TestARestartAfterAKill:
         )
         assert after_kill["faceCount"] == FACES_PER_IMAGE
         assert processing["workerId"] == WORKER_ID
-        assert processing["leaseExpiresAt"] > INSTANT, (
+        assert cast("datetime", processing["leaseExpiresAt"]) > INSTANT, (
             f"the row still holds the worker's lease; got {processing['leaseExpiresAt']}"
         )
 
@@ -752,6 +756,7 @@ class TestARestartAfterAKill:
 
         recovered = await database[EVENT_IMAGES].find_one({"_id": ObjectId(image_id(0))})
         assert recovered is not None
+        resumed = cast("Mapping[str, object]", recovered["processing"])
         recovered_faces = await face_rows(database)
         recovered_keys = {(str(face["imageId"]), face["faceIndex"]) for face in recovered_faces}
 
@@ -769,7 +774,7 @@ class TestARestartAfterAKill:
         assert len(recovered_keys) == len(recovered_faces), (
             f"the keys repeat, so one face row was written twice: {recovered_faces}"
         )
-        assert recovered["processing"]["attempts"] > processing["attempts"], (
+        assert cast("int", resumed["attempts"]) > cast("int", processing["attempts"]), (
             "a resumed item is the sweep's next attempt, not a fresh first one; "
-            f"attempts went {processing['attempts']} -> {recovered['processing']['attempts']}"
+            f"attempts went {processing['attempts']} -> {resumed['attempts']}"
         )
