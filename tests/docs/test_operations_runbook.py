@@ -18,6 +18,7 @@ import re
 from typing import TYPE_CHECKING
 
 import pytest
+from fixtures.entry_point_modes import entry_point_mode_flags
 from fixtures.runbook_docs import (
     OPERATIONS_RUNBOOK,
     Table,
@@ -86,6 +87,35 @@ START_PRECONDITIONS = (
 
 #: A worker event emitted as a string literal in `src/`.
 _EMITTED_EVENT = re.compile(r'"([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+)"')
+
+#: The word every sentence about the container probe carries.
+_HEALTHCHECK = "healthcheck"
+
+#: A blank line, which ends a paragraph.
+_PARAGRAPH_BREAK = re.compile(r"\n\s*\n")
+
+
+def _healthcheck_paragraphs(text: str) -> tuple[str, ...]:
+    """Return the blank-line separated paragraphs that name the healthcheck.
+
+    The pin is scoped to a paragraph, not to the document: a runbook that names
+    the probe's mode somewhere else still leaves the sentence an operator reads
+    unable to reproduce the probe.
+
+    Args:
+        text: The operations runbook.
+
+    Returns:
+        One string per paragraph naming the healthcheck, in document order.
+
+    """
+    paragraphs: list[str] = []
+
+    for block in _PARAGRAPH_BREAK.split(text):
+        stripped = str(block).strip()
+        if _HEALTHCHECK in stripped:
+            paragraphs.append(stripped)
+    return tuple(paragraphs)
 
 
 def _emitted_events(root: Path) -> set[str]:
@@ -243,4 +273,43 @@ class TestBootPreconditions:
             "`inference.model_load_failed`, and `WATERMARK_ASSET_PATH` is required while "
             "WATERMARK_MODE is event. The start procedure must state them before it says "
             "`docker compose up`"
+        )
+
+
+class TestHealthcheckMode:
+    """D1 — §1 names the entry point mode the container healthcheck runs."""
+
+    def test_the_sentence_about_the_healthcheck_names_the_mode_it_runs(
+        self, repo_root: Path
+    ) -> None:
+        """`the same entry point the healthcheck runs` is not reproducible by hand.
+
+        The container probe must not run the serving entry point: a probe that
+        serves is killed at its 10 s timeout, so the container never reports
+        healthy and every probe boots a second worker. The sentence an operator
+        reads must therefore name the mode the probe passes, and the modes are
+        read from `src/openpic_worker/__main__.py`, so the runbook cannot name a
+        flag the entry point does not implement.
+        """
+        text = read_document(repo_root, OPERATIONS_RUNBOOK)
+        implemented = entry_point_mode_flags(repo_root)
+        paragraphs = _healthcheck_paragraphs(text)
+
+        assert implemented, (
+            "src/openpic_worker/__main__.py must implement at least one non-serving "
+            f"mode for {OPERATIONS_RUNBOOK} to name"
+        )
+        assert paragraphs, (
+            f"{OPERATIONS_RUNBOOK} must keep a sentence naming the container "
+            f"`{_HEALTHCHECK}`: the probe's mode is documented there"
+        )
+
+        named = [flag for flag in implemented if any(flag in block for block in paragraphs)]
+
+        assert named, (
+            f"the {OPERATIONS_RUNBOOK} sentence about the healthcheck must name the entry "
+            f"point mode the probe runs; src/openpic_worker/__main__.py implements "
+            f"{list(implemented)} and the healthcheck sentence names none of them, so an "
+            "operator cannot reproduce the probe — `python -m openpic_worker` alone "
+            "serves until SIGTERM"
         )
