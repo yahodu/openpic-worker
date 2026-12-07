@@ -212,6 +212,10 @@ A remote sink never blocks the event loop, never raises into the caller, and
 never loses the local line: a failed ship logs `warn logging.sink_dropped` with
 `droppedCount` and the batch is discarded after the retry budget.
 
+No sink raises into its caller. A closed stdout drops the line — a dead stream
+is a dropped line, never an exception at the call site — and a dead stdout never
+latches the sink off: the next line that can be written still is.
+
 ### 6.2 Level policy
 
 | Level | Use when |
