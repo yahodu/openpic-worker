@@ -364,14 +364,15 @@ def decoded_records(lines: tuple[str, ...]) -> tuple[Mapping[str, object], ...]:
 def shared_cpu(process: WorkerProcess) -> Generator[None]:
     """Share one CPU with a started child and put the child in the idle class.
 
-    A spec that must act inside a microsecond window — a record written just
-    before the worker installs the handlers it honours — needs the reader that
-    observes the record to run before the child can execute its next statement.
-    Sharing one CPU and starting the child in the idle scheduling class gives
-    exactly that ordering: the woken reader outranks an idle-class task, so the
-    reader acts as soon as the record's write lands, where two normal tasks on two
-    CPUs would race. The contract under test does not change: the same record is
-    observed and the same signal is sent.
+    A spec that must act inside a microsecond window — a record the child writes
+    and a reader that must act on it before the child can execute its next
+    statement — needs the reader that observes the record to run the moment the
+    write lands, instead of racing a child that may have moved on. Sharing one CPU
+    and starting the child in the idle scheduling class gives exactly that
+    ordering: the woken reader outranks an idle-class task, so the reader acts as
+    soon as the record's write lands, where two normal tasks on two CPUs would
+    race. The contract under test does not change: the same record is observed and
+    the same signal is sent.
 
     The child's class and affinity disappear with the child; this process's
     affinity is put back however the block exits.
