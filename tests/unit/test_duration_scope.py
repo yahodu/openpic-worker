@@ -35,8 +35,8 @@ pytestmark = pytest.mark.unit
 #: The §3 bullet that states the marker vocabulary and both suite ceilings.
 _MARKERS_BULLET_HEADING = "- **Markers are enforced.**"
 
-#: The job whose two-step shape this module pins. It is added by the sibling card
-#: `t_cf257edf`, so it does not exist on `main` while these specs land.
+#: The job whose two-step shape this module pins. A rename must update this
+#: constant **and** the existence spec that keeps the two-step pin from going inert.
 _E2E_JOB_NAME = "E2E (compose stack)"
 
 #: The step that runs the four gate commands, including the nested default
@@ -211,8 +211,8 @@ def _step(job: str, name: str) -> str:
 class TestTheCeilingScope:
     """U26 — the plain ceiling is the stack-down workload's, and the job proves it.
 
-    The three specs read the three statements of one decision: the standard
-    (§3), the record (`ADR-0030`) and the job (`.github/workflows/ci.yml`). A
+    The specs read the three statements of one decision: the standard (§3), the
+    record (`ADR-0030`) and the job (`.github/workflows/ci.yml`). A
     sentence the record has to carry is asserted in one spelling-insensitive
     view: ``stack-down`` and ``stack down`` are the same scope, and the step names
     appear bracketed, quoted or bare in prose.
@@ -331,9 +331,8 @@ class TestTheCeilingScope:
     def test_the_e2e_job_asserts_the_gates_with_the_stack_down(self, repo_root: Path) -> None:
         """The job must run the gate specs before the stack, the journey after it.
 
-        The job is added by the sibling card `t_cf257edf`, so on a tree without it
-        this spec asserts nothing. That is deliberate: the pin is a tripwire for
-        that card, not a red state for OP-180's record.
+        A tree without a job of that name makes this spec assert nothing, so the
+        existence spec below is the loud half of the same pin.
 
         Args:
             repo_root: The repository root.
@@ -374,4 +373,29 @@ class TestTheCeilingScope:
             "ceiling bounds, and the nest inside it would otherwise execute the "
             f"integration layer and break a ceiling it was never calibrated on; order "
             f"gates={gates_at}, stack={stack_at}, journey={journey_at}"
+        )
+
+    def test_the_e2e_job_exists_so_the_two_step_pin_cannot_go_inert(self, repo_root: Path) -> None:
+        """The job named by ``_E2E_JOB_NAME`` must exist in the workflow.
+
+        `test_the_e2e_job_asserts_the_gates_with_the_stack_down` filters the
+        workflow by the job's name and asserts nothing when no job matches, which was
+        the right shape while the job was still owned by another card and `main` had
+        none. With the job present, that early return makes a *rename*
+        indistinguishable from an *absence*: the two-step assertions silently stop
+        running. This spec is the explicit half — the job is there, so the filter above
+        always has something to filter.
+
+        Args:
+            repo_root: The repository root.
+
+        """
+        workflow = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+        assert _job_block(workflow, _E2E_JOB_NAME) is not None, (
+            f".github/workflows/ci.yml must declare a job named {_E2E_JOB_NAME!r}: the "
+            "two-step spec filters the workflow by that exact name and asserts nothing "
+            "when no job matches, so a rename would switch the two-step pin off without "
+            "failing anything. Renaming the job means updating _E2E_JOB_NAME and this "
+            "spec; dropping the job means dropping both specs deliberately."
         )
