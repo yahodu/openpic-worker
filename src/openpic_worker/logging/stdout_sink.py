@@ -31,10 +31,14 @@ class StdoutSink:
             record: The checked record the port built.
 
         """
+        stdout = sys.stdout
+        if stdout is None:
+            # conventions §6.1: fd 1 closed at exec leaves no stream, so the line is dropped.
+            return
         line = json.dumps(record.model_dump(exclude_none=True), separators=(",", ":"))
         try:
-            sys.stdout.write(f"{line}\n")
-            sys.stdout.flush()
+            stdout.write(f"{line}\n")
+            stdout.flush()
         except (OSError, ValueError):
             # conventions §6.1: the sink never fails its caller; a closed stream is a dropped line.
             return
@@ -45,8 +49,12 @@ class StdoutSink:
         A dead stdout drops the flush instead of raising into the caller: the
         port never fails the application (conventions §6.1).
         """
+        stdout = sys.stdout
+        if stdout is None:
+            # conventions §6.1: fd 1 closed at exec leaves no stream, so the flush is dropped.
+            return
         try:
-            sys.stdout.flush()
+            stdout.flush()
         except (OSError, ValueError):
             # conventions §6.1: the sink never fails its caller; a closed stream is a dropped flush.
             return
