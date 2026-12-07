@@ -1,0 +1,203 @@
+"""D1 — the operations runbook: start, stop, scale, and the failure-mode table.
+
+The card requires a failure-mode table that maps a symptom to `the log event to
+grep` and `the action to take`, with each entry naming the contract section it
+comes from. A table is only useful if every event in it is an event the worker
+actually emits, so this module also asserts that every dotted event name in the
+runbook appears as a string literal in `src/`: a runbook that sends an operator
+after a name no code logs is worse than no runbook at all.
+
+Contract: `docs/CONVENTIONS.md` §6.4 (event names), §6.2 (the level each one is
+logged at), §7 (disposability and the two writable mounts) and §9 (least
+privilege).
+"""
+
+from __future__ import annotations
+
+import re
+from typing import TYPE_CHECKING
+
+import pytest
+from fixtures.runbook_docs import (
+    OPERATIONS_RUNBOOK,
+    Table,
+    event_tokens,
+    read_document,
+    tables,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+pytestmark = pytest.mark.docs
+
+#: The eight events the runbook's failure table must cover, verbatim from the
+#: card. Each is a real event name of conventions §6.4.
+REQUIRED_FAILURE_EVENTS = (
+    "pipeline.lease_lost",
+    "queue.poison_message",
+    "logging.sink_dropped",
+    "pipeline.backpressure",
+    "contract.unknown_enum",
+    "contract.upstream_drift",
+    "inference.cpu_fallback",
+    "pipeline.spool_full",
+)
+
+#: The header substrings a table needs to be the failure-mode table: the event,
+#: the recipe that finds it, and the action that follows.
+_EVENT_HEADER = "event"
+_GREP_HEADER = "grep"
+_ACTION_HEADERS = ("action", "do", "then")
+
+#: The token groups each operating procedure must name, so the procedure is a
+#: procedure and not a paragraph. Every token is a real variable, event or file.
+OPERATING_TOPICS = (
+    pytest.param(
+        ("SIGTERM", "SHUTDOWN_GRACE_SECONDS", "worker.shutdown_drained"),
+        id="graceful-shutdown",
+    ),
+    pytest.param(("docker compose up", "worker.boot.ready"), id="start"),
+    pytest.param(("SPOOL_DIR", "MODEL_CACHE_DIR", "docker-compose.yml"), id="writable-mounts"),
+    pytest.param(("pauseRequested", "worker.paused"), id="pause-switch"),
+    pytest.param(("HEARTBEAT_SECONDS", "worker.config.applied"), id="config-channel"),
+    pytest.param(("MAX_CONCURRENCY", "replicas"), id="scale"),
+)
+
+#: A worker event emitted as a string literal in `src/`.
+_EMITTED_EVENT = re.compile(r'"([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+)"')
+
+
+def _emitted_events(root: Path) -> set[str]:
+    """Return every dotted string literal `src/` contains.
+
+    Args:
+        root: The checkout root.
+
+    Returns:
+        The emitted event names, gathered from the shipped modules.
+
+    """
+    names: set[str] = set()
+
+    for module in sorted((root / "src").rglob("*.py")):
+        names.update(_EMITTED_EVENT.findall(module.read_text(encoding="utf-8")))
+
+    return names
+
+
+def _failure_row(text: str, event: str) -> tuple[Table, tuple[str, ...]] | None:
+    """Return the failure-mode table and the row that carries `event`.
+
+    Args:
+        text: The operations runbook.
+        event: The event name the row must name.
+
+    Returns:
+        The table and its matching row, or ``None`` when no table row carries the
+        event under a table with the required columns.
+
+    """
+    for table in tables(text):
+        if table.column(_EVENT_HEADER) is None or table.column(_GREP_HEADER) is None:
+            continue
+        for row in table.rows:
+            if event in (table.cell(row, _EVENT_HEADER) or ""):
+                return table, row
+    return None
+
+
+def _action_cell(table: Table, row: tuple[str, ...]) -> str | None:
+    """Return the row's action cell, under whichever action header names it.
+
+    Args:
+        table: The failure-mode table.
+        row: The row being read.
+
+    Returns:
+        The action text, or ``None`` when the table declares no action column.
+
+    """
+    for header in _ACTION_HEADERS:
+        cell = table.cell(row, header)
+        if cell is not None:
+            return cell
+    return None
+
+
+class TestFailureModeTable:
+    """D1 — every failure mode names its event, its grep and its action."""
+
+    @pytest.mark.parametrize("event", REQUIRED_FAILURE_EVENTS)
+    def test_the_failure_table_carries_the_event_under_a_grep_and_action_column(
+        self, repo_root: Path, event: str
+    ) -> None:
+        """A row an operator cannot grep and act on is not a failure-mode entry."""
+        text = read_document(repo_root, OPERATIONS_RUNBOOK)
+        found = _failure_row(text, event)
+
+        assert found is not None, (
+            f"{OPERATIONS_RUNBOOK} needs a markdown table with an Event column, a Grep "
+            f"column and an Action column, and a row naming `{event}`"
+        )
+        table, row = found
+        grep = table.cell(row, _GREP_HEADER)
+        action = _action_cell(table, row)
+
+        assert (grep or "").strip() not in {"", "-", "—"}, (
+            f"the `{event}` row must carry the grep recipe that finds the line; the "
+            f"table header is {table.header}"
+        )
+        assert (action or "").strip() not in {"", "-", "—"}, (
+            f"the `{event}` row must carry the action to take; the table header is {table.header}"
+        )
+
+    @pytest.mark.parametrize("event", REQUIRED_FAILURE_EVENTS)
+    def test_the_failure_row_cites_the_contract_section_it_comes_from(
+        self, repo_root: Path, event: str
+    ) -> None:
+        """An entry that cannot be checked against the contract is folklore."""
+        text = read_document(repo_root, OPERATIONS_RUNBOOK)
+        found = _failure_row(text, event)
+
+        assert found is not None, (
+            f"{OPERATIONS_RUNBOOK} needs a failure-mode table row naming `{event}`"
+        )
+        _, row = found
+
+        assert any("§" in cell for cell in row), (
+            f"the `{event}` row must name the contract section it comes from (a `§` "
+            f"token); the row reads {row}"
+        )
+
+    def test_every_event_the_runbook_names_is_an_event_the_worker_emits(
+        self, repo_root: Path
+    ) -> None:
+        """A runbook entry for an invented event sends an operator after nothing."""
+        text = read_document(repo_root, OPERATIONS_RUNBOOK)
+        emitted = _emitted_events(repo_root)
+        unknown = sorted({event for event in event_tokens(text) if event not in emitted})
+
+        assert unknown == [], (
+            f"{OPERATIONS_RUNBOOK} names events no module in src/ emits: {unknown}; an "
+            "operator greps for these, so every one must be a real event name "
+            "(conventions §6.4)"
+        )
+
+
+class TestOperatingProcedures:
+    """D1 — start, stop, scale, restart and the two switches are documented."""
+
+    @pytest.mark.parametrize("tokens", OPERATING_TOPICS)
+    def test_the_operating_section_names_its_variable_module_or_event(
+        self, repo_root: Path, tokens: tuple[str, ...]
+    ) -> None:
+        """A procedure that omits the knob it turns is an investigation, not a runbook."""
+        text = read_document(repo_root, OPERATIONS_RUNBOOK)
+        missing = [token for token in tokens if token not in text]
+
+        assert missing == [], (
+            f"{OPERATIONS_RUNBOOK} must document this operating procedure by naming "
+            f"{list(tokens)}; missing: {missing}. The exact variable, module or event is "
+            "the deliverable, not a description of it"
+        )
