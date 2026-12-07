@@ -16,7 +16,7 @@ from openpic_worker.repositories.collections import FACE_MODELS
 if TYPE_CHECKING:
     from openpic_worker.repositories.base import PlatformRepository
 
-__all__ = ["FaceModelsRepository"]
+__all__ = ["FaceModelsRepository", "active_models"]
 
 
 class FaceModelsRepository:
@@ -55,3 +55,35 @@ class FaceModelsRepository:
         if document is None:
             return None
         return FaceModelDoc.model_validate(document, context={"logger": self._handle.logger})
+
+
+async def active_models(
+    repository: FaceModelsRepository, space_key: str
+) -> tuple[FaceModelDoc, ...]:
+    """Read every role's row of one space, whatever its status.
+
+    The resolver filters active rows itself, so this read answers what the
+    collection holds for the space and never decides which row is served. The
+    module function is the documented pattern beside the enumerated repository
+    surface (`tests/unit/test_repository_isolation.py`), so a platform read that
+    four roles need does not become a new tenant-facing method.
+
+    Args:
+        repository: The face-models repository the reads go through.
+        space_key: The embedding space to read.
+
+    Returns:
+        One validated row per role present in the space, in role order.
+
+    """
+    found: list[FaceModelDoc] = []
+    for role in FaceModelRole:
+        document = await repository._handle.find_one(
+            FACE_MODELS, {"role": role.value, "spaceKey": space_key}
+        )
+        if document is None:
+            continue
+        found.append(
+            FaceModelDoc.model_validate(document, context={"logger": repository._handle.logger})
+        )
+    return tuple(found)

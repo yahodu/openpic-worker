@@ -74,7 +74,25 @@ class EngineHost:
         self._resolver = resolver
         self._cache = cache
         self._logger = logger
+        self._model_set: ModelSet | None = None
         self._loaded = False
+
+    @property
+    def model_set(self) -> ModelSet:
+        """Return the set this process loaded, which the arms are wired with.
+
+        Returns:
+            The resolved set the one load adopted.
+
+        Raises:
+            RuntimeError: When no set was loaded yet; a caller reads it after
+                ``start_engine``, never before.
+
+        """
+        if self._model_set is None:
+            message = "the engine host has not loaded a model set"
+            raise RuntimeError(message)
+        return self._model_set
 
     @property
     def model_keys(self) -> ModelKeys:
@@ -95,6 +113,9 @@ class EngineHost:
     async def reload(self, space_key: str) -> None:
         """Load the set of a promoted space, keeping the previous one if it fails.
 
+        A promotion to the space this process already serves is a no-op, so the
+        first heartbeat answer cannot load the same set a second time.
+
         Args:
             space_key: The space the control plane promoted the worker to.
 
@@ -103,6 +124,8 @@ class EngineHost:
                 keeps serving the previous set.
 
         """
+        if self._model_set is not None and self._model_set.space_key == space_key:
+            return
         await self._load(space_key)
 
     async def detect(self, image: bytes) -> tuple[FaceDetection, ...]:
@@ -178,6 +201,7 @@ class EngineHost:
         started = time.perf_counter()
         model_set = await self._resolver.resolve(space_key)
         await self._engine.load(model_set, cache=self._cache)
+        self._model_set = model_set
         self._loaded = True
         self._logger.info(
             MODEL_LOADED_EVENT,
