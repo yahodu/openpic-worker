@@ -36,9 +36,11 @@ __all__ = [
     "build_face_match_document",
     "build_face_model_document",
     "build_image_face_document",
+    "build_index_document",
     "build_media_asset_document",
     "build_platform_settings_document",
     "build_processing",
+    "build_search_index_document",
     "build_selfie_document",
     "hex_id",
 ]
@@ -346,3 +348,63 @@ def build_platform_settings_document(**overrides: object) -> dict[str, Any]:
     }
     document.update(overrides)
     return document
+
+
+def build_index_document(
+    name: str, keys: tuple[tuple[str, int], ...], *, unique: bool = False
+) -> dict[str, Any]:
+    """Return one ``listIndexes`` document (schema §17.3 and §21).
+
+    The admin commands compare the declared index specification with the live
+    cluster, so the spec needs the document the driver answers rather than a
+    model: the name the server generated, the key specification and the unique
+    flag.
+
+    Args:
+        name: The index name the server reports.
+        keys: The key specification, ``(field, direction)`` pairs in order.
+        unique: Whether the index is unique.
+
+    Returns:
+        The driver's index document, whose ``key`` is the ``SON`` the driver
+        answers (a mapping, iterated with ``.items()``), never a list of pairs.
+
+    """
+    return {"name": name, "key": dict(keys), "unique": unique}
+
+
+def build_search_index_document(
+    name: str,
+    *,
+    path: str,
+    dimensions: int = 512,
+    similarity: str = "dotProduct",
+) -> dict[str, Any]:
+    """Return one ``$listSearchIndexes`` document for an Atlas vector index.
+
+    The shape is Atlas's: the index's current definition lives under
+    ``latestDefinition``, and its ``fields`` carry the vector field plus the two
+    filter fields the schema declares (schema §17.3).
+
+    Args:
+        name: The search index name.
+        path: The dotted vector path, ``vectors.<spaceKey>``.
+        dimensions: The vector width the index fixes.
+        similarity: The similarity function the index fixes.
+
+    Returns:
+        The document the driver answers.
+
+    """
+    fields: list[dict[str, object]] = [
+        {
+            "type": "vector",
+            "path": path,
+            "numDimensions": dimensions,
+            "similarity": similarity,
+            "quantization": "scalar",
+        },
+        {"type": "filter", "path": "eventId"},
+        {"type": "filter", "path": "createdAt"},
+    ]
+    return {"name": name, "type": "search", "latestDefinition": {"fields": fields}}
