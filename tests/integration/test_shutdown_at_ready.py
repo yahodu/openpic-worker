@@ -7,20 +7,21 @@ exempts the moment a worker reports itself ready, so ``worker.boot.ready`` is a
 legitimate moment to stop a worker: a worker stopped there must leave the same
 exit code and the same drain line as one stopped a second later.
 
-Race half: the shipped composition root writes ``worker.boot.ready`` and only
-afterwards enters the lifecycle that installs the shutdown handlers
-(``runtime.service`` logs the ready line, then ``runtime.lifecycle`` calls
-``install_signal_handlers``). The two statements are microseconds apart, so no
-spec reaches that window with a fixed delay. The signal is therefore sent the
-instant the ready record is observed, from the reader that observes it, and the
-child shares the reader's CPU in the idle class (``e2e.worker_process.shared_cpu``)
-so the reader is scheduled the moment the record's write lands.
+Race half: the shipped composition root installs the shutdown handlers and only
+then writes ``worker.boot.ready`` (``runtime.service`` calls
+``install_signal_handlers`` before it logs the ready line), so the process honours
+a ``SIGTERM`` from the instant that record exists. This spec is the guard for that
+ordering: it sends the signal the instant the ready record is observed, from the
+reader that observes it, and the child shares the reader's CPU in the idle class
+(``e2e.worker_process.shared_cpu``) so the reader is scheduled the moment the
+record's write lands. A tree that moves the install back behind the ready line
+reopens the window and reddens this spec.
 
 A single boot would not be a pin: the window is so narrow that a boot on a tree
-that still has the defect sometimes delivers the signal after the handlers exist
-and drains anyway. This spec therefore takes several independent boots and
-requires every one of them to satisfy §7 — the defect makes at least one attempt
-fail, and a tree without it passes them all.
+that reintroduces the defect sometimes delivers the signal after the handlers
+exist and drains anyway. This spec therefore takes several independent boots and
+requires every one of them to satisfy §7 — a tree with the defect makes at least
+one attempt fail, and the shipped tree passes them all.
 """
 
 from __future__ import annotations
@@ -30,7 +31,6 @@ from typing import TYPE_CHECKING
 
 import pytest
 from fixtures.entry_point import (
-    BOOT_READY_EVENT,
     DRAINED_EVENT,
     booted_environment,
     run_booted_entry_point,
@@ -45,10 +45,10 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.integration
 
 #: How many independent boots the pin measures. The signal lands after the
-#: handlers exist in a minority of boots on a tree that still writes the ready
-#: line first, so one boot could pass for the wrong reason; six independent boots
-#: make that outcome vanishingly unlikely while keeping the spec inside the
-#: integration layer's budget.
+#: handlers exist in a minority of boots on a tree that writes the ready line
+#: before it installs them, so one boot could pass for the wrong reason; six
+#: independent boots make that outcome vanishingly unlikely while keeping the
+#: spec inside the integration layer's budget.
 BOOT_ATTEMPTS = 6
 
 
@@ -85,7 +85,6 @@ def _signal_at_ready(
     run = run_booted_entry_point(
         repo_root,
         environment,
-        signal_after=BOOT_READY_EVENT,
         share_cpu=True,
         shutdown_deadline_seconds=grace_seconds,
     )
