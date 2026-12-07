@@ -36,6 +36,8 @@ _WORKER_ID_VARIABLE = "WORKER_ID"
 EVENT_LOOP_MODULE = "asyncio"
 #: The lifecycle module whose refusal the boot turns into a non-zero exit.
 LIFECYCLE_MODULE = "openpic_worker.inference.lifecycle"
+#: The composition root the boot runs when no startup hook replaces it.
+SERVICE_MODULE = "openpic_worker.runtime.service"
 
 
 def resolve_worker_id(environ: Mapping[str, str]) -> str:
@@ -80,35 +82,41 @@ def main(*, startup: Callable[[Logger], Awaitable[None]] | None = None) -> int:
     """
     # The level is fixed so a bad LOG_LEVEL cannot crash the boot before the
     # fatal line it is owed; the sink still follows LOG_SINK (conventions §6.1).
+    worker_id = resolve_worker_id(os.environ)
     logger = get_logger(
         level="info",
-        context={"traceId": uuid.uuid4().hex, "workerId": resolve_worker_id(os.environ)},
+        context={"traceId": uuid.uuid4().hex, "workerId": worker_id},
     )
     try:
         settings = load_settings(os.environ)
     except ConfigError as error:
         logger.fatal(_FATAL_EVENT, error={"keys": list(error.keys), "message": str(error)})
         return 2
+    # Both imports are deferred: `asyncio` pulls in ssl and the lifecycle
+    # module pulls in asyncio, so a module-scope import would touch a socket
+    # before the worker starts (tests/unit/test_package_import.py).
+    event_loop = importlib.import_module(EVENT_LOOP_MODULE)
+    lifecycle = importlib.import_module(LIFECYCLE_MODULE)
+    providers = {
+        "LOG_SINK": settings.log_sink,
+        "QUEUE_PROVIDER": settings.queue_provider,
+        "STORAGE_PROVIDER": settings.storage_provider,
+        "COMPUTE_PROVIDER": settings.compute_provider,
+        "INFERENCE_BACKEND": settings.inference_backend,
+    }
     if startup is not None:
-        # Both imports are deferred: `asyncio` pulls in ssl and the lifecycle
-        # module pulls in asyncio, so a module-scope import would touch a socket
-        # before the worker starts (tests/unit/test_package_import.py).
-        event_loop = importlib.import_module(EVENT_LOOP_MODULE)
-        lifecycle = importlib.import_module(LIFECYCLE_MODULE)
         try:
             event_loop.run(_awaited(startup(logger)))
         except lifecycle.EngineStartupError:
             # The hook has already written its one fatal line; a worker that
             # cannot serve inference must not report itself ready.
             return 2
-    logger.info(
-        _READY_EVENT,
-        providers={
-            "LOG_SINK": settings.log_sink,
-            "QUEUE_PROVIDER": settings.queue_provider,
-            "STORAGE_PROVIDER": settings.storage_provider,
-            "COMPUTE_PROVIDER": settings.compute_provider,
-            "INFERENCE_BACKEND": settings.inference_backend,
-        },
-    )
-    return 0
+        logger.info(_READY_EVENT, providers=providers)
+        return 0
+    # The shipped composition root: it loads the model set before the first
+    # claim, writes the ready line itself, and runs until a shutdown signal.
+    service = importlib.import_module(SERVICE_MODULE)
+    try:
+        return event_loop.run(service.serve(settings=settings, worker_id=worker_id, logger=logger))
+    except lifecycle.EngineStartupError:
+        return 2

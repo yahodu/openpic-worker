@@ -55,21 +55,21 @@ class FakeInferenceEngine:
         self._closed = False
 
     async def load(self, model_set: ModelSet, *, cache: ModelCache) -> None:
-        """Fetch each model through the cache and adopt the set.
+        """Adopt the resolved set without fetching a model file.
+
+        The fake backend reads no artifact, so a load through the cache would
+        download four files the engine never opens. The ``cache`` parameter stays
+        in the signature because `InferencePort` fixes it for every backend
+        (conventions §7), and a fake must be drop-in for the real one.
 
         Args:
             model_set: The resolved set this process serves.
-            cache: The model cache every sub-model is fetched through.
+            cache: The model cache every sub-model is fetched through; unused.
 
         """
-        for model_key in (
-            model_set.detection_key,
-            model_set.landmark_key,
-            model_set.attribute_key,
-            model_set.recognition_key,
-        ):
-            await cache.ensure(model_key)
+        del cache
         self._model_set = model_set
+
         self.model_keys = ModelKeys(
             detection=model_set.detection_key,
             recognition=model_set.recognition_key,
