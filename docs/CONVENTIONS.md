@@ -114,6 +114,15 @@ cannot arbitrate (ADR-0830 §7, ADR-0834 §3, ADR-0837).
   through `workflow_dispatch` — never on `pull_request`.
 - **Markers are enforced.** `unit`, `integration`, `gpu`, `e2e`, `docs`; the
   default `pytest` run is `-m "not gpu and not e2e"` and must stay under 60 s.
+  That 60 s bounds the default selection **as it runs without the backing
+  services** — the workload `ADR-0027` calibrated it on, where the integration
+  layer skips (the CI `Tests` and merge-result steps). With the compose stack up
+  the same command executes that layer for real and is a **different workload**:
+  the plain ceiling does not bound it, CI must not assert it against one, and the
+  `E2E (compose stack)` job runs the gate specs with the stack down and the
+  journey specs with it up (`ADR-0030`). A developer who runs the default command
+  with the stack up raises the ceiling with `OPENPIC_UNIT_BUDGET_SECONDS` or reads
+  the report as a workload note, not a regression.
   The coverage-instrumented run carries its own ceiling: `pytest --cov` — the
   command the CI `Tests` step runs — must stay under 90 s, because coverage's
   tracer observes every line the suite executes and inflates the measured `call`
@@ -255,11 +264,33 @@ must not produce 5,000 info lines.
 that lacks `tenantId`/`eventId` when they are known is a defect.
 
 An item-scoped line names the envelope its own work item came from:
-`tenantId` and `eventId` are that envelope's, never a sibling item's. The
-report path (§1.3) is the measured case: the process builds one
+`tenantId` and `eventId` are that envelope's, never a sibling item's, and
+`traceId` is the envelope's too. The scope is bound **once, at the item's entry**,
+by `pipeline/item_scope.py`'s `item_logger`: `run_event_image_item`,
+`run_selfie_item`, `run_match_incremental_item` and `run_match` each replace the
+logger they were handed before their first line, and `claim_item` and
+`LeaseGuard` bind the envelope they already hold. The composition root hands each
+arm the process logger and never threads a scope through the arm; the logging
+`handlers` mapping stays one mapping built at boot (ADR-0029). The bind is
+idempotent, so a caller that already bound the same envelope loses nothing.
+
+A tenant-scoped repository handle binds its own `tenantId` (`tenant_repo` in
+`repositories/base.py`), so a mismatch or failure line names the tenant the
+handle read under even when the caller handed in the process logger. A read with
+no event scope of its own still names the scope it was bound to — the handle's
+`tenantId`, the `traceId` of the logger in hand (the item's when the item's bind
+is in hand) and, when that logger carries one, its `eventId` — and it withholds
+`kind`/`itemId` because the read has no work item of its own: an asset is shared
+across a tenant's events. The port refuses an item-scoped line that cannot name
+its event.
+
+Fields are passed explicitly only where no envelope is in hand — the scheduler's
+own settlement lines.
+
+The report path (§1.3) is the measured case: the process builds one
 `InternalApiClient`, and per envelope one `ReportClient` and `ReportBatcher`
-over a logger obtained by `process_logger.bind(tenantId=…, eventId=…)`,
-flushed before that envelope's work ends. A report batch never mixes
+over `item_logger(process_logger, envelope)` — the same helper — flushed before
+that envelope's work ends. A report batch never mixes
 envelopes, so the 100-item cap of contract §10.3.2 is a per-envelope cap and
 never a reason to combine two envelopes in one call: the answer's `leaseLost`
 is a bare count, so a mixed batch would charge one item's lost lease to

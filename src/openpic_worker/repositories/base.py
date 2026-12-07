@@ -788,13 +788,18 @@ def tenant_repo(
         tenant_id: The tenant every filter is scoped to.
         database: The database handle, real or fake.
         clock: The injected clock every lease instant comes from.
-        logger: The port a mismatch and a failure are logged through.
+        logger: The port a mismatch and a failure are logged through; this handle
+            binds its ``tenantId``, so a line it writes names the tenant it read
+            under even when the caller handed in the bare process logger
+            (conventions §6.3, ADR-0029).
 
     Returns:
         The tenant-scoped handle.
 
     """
-    return TenantRepository(tenant_id, database, clock=clock, logger=logger)
+    return TenantRepository(
+        tenant_id, database, clock=clock, logger=logger.bind(tenantId=tenant_id)
+    )
 
 
 def platform_repo(database: _AsyncDatabasePort, *, logger: Logger) -> PlatformRepository:
@@ -875,7 +880,20 @@ class _Repository:
         if document is None:
             return None
         if not self._owns(document, event_id=event_id):
-            self._handle.logger.log("warn", "security.tenant_mismatch", kind=kind, itemId=item_id)
+            # The eventless branch logs no item scope because the read has no work
+            # item of its own; the bind still names the tenant and, when the logger
+            # carries one, the event. The port refuses an item-scoped line that
+            # cannot name its event (ADR-0029).
+            if event_id is None:
+                self._handle.logger.log("warn", "security.tenant_mismatch")
+            else:
+                self._handle.logger.log(
+                    "warn",
+                    "security.tenant_mismatch",
+                    eventId=event_id,
+                    kind=kind,
+                    itemId=item_id,
+                )
             return None
         return model.model_validate(document, context={"logger": self._handle.logger})
 

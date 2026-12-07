@@ -97,6 +97,10 @@ TRIGGER_FACE_AT = SWEEP_INSTANT - timedelta(seconds=30)
 OLD_FACE_AT = PREVIOUS_RUN - timedelta(hours=2)
 LOOKBACK_SECONDS = 300
 
+#: The trace the envelope names. The file's boot-shaped logger carries another, so
+#: only the envelope can explain a line that names this one (ADR-0029).
+ENVELOPE_TRACE_ID = "trace-from-the-envelope"
+
 #: The stored query vector, in the form the selfie arm wrote it.
 QUERY_VECTOR = encode_embedding(
     tuple(position / DIMENSIONS for position in range(DIMENSIONS)), dimensions=DIMENSIONS
@@ -172,6 +176,7 @@ def _wiring(
     *,
     settings: dict[str, str],
     clock: RunClock,
+    logger: Logger | None = None,
 ) -> tuple[MatchWiring, Logger]:
     """Build the match wiring over the real database.
 
@@ -179,15 +184,19 @@ def _wiring(
         database: The real database handle.
         settings: The validated worker environment.
         clock: The run clock.
+        logger: The process logger every seam is built on; the file's own
+            boot-shaped one when unset, so a spec that reads the sink supplies it.
 
     Returns:
         The wiring and the logger it writes through.
 
     """
-    logger, _ = _logger()
-    tenant = tenant_repo(TENANT_ID, database, clock=FixedInstantClock(RUN_INSTANT), logger=logger)
-    platform = platform_repo(database, logger=logger)
-    channel = ConfigChannel(logger=logger)
+    process_logger = logger if logger is not None else _logger()[0]
+    tenant = tenant_repo(
+        TENANT_ID, database, clock=FixedInstantClock(RUN_INSTANT), logger=process_logger
+    )
+    platform = platform_repo(database, logger=process_logger)
+    channel = ConfigChannel(logger=process_logger)
     channel.current = LiveConfig(
         active_space_key=SPACE_KEY,
         lease_minutes=7,
@@ -211,9 +220,9 @@ def _wiring(
                 "INCREMENTAL_LOOKBACK_SECONDS": str(LOOKBACK_SECONDS),
             }
         ),
-        logger=logger,
+        logger=process_logger,
     )
-    return wiring, logger
+    return wiring, process_logger
 
 
 def _arm_wiring(
@@ -479,3 +488,70 @@ class TestThePointerGuardSurvivesASelfieSwitch:
             f"a refused projection must leave the row byte-identical, got {after!r} for {before!r}"
         )
         assert after["activeSelfieId"] == ObjectId(OTHER_SELFIE_ID)
+
+
+class TestTheAbsentProfileSkipNamesItsEnvelope:
+    """P6 (ADR-0029) — the incremental skip on the real database names the envelope.
+
+    ``TestTheLookbackClosesTheSweepGap`` seeds a profile and reaches the vector
+    search, so it never covered the skip. This row drives the absent profile the
+    sweep can also enqueue — the profile was deleted between the sweep and the
+    delivery — with the file's boot-shaped process logger and reads the line it
+    emits.
+    """
+
+    async def test_an_absent_profile_is_skipped_and_the_line_names_the_envelope(
+        self,
+        client: AsyncMongoClient[dict[str, object]],
+        worker_environment: dict[str, str],
+    ) -> None:
+        """No row is seeded, so the read is absent and the one debug line names the envelope.
+
+        Args:
+            client: The async client.
+            worker_environment: The validated worker environment.
+
+        """
+        database = client[MONGO_DATABASE]
+        logger, sink = _logger()
+        wiring, _ = _wiring(
+            database,
+            settings=worker_environment,
+            clock=RunClock(RUN_INSTANT),
+            logger=logger,
+        )
+        envelope = build_queue_envelope(
+            kind=QueueKind.match_incremental,
+            id=PROFILE_ID,
+            tenant_id=TENANT_ID,
+            event_id=EVENT_ID,
+            space_key=SPACE_KEY,
+            trace_id=ENVELOPE_TRACE_ID,
+            attempt=0,
+        )
+        arm = _arm_wiring(wiring, logger, database)
+
+        outcome = await run_match_incremental_item(envelope, wiring=arm)
+
+        assert outcome is None, "an absent profile is a skipped run, never an exception"
+        skipped = [record for record in sink.records if record.event == "pipeline.item.skipped"]
+        assert len(skipped) == 1, (
+            f"one skipped line is required, got {[record.event for record in sink.records]}"
+        )
+        line = skipped[0]
+        assert line.level == "debug", (
+            f"a skip is a scheduler decision, not a warn; got {line.level!r}"
+        )
+        assert line.kind == "match_incremental"
+        assert line.item_id == PROFILE_ID
+        assert line.tenant_id == TENANT_ID, (
+            f"the line names the envelope's tenant; got {line.tenant_id!r}"
+        )
+        assert line.event_id == EVENT_ID, (
+            f"the line names the envelope's event; got {line.event_id!r}"
+        )
+        assert line.trace_id == ENVELOPE_TRACE_ID, (
+            "the line names the envelope's trace, not the boot logger's; got "
+            f"{line.trace_id!r} for {ENVELOPE_TRACE_ID!r}"
+        )
+        assert (line.model_extra or {}).get("reason") == "absent"

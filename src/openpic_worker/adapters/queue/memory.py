@@ -117,7 +117,12 @@ class MemoryQueue:
         self._claims.pop(message_id, None)
 
     async def nack(self, message_id: str, delay_seconds: float = 0.0) -> None:
-        """Re-insert the payload at the head, claimable again after the delay.
+        """Re-insert the payload at the head, one delivery spent, after the delay.
+
+        The nack spends exactly one delivery: the payload comes back with
+        ``attempt`` one higher and its other nine fields untouched, so the
+        delivery budget crosses with the item (ADR-0028). An unknown handle is a
+        no-op and increments nothing.
 
         Args:
             message_id: The handle of a message a claim returned.
@@ -128,8 +133,9 @@ class MemoryQueue:
         if held is None:
             return
         available_at = self._clock.monotonic() + max(0.0, delay_seconds)
+        respent = held.envelope.model_copy(update={"attempt": held.envelope.attempt + 1})
         self._queues.setdefault(held.queue_key, []).insert(
-            0, _Entry(payload=held.envelope.model_dump_json(), available_at=available_at)
+            0, _Entry(payload=respent.model_dump_json(), available_at=available_at)
         )
 
     async def depth(self, queue_key: str) -> int:

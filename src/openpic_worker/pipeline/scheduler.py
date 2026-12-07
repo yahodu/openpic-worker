@@ -20,15 +20,15 @@ capped by ``IDLE_MAX_BACKOFF_MS`` on the idle path.
 The arms own the one ``info`` line per item; the scheduler logs the claim at
 ``info`` and its own decisions at ``debug``, so no fact is reported twice.
 
-A crashed item spends the live configuration's ``maxAttempts`` budget — counted
-from the ``attempt`` the envelope already carries, so a sweep-re-enqueued item
-does not get a fresh one. The loop hands the item back until that budget is spent,
-then retires it as abandoned with one ``warn`` (``pipeline.item.abandoned``) and
-claims the next item. ``LiveConfig.max_attempts`` is the ceiling: the loop also
-keeps its own delivery count keyed by ``envelope.id``, because both shipped
-adapters nack by re-pushing the payload they held, so ``Envelope.attempt`` cannot
-grow across a worker-driven retry. The nack delay is the item's attempt number, so
-it grows.
+A crashed item spends the live configuration's ``maxAttempts`` budget, read from
+the ``attempt`` the envelope already carries: the control plane seeds it at
+enqueue, the adapters spend one per nack, and the sweep re-seeds it at
+re-enqueue (ADR-0028). ``spent = envelope.attempt`` is therefore the whole
+count — the loop keeps nothing of its own, so two replicas over one broker share
+one budget and a restart grants nothing. The loop hands the item back until that
+budget is spent, then retires it as abandoned with one ``warn``
+(``pipeline.item.abandoned``) and claims the next item. The nack delay is the
+item's attempt number, so it grows.
 """
 
 from __future__ import annotations
@@ -149,8 +149,6 @@ class Scheduler:
         self._rng = rng
         self._logger = logger
         self._state = SchedulerState()
-        #: Deliveries spent per poisoned item id; removed when the item settles.
-        self._attempts: dict[str, int] = {}
         #: Set by every item that settles, so a loop with no free slot wakes on it.
         self._freed = asyncio.Event()
 
@@ -279,7 +277,6 @@ class Scheduler:
             await self._fail(message, failure, live)
             return
         await retire_claim(self._queue, message)
-        self._attempts.pop(envelope.id, None)
         self._freed.set()
         self._state = with_completion(self._state)
         self._metrics.set_in_flight(self._state.in_flight)
@@ -298,13 +295,13 @@ class Scheduler:
         """Settle one crashed item: hand it back, or abandon it once its budget is spent.
 
         The ceiling is ``live.max_attempts``, read from the config channel itself.
-        The item's prior attempts are the larger of the count the loop keeps and
-        the ``attempt`` the envelope carries, so an item the sweep re-enqueued does
-        not get a fresh budget. The loop keeps its own count keyed by
-        ``envelope.id`` because both shipped adapters nack by re-pushing the
-        payload they held, so ``Envelope.attempt`` cannot grow across a
-        worker-driven retry. The nack delay follows the attempt number, so the
-        back-off grows instead of repeating the first delay.
+        The deliveries already spent are ``envelope.attempt``: the control plane
+        seeds it at enqueue, each adapter adds one per nack, and the sweep
+        re-seeds it at re-enqueue, so the envelope is the one carrier and the
+        loop keeps no count of its own (ADR-0028). The nack delay follows the
+        attempt number, so the back-off grows instead of repeating the first
+        delay. ``processing.attempts`` stays the durable claim count; this method
+        never writes it.
 
         Args:
             message: The claim whose handler raised.
@@ -313,9 +310,8 @@ class Scheduler:
 
         """
         envelope = message.envelope
-        spent = max(self._attempts.get(envelope.id, 0), envelope.attempt)
+        spent = envelope.attempt
         if spent >= live.max_attempts:
-            self._attempts.pop(envelope.id, None)
             self._logger.log(
                 "warn",
                 _ABANDONED_EVENT,
@@ -333,7 +329,6 @@ class Scheduler:
             )
             await retire_claim(self._queue, message)
         else:
-            self._attempts[envelope.id] = spent + 1
             delay = backoff_delay_seconds(
                 build_retry_policy(live=live, settings=self._settings), spent + 1, rng=self._rng
             )

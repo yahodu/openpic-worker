@@ -25,11 +25,14 @@ poison is lost, exactly one ``warn queue.poison_message`` names the queue key an
 a payload hash (never the body), and only then the call raises
 ``UpstreamContractError`` once, so the key still drains.
 
-``nack`` re-pushes the exact payload at the head immediately. That is the
-adapter behaviour that differs from a delayed queue: the port guarantees FIFO
-over the enqueued messages, so a retried payload is claimed behind the backlog,
-but the Upstash list has no delayed delivery and the ``delay_seconds`` argument
-is not honoured here. The memory adapter does honour it.
+``nack`` re-pushes the payload at the head immediately with ``attempt`` one
+higher, so the nack spends exactly one delivery (ADR-0028); its other nine
+fields are untouched, and byte identity with the popped payload is not a
+requirement. That is the adapter behaviour that differs from a delayed queue:
+the port guarantees FIFO over the enqueued messages, so a retried payload is
+claimed behind the backlog, but the Upstash list has no delayed delivery and the
+``delay_seconds`` argument is not honoured here. The memory adapter does honour
+it.
 """
 
 from __future__ import annotations
@@ -131,7 +134,7 @@ class UpstashQueue:
         self._handle_prefix = f"{_PROVIDER}:{secrets.token_hex(8)}"
         #: The handles this instance minted, so ``ack`` and ``nack`` can retire
         #: them. Per instance, so two adapters in one process own their own.
-        self._claims: dict[str, tuple[ClaimedMessage, str]] = {}
+        self._claims: dict[str, ClaimedMessage] = {}
         self.provider = _PROVIDER
 
     async def enqueue(self, envelope: QueueEnvelope | Mapping[str, object], queue_key: str) -> int:
@@ -191,7 +194,7 @@ class UpstashQueue:
             message = f"claim on {queue_key} dropped {len(poisons)} poison payload(s)"
             raise UpstreamContractError(message)
 
-        return tuple(self._mint(envelope, queue_key, payload) for payload, envelope in valid)
+        return tuple(self._mint(envelope, queue_key) for _payload, envelope in valid)
 
     async def ack(self, message_id: str) -> None:
         """Retire the local claim and send nothing.
@@ -203,7 +206,12 @@ class UpstashQueue:
         self._claims.pop(message_id, None)
 
     async def nack(self, message_id: str, delay_seconds: float = 0.0) -> None:
-        """Push the exact payload back at the head, so it drains behind the backlog.
+        """Push the payload back at the head, one delivery spent, behind the backlog.
+
+        The nack spends exactly one delivery: the re-pushed JSON carries
+        ``attempt`` one higher and the other nine fields unchanged, so the
+        delivery budget crosses with the item (ADR-0028). An unknown handle is a
+        no-op and increments nothing.
 
         Args:
             message_id: The handle of a message a claim returned.
@@ -217,11 +225,11 @@ class UpstashQueue:
         if delay_seconds < 0:
             message = f"nack needs a non-negative delay, got {delay_seconds}"
             raise ValueError(message)
-        message, payload = held
+        respent = held.envelope.model_copy(update={"attempt": held.envelope.attempt + 1})
         await self._post(
-            ["LPUSH", message.queue_key, payload],
+            ["LPUSH", held.queue_key, respent.model_dump_json()],
             operation="nack",
-            queue_key=message.queue_key,
+            queue_key=held.queue_key,
         )
 
     async def depth(self, queue_key: str) -> int:
@@ -378,13 +386,12 @@ class UpstashQueue:
                 payloadHash=hashlib.sha256(poison.encode()).hexdigest(),
             )
 
-    def _mint(self, envelope: QueueEnvelope, queue_key: str, payload: str) -> ClaimedMessage:
+    def _mint(self, envelope: QueueEnvelope, queue_key: str) -> ClaimedMessage:
         """Mint an opaque handle for a claimed payload and hold it for ack or nack.
 
         Args:
             envelope: The validated payload.
             queue_key: The key the payload came from.
-            payload: The exact raw payload, so ``nack`` re-pushes it unchanged.
 
         Returns:
             The claim carrying the handle the caller stamps into ``queueRef``.
@@ -392,5 +399,5 @@ class UpstashQueue:
         """
         handle = f"{self._handle_prefix}:{next(self._handles)}"
         message = ClaimedMessage(envelope=envelope, message_id=handle, queue_key=queue_key)
-        self._claims[handle] = (message, payload)
+        self._claims[handle] = message
         return message

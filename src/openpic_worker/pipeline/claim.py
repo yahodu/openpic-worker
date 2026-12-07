@@ -25,6 +25,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from openpic_worker.contracts.envelope import QueueKind, queue_key_for
+from openpic_worker.pipeline.item_scope import item_logger
 
 if TYPE_CHECKING:
     from openpic_worker.contracts.envelope import QueueEnvelope
@@ -71,6 +72,7 @@ async def claim_item(
     """
     if envelope.kind not in _LEASEABLE_KINDS:
         return None
+    logger = item_logger(logger, envelope)
     claimed = await repository.claim(
         envelope.id,
         event_id=envelope.event_id,

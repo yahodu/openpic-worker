@@ -447,14 +447,14 @@ def match_harness(
     timeline: list[str] = []
     store = StoreDatabase(timeline=timeline)
     sink = MemorySink()
+    # Boot-shaped on purpose (ADR-0029): the process logger carries no item scope,
+    # so every item-scoped line only exists because the item's entry binds it.
     logger = Logger(
         sink,
         "trace",
         {
             "traceId": "trace-under-test",
             "workerId": "worker-under-test",
-            "tenantId": TENANT_ID,
-            "eventId": EVENT_ID,
         },
     )
     clock = RunClock(start, timeline=timeline)

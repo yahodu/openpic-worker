@@ -10,9 +10,10 @@ ADR-0007 (the incremental arm owns its profile projection).
 
 `boot.main` builds the process's logger and validates ``Settings``; this module is
 everything after that. It builds the one engine host, resolves the first model
-set, starts the heartbeat (which is also the config channel), runs the scheduler
-inside `WorkerLifecycle` — so the signal handlers are installed before the first
-claim — and closes the pooled MongoDB client on the way out.
+set, starts the heartbeat (which is also the config channel), installs the
+shutdown handlers, runs the scheduler inside `WorkerLifecycle` — the handlers are
+armed before the ready line, so a signal at that line drains rather than killing
+the process before it can — and closes the pooled MongoDB client on the way out.
 
 Nothing here creates a task outside the scheduler: the arms, the lease renewals
 and the derivative stage all run inside the loop's supervised group, and the
@@ -48,6 +49,7 @@ from openpic_worker.pipeline.arms.match_incremental import (
 from openpic_worker.pipeline.arms.selfie import SelfieArmWiring, run_selfie_item
 from openpic_worker.pipeline.dispatch import ROUTES
 from openpic_worker.pipeline.heartbeat import HeartbeatService
+from openpic_worker.pipeline.item_scope import item_logger
 from openpic_worker.pipeline.match import MatchWiring
 from openpic_worker.pipeline.scheduler import Scheduler
 from openpic_worker.pipeline.stages import reporter_for_envelope
@@ -66,7 +68,11 @@ from openpic_worker.repositories.selfies import SelfiesRepository
 from openpic_worker.runtime.clock import system_clock
 from openpic_worker.runtime.config_channel import ConfigChannel
 from openpic_worker.runtime.errors import ClassifiedError
-from openpic_worker.runtime.lifecycle import ShutdownSignal, WorkerLifecycle
+from openpic_worker.runtime.lifecycle import (
+    ShutdownSignal,
+    WorkerLifecycle,
+    install_signal_handlers,
+)
 from openpic_worker.runtime.metrics import WorkerMetrics
 from openpic_worker.runtime.random import seeded_random
 
@@ -219,10 +225,10 @@ class _Pipeline:
 
         """
         envelope = message.envelope
-        bound = self._logger.bind(tenantId=envelope.tenant_id, eventId=envelope.event_id)
+        bound = item_logger(self._logger, envelope)
         handle = self._database(envelope.tenant_id, bound)
         if envelope.kind is QueueKind.selfie:
-            await run_selfie_item(envelope, wiring=self._selfie(handle, bound, envelope))
+            await run_selfie_item(envelope, wiring=self._selfie(handle, envelope))
             return
         if envelope.kind is QueueKind.event_image:
             await run_event_image_item(envelope, wiring=self._event_image(handle, bound, envelope))
@@ -232,8 +238,8 @@ class _Pipeline:
             wiring=MatchIncrementalArmWiring(
                 profiles=ProfilesRepository(handle),
                 selfies=SelfiesRepository(handle),
-                match=self._match(handle, bound, envelope),
-                logger=bound,
+                match=self._match(handle, self._logger, envelope),
+                logger=self._logger,
             ),
         )
 
@@ -244,7 +250,8 @@ class _Pipeline:
 
         Args:
             handle: The tenant-scoped handle every repository is built from.
-            bound: The logger bound to the envelope's tenant and event.
+            bound: The logger the per-envelope collaborators are built over; the
+                arm itself is handed the process logger and binds its own entry.
             envelope: The pointer the report batch belongs to.
 
         Returns:
@@ -272,24 +279,21 @@ class _Pipeline:
                 logger=bound,
             ),
             reports=reporter_for_envelope(
-                envelope, client=self._api, logger=bound, worker_id=self._worker_id
+                envelope, client=self._api, logger=self._logger, worker_id=self._worker_id
             ),
             channel=self._channel,
             clock=self._clock,
             rng=seeded_random(_seed(envelope.id)),
             settings=self._settings,
-            logger=bound,
+            logger=self._logger,
             worker_id=self._worker_id,
         )
 
-    def _selfie(
-        self, handle: TenantRepository, bound: Logger, envelope: QueueEnvelope
-    ) -> SelfieArmWiring:
+    def _selfie(self, handle: TenantRepository, envelope: QueueEnvelope) -> SelfieArmWiring:
         """Build one selfie's wiring over the tenant's repositories.
 
         Args:
             handle: The tenant-scoped handle every repository is built from.
-            bound: The logger bound to the envelope's tenant and event.
             envelope: The pointer the report batch belongs to.
 
         Returns:
@@ -305,15 +309,15 @@ class _Pipeline:
             selfies=SelfiesRepository(handle),
             media_assets=MediaAssetsRepository(handle),
             profiles=ProfilesRepository(handle),
-            match=self._match(handle, bound, envelope),
+            match=self._match(handle, self._logger, envelope),
             reports=reporter_for_envelope(
-                envelope, client=self._api, logger=bound, worker_id=self._worker_id
+                envelope, client=self._api, logger=self._logger, worker_id=self._worker_id
             ),
             channel=self._channel,
             clock=self._clock,
             rng=seeded_random(_seed(envelope.id)),
             settings=self._settings,
-            logger=bound,
+            logger=self._logger,
             worker_id=self._worker_id,
         )
 
@@ -324,7 +328,8 @@ class _Pipeline:
 
         Args:
             handle: The tenant-scoped handle the tenant repositories are built from.
-            bound: The logger bound to the envelope's tenant and event.
+            bound: The logger the wiring is built over; both call sites hand in the
+                process logger and the shared runner binds its own entry.
             envelope: The pointer the run belongs to.
 
         Returns:
@@ -512,8 +517,14 @@ async def serve(*, settings: Settings, worker_id: str, logger: Logger) -> int:
             clock=clock,
             interval_seconds=settings.heartbeat_seconds,
         )
-        logger.info(_READY_EVENT, providers=_providers(settings))
         trigger = ShutdownSignal()
+        # Armed before the ready line, so a SIGTERM that arrives the instant the
+        # worker reports itself ready drains instead of meeting SIGTERM's default
+        # disposition (conventions §7); WorkerLifecycle.run re-registers the same
+        # trigger, which replaces the handler and is harmless.
+        trigger.watch(held=lambda: scheduler.state.in_flight, now=clock.monotonic)
+        install_signal_handlers(trigger)
+        logger.info(_READY_EVENT, providers=_providers(settings))
         auxiliary = [asyncio.create_task(heartbeat.run(stop=trigger.stop), name="heartbeat")]
         lifecycle = WorkerLifecycle(
             drain=scheduler,

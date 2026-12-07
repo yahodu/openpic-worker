@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol
 
 from openpic_worker.contracts.errors import ErrorCode, classify_exception
@@ -31,6 +31,7 @@ from openpic_worker.contracts.work_items import EventImageDoc, ModelKeys, Visibi
 from openpic_worker.pipeline.claim import claim_item
 from openpic_worker.pipeline.derivative import ORIGINAL_LOCATION, DerivativeOutcome
 from openpic_worker.pipeline.faces import detect_and_embed
+from openpic_worker.pipeline.item_scope import item_logger
 from openpic_worker.pipeline.lease import LeaseGuard
 from openpic_worker.pipeline.outcome import ItemOutcome, ItemResult, PipelineStatus, reduce_result
 from openpic_worker.repositories.image_faces import upsert_faces
@@ -155,6 +156,7 @@ async def run_event_image_item(envelope: QueueEnvelope, *, wiring: ArmWiring) ->
         LeaseLostError: When the sweep reclaimed the lease mid-item.
 
     """
+    wiring = replace(wiring, logger=item_logger(wiring.logger, envelope))
     live = wiring.channel.current
     if live is None:
         return None

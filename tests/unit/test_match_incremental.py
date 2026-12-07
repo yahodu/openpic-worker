@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 from bson import ObjectId
+from factories import build_queue_envelope
 from factories import mongo as documents
 from fakes.mongo import FixedInstantClock
 from fakes.mongo_store import StoreDatabase, WriteRecord
@@ -58,6 +59,7 @@ from fixtures.match_run import (
     LOOKBACK_SECONDS,
     PROFILE_ID,
     SELFIE_ID,
+    SPACE_KEY,
     TENANT_ID,
     VECTOR,
     MatchHarness,
@@ -84,11 +86,13 @@ from openpic_worker.repositories.collections import (
     SELFIES,
 )
 from openpic_worker.repositories.profiles import ProfilesRepository
+from openpic_worker.repositories.selfies import SelfiesRepository
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
+    from openpic_worker.contracts.envelope import QueueEnvelope
     from openpic_worker.pipeline.match import MatchOutcome
 
 pytestmark = pytest.mark.unit
@@ -286,6 +290,77 @@ def _stored_profile(store: StoreDatabase) -> Mapping[str, object]:
     stored = store.documents(ATTENDEE_EVENT_PROFILES)
     assert len(stored) == 1, f"one profile is seeded, got {len(stored)} rows"
     return stored[0]
+
+
+#: The scope the envelope under test names. Every value differs from the one the
+#: fixture hard-codes, so a line that copies the caller's context cannot pass.
+SCOPED_TENANT_ID = "64b7f0c2a1d3e4f5a6b7c8dd"
+SCOPED_EVENT_ID = "64b7f0c2a1d3e4f5a6b7c8de"
+SCOPED_TRACE_ID = "trace-from-the-envelope"
+
+#: The boot context: a process logger carries the two process fields and no item
+#: scope at all (ADR-0029).
+BOOT_TRACE_ID = "trace-at-boot"
+BOOT_WORKER_ID = "worker-at-boot"
+
+
+def _scoped_rows(harness: MatchHarness) -> None:
+    """Move the seeded profile and selfie rows onto the scoped tenant and event.
+
+    A read refuses a document whose ``tenantId`` or ``eventId`` disagrees with the
+    handle, so the scope a spec varies is passed on the *document* (ADR-0029),
+    never on the logger.
+
+    Args:
+        harness: The run under test, whose rows are reseeded in place.
+
+    """
+    for collection in (ATTENDEE_EVENT_PROFILES, SELFIES):
+        for document in harness.store.get_collection(collection).documents:
+            document["tenantId"] = SCOPED_TENANT_ID
+            document["eventId"] = ObjectId(SCOPED_EVENT_ID)
+
+
+def _scoped_arm(harness: MatchHarness) -> tuple[QueueEnvelope, MatchIncrementalArmWiring]:
+    """Build the boot logger, the scoped envelope and the arm's wiring.
+
+    Args:
+        harness: The run under test; :func:`_scoped_rows` already moved its rows.
+
+    Returns:
+        The envelope the run is driven with, and the wiring it is given. The
+        wiring's logger is boot-shaped, so only the item's own entry can name the
+        envelope on a line.
+
+    """
+    logger = Logger(
+        harness.sink,
+        "trace",
+        {"traceId": BOOT_TRACE_ID, "workerId": BOOT_WORKER_ID},
+    )
+    handle = tenant_repo(
+        SCOPED_TENANT_ID,
+        harness.store,
+        clock=FixedInstantClock(ARM_INSTANT),
+        logger=logger,
+    )
+    profiles = ProfilesRepository(handle)
+    envelope = build_queue_envelope(
+        kind=QueueKind.match_incremental,
+        id=PROFILE_ID,
+        tenant_id=SCOPED_TENANT_ID,
+        event_id=SCOPED_EVENT_ID,
+        space_key=SPACE_KEY,
+        trace_id=SCOPED_TRACE_ID,
+        attempt=0,
+    )
+    wiring = MatchIncrementalArmWiring(
+        profiles=profiles,
+        selfies=SelfiesRepository(handle),
+        match=replace(harness.wiring, profiles=profiles, logger=logger),
+        logger=logger,
+    )
+    return envelope, wiring
 
 
 class TestTheEnvelopeNamesTheProfile:
@@ -874,4 +949,72 @@ class TestTheLookbackIsAConfiguredKnob:
         assert offenders == [], (
             "the lookback value must come from Settings, never a literal in the arm; "
             f"found {LOOKBACK_SECONDS} at lines {offenders}"
+        )
+
+
+class TestTheSkipLineNamesTheEnvelopeUnderABootLogger:
+    """P1 (ADR-0029) — a boot-shaped logger cannot turn a quiet skip into a nack.
+
+    The caller passes the process logger, which carries no ``tenantId`` and no
+    ``eventId``. An item-scoped line therefore only exists if the arm's entry bound
+    its envelope, so a caller that forgets cannot make the port raise inside the
+    item and be read as a failure.
+    """
+
+    @pytest.mark.parametrize(
+        ("case", "reason"),
+        [(case, reason) for _, case, reason in SKIP_CASES],
+        ids=[name for name, _, _ in SKIP_CASES],
+    )
+    async def test_the_skipped_line_names_the_envelopes_own_scope(
+        self,
+        worker_environment: dict[str, str],
+        case: ProfileCase,
+        reason: str,
+    ) -> None:
+        """No exception, one debug line, and every scope field is the envelope's.
+
+        Args:
+            worker_environment: The validated worker environment.
+            case: The stored profile, selfie and vector state.
+            reason: The reason the one skipped line must name.
+
+        """
+        harness = _incremental(worker_environment, case=case)
+        _scoped_rows(harness)
+        envelope, wiring = _scoped_arm(harness)
+
+        outcome = await run_match_incremental_item(envelope, wiring=wiring)
+
+        assert outcome is None, f"a {reason} profile is a skipped run, got {outcome!r}"
+        assert records_for(harness.sink, "security.tenant_mismatch") == [], (
+            "the rows carry the envelope's own scope, so no read may be refused as foreign"
+        )
+        skipped = records_for(harness.sink, SKIPPED_EVENT)
+        assert len(skipped) == 1, (
+            f"one skipped line is required, got {len(skipped)}: "
+            f"{[record.model_dump() for record in skipped]!r}"
+        )
+        line = skipped[0]
+        assert line.level == "debug", (
+            "a skip is a scheduler decision, so it is a debug line and never a level that a "
+            f"delivery turns into a nack; got {line.level!r}"
+        )
+        assert line.kind == KIND
+        assert line.item_id == envelope.id
+        assert line.tenant_id == envelope.tenant_id, (
+            "the line names the envelope's tenant; got "
+            f"{line.tenant_id!r} for {envelope.tenant_id!r}"
+        )
+        assert line.event_id == envelope.event_id, (
+            f"the line names the envelope's event; got {line.event_id!r} for {envelope.event_id!r}"
+        )
+        assert line.trace_id == envelope.trace_id, (
+            "the line names the envelope's trace, not the process logger's; got "
+            f"{line.trace_id!r} for {envelope.trace_id!r}"
+        )
+        assert (line.model_extra or {}).get("reason") == reason
+        assert line.tenant_id != documents.TENANT_ID, (
+            "the fixture's own tenant must not satisfy this pin: the scope has to come from "
+            "the envelope"
         )

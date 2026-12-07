@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol
 
 from openpic_worker.contracts.errors import ErrorCode
@@ -39,6 +39,7 @@ from openpic_worker.contracts.work_items import SelfieDoc
 from openpic_worker.media.decode import decode_image
 from openpic_worker.pipeline.claim import claim_item
 from openpic_worker.pipeline.derivative import ORIGINAL_LOCATION
+from openpic_worker.pipeline.item_scope import item_logger
 from openpic_worker.pipeline.lease import LeaseGuard, LeaseLostError
 from openpic_worker.pipeline.liveness import check_liveness
 from openpic_worker.pipeline.match import MatchOutcome, MatchWiring, run_match
@@ -180,6 +181,7 @@ async def run_selfie_item(
         LeaseLostError: When the sweep reclaimed the lease mid-item.
 
     """
+    wiring = replace(wiring, logger=item_logger(wiring.logger, envelope))
     live = wiring.channel.current
     if live is None:
         return None
