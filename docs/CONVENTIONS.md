@@ -93,10 +93,14 @@ cannot arbitrate (ADR-0830 §7, ADR-0834 §3, ADR-0837).
 | E2E | `pytest` against the docker-compose stack with a **fake** inference backend | Multi-component journeys: enqueue → claim → process → report → observable state |
 
 - **The e2e layer is a merge gate, not a local extra.** `CI / E2E (compose stack)`
-  boots the same compose services the integration job boots and runs
-  `uv run --frozen pytest -q -m e2e` on every PR. It is a G3 gating name (§10.1),
-  so a journey regression, or a return of the deadline burn the layer's own
-  budgets cap, reddens the PR head instead of waiting for a hand run.
+  boots the same compose services the integration job boots on every PR. It runs
+  `uv run --frozen pytest -q -m e2e tests/e2e/test_quality_gates.py` first, with
+  the stack down, so §3's plain ceiling bounds the nested default selection as
+  calibrated (`ADR-0030`), then
+  `uv run --frozen pytest -q -m e2e --deselect tests/e2e/test_quality_gates.py`
+  against the live stack. It is a G3 gating name (§10.1), so a journey regression,
+  or a return of the deadline burn the layer's own budgets cap, reddens the PR
+  head instead of waiting for a hand run.
 - **MongoDB integration tests run against a real replica set**, never a mock —
   multi-document transactions and `findOneAndUpdate` semantics are the thing under
   test. `mongodb-memory-server` is a Node package; here the fixture starts

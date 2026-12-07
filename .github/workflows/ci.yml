@@ -273,6 +273,14 @@ jobs:
       - name: Sync environment
         run: uv sync --frozen
 
+      # §3's plain ceiling was calibrated on the default selection *without*
+      # the backing services (ADR-0030). Run the gate specs — including the
+      # nested `pytest -q` — before `.env` exists and before any service is up,
+      # or the nest executes the integration layer for real and breaks a
+      # ceiling that never governed that workload.
+      - name: Run the quality gates (stack down)
+        run: uv run --frozen pytest -q -m e2e tests/e2e/test_quality_gates.py
+
       - name: Seed the compose environment
         run: cp .env.example .env
 
@@ -282,8 +290,8 @@ jobs:
       - name: Initialise the replica set
         run: docker compose run --rm mongo-init
 
-      - name: Run the e2e layer
-        run: uv run --frozen pytest -q -m e2e
+      - name: Run the journey layer (stack live)
+        run: uv run --frozen pytest -q -m e2e --deselect tests/e2e/test_quality_gates.py
 
       - name: Tear the compose stack down
         if: always()
