@@ -255,11 +255,29 @@ must not produce 5,000 info lines.
 that lacks `tenantId`/`eventId` when they are known is a defect.
 
 An item-scoped line names the envelope its own work item came from:
-`tenantId` and `eventId` are that envelope's, never a sibling item's. The
-report path (§1.3) is the measured case: the process builds one
+`tenantId` and `eventId` are that envelope's, never a sibling item's, and
+`traceId` is the envelope's too. The scope is bound **once, at the item's entry**,
+by `pipeline/item_scope.py`'s `item_logger`: `run_event_image_item`,
+`run_selfie_item`, `run_match_incremental_item` and `run_match` each replace the
+logger they were handed before their first line, and `claim_item` and
+`LeaseGuard` bind the envelope they already hold. The composition root hands each
+arm the process logger and never threads a scope through the arm; the logging
+`handlers` mapping stays one mapping built at boot (ADR-0029). The bind is
+idempotent, so a caller that already bound the same envelope loses nothing.
+
+A tenant-scoped repository handle binds its own `tenantId` (`tenant_repo` in
+`repositories/base.py`), so a mismatch or failure line names the tenant the
+handle read under even when the caller handed in the process logger. A read with
+no event scope names its tenant only and carries no `kind`/`itemId`: the port
+refuses an item-scoped line that cannot name its event.
+
+Fields are passed explicitly only where no envelope is in hand — the scheduler's
+own settlement lines.
+
+The report path (§1.3) is the measured case: the process builds one
 `InternalApiClient`, and per envelope one `ReportClient` and `ReportBatcher`
-over a logger obtained by `process_logger.bind(tenantId=…, eventId=…)`,
-flushed before that envelope's work ends. A report batch never mixes
+over `item_logger(process_logger, envelope)` — the same helper — flushed before
+that envelope's work ends. A report batch never mixes
 envelopes, so the 100-item cap of contract §10.3.2 is a per-envelope cap and
 never a reason to combine two envelopes in one call: the answer's `leaseLost`
 is a bare count, so a mixed batch would charge one item's lost lease to

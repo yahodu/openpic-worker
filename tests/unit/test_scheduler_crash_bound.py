@@ -13,7 +13,8 @@ produced 151 `pipeline.item.failed` records and 151 re-claims in 121.58 s on the
 compose journey, with no dead-letter and no report, because
 ``Scheduler._fail`` nacked with the back-off attempt pinned at ``1`` and never
 compared the item's attempt count with the live ``platformSettings.maxAttempts``.
-The `Envelope.attempt` field has no reader anywhere in ``src/``.
+At the time of that measurement nothing in ``src/`` read the `Envelope.attempt`
+field.
 
 What a retry boundary needs, and what this module fixes:
 
@@ -29,11 +30,15 @@ What a retry boundary needs, and what this module fixes:
 
 Two harness decisions make the measurement honest. The broker is
 ``fakes.redelivering_queue.RedeliveringQueue``: a nack re-pushes the payload it
-held, which is what both shipped adapters do, so the envelope comes back
-byte-identical (``attempt`` included) and the ceiling cannot be faked by a broker
-that helpfully increments a counter the worker never reads. The handler is the
-scenario's scripted failure, so the loop is the object under test and the arm is
-not in the way.
+held with ``attempt`` one higher, which is what both shipped adapters do
+(ADR-0028), so the envelope comes back with one delivery spent. When these pins
+were written the loop also kept a count of its own, and that count advanced in
+step with the envelope, so no verdict here can tell the two carriers apart: they
+pin that the retry stops, not which object holds the total. ADR-0028 made the
+envelope the only carrier and deleted ``Scheduler._attempts``, which these
+verdicts cannot observe, so the deletion stands as a review obligation. The
+handler is the scenario's scripted failure, so the loop is the object under test
+and the arm is not in the way.
 
 The pin drives the in-process scheduler harness the scheduler specs already use
 (``fixtures.scheduler_scenario``) rather than the compose stack: the defect is in

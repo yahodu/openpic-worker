@@ -28,6 +28,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from openpic_worker.contracts.errors import ErrorCode
+from openpic_worker.pipeline.item_scope import item_logger
 
 if TYPE_CHECKING:
     from asyncio import Event
@@ -128,7 +129,7 @@ class LeaseGuard:
         self._attempt = attempt
         self._clock = clock
         self._config = config
-        self._logger = logger
+        self._logger = item_logger(logger, envelope)
         #: Whether a renewal has matched nothing; the loss is a state, not an event.
         self.lost = False
 
