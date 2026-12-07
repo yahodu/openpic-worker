@@ -20,6 +20,7 @@ from contextlib import suppress
 from typing import TYPE_CHECKING
 
 from openpic_worker.adapters.api.report import ReportBatcher, ReportClient
+from openpic_worker.pipeline.item_scope import item_logger
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
@@ -102,9 +103,9 @@ def reporter_for_envelope(
 
     Contract §6.3: the process owns one signed transport; the envelope owns one
     client and one batcher, on a logger bound to that envelope's ``tenantId`` and
-    ``eventId``, so a lease-lost warn or a rejected entry names the right item's
-    envelope. The batch is flushed before the envelope's work ends, and it never
-    mixes two envelopes.
+    ``eventId`` through the same ``item_logger`` helper the arm entries use, so a
+    lease-lost warn or a rejected entry names the right item's envelope. The batch
+    is flushed before the envelope's work ends, and it never mixes two envelopes.
 
     Args:
         envelope: The claimed envelope the batch belongs to.
@@ -116,5 +117,5 @@ def reporter_for_envelope(
         The batcher that envelope's items are added to and flushed through.
 
     """
-    bound = logger.bind(tenantId=envelope.tenant_id, eventId=envelope.event_id)
+    bound = item_logger(logger, envelope)
     return ReportBatcher(client=ReportClient(client=client, logger=bound), worker_id=worker_id)
