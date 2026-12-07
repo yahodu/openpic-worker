@@ -376,6 +376,10 @@ jobs:
       # Pin the engine, not just the action: "latest" is what the action
       # defaults to for the binary it downloads, and both arms must agree.
       GITLEAKS_VERSION: "8.30.1"
+      # The repository ruleset both arms scan with: the action's v3 input is
+      # this variable, and the CLI reads the same one. One reviewed
+      # configuration, so neither arm falls back to whatever it ships.
+      GITLEAKS_CONFIG: .gitleaks.toml
     steps:
       - name: Checkout (full history)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

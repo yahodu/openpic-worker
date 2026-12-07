@@ -79,6 +79,14 @@ probe finds a Python project.
   unconditionally and a real leak is still a fatal `FAILURE`; §9's "`gitleaks`
   scans every PR" is unchanged too.
 
+  Both arms read one repository configuration, `.gitleaks.toml`, through the
+  `GITLEAKS_CONFIG` job environment value — that is the action's v3 input and
+  the CLI's own variable, so neither arm can scan with a different ruleset. The
+  file extends the default ruleset rather than replacing it. Its only exclusion
+  allows the fixture module that assembles its planted values from two quoted
+  halves; it names no source directory, which
+  `tests/unit/test_no_committed_secrets.py` enforces.
+
 ## Settings that live outside the repo
 
 - **`DISCORD_WEBHOOK_URL` is a repository secret**, and
