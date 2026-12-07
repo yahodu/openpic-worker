@@ -95,11 +95,13 @@ services:
       context: .
     # One replica: `openpic_worker.__main__` validates the environment and
     # exits non-zero on a bad value before any client opens. The healthcheck
-    # runs that same entry point, so an unconfigured container reports itself.
+    # runs that same entry point in `--plan` mode: it loads the settings, prints
+    # the compute plan and exits, so an unconfigured container reports itself
+    # unhealthy instead of serving until the probe times out.
     deploy:
       replicas: 1
     healthcheck:
-      test: ["CMD", "python", "-m", "openpic_worker"]
+      test: ["CMD", "python", "-m", "openpic_worker", "--plan"]
       interval: 30s
       timeout: 10s
       retries: 3

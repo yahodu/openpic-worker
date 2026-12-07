@@ -11,6 +11,7 @@ container, so this layer stays fast, hermetic and daemon-free.
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
 import subprocess
 from collections.abc import Mapping
@@ -18,11 +19,21 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, cast
 
 import pytest
+from fixtures.entry_point_modes import entry_point_mode_flags
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 pytestmark = pytest.mark.integration
+
+#: The two forms `docker compose config` resolves a healthcheck ``test`` to: an
+#: exec-form argv behind ``CMD``, or one shell string behind ``CMD-SHELL``.
+_CMD = "CMD"
+_CMD_SHELL = "CMD-SHELL"
+
+#: The argv that starts the shipped entry point with no mode argument, in the
+#: order the image spells it. A healthcheck that stops here serves until SIGTERM.
+_ENTRY_POINT = ("python", "-m", "openpic_worker")
 
 BACKING_SERVICES = ("mongo", "redis", "redis-http", "minio")
 COMPOSE_TIMEOUT_SECONDS = 120
@@ -359,11 +370,106 @@ def test_the_worker_service_runs_the_entry_point(repo_root: Path) -> None:
     )
 
 
+def _healthcheck_argv(healthcheck: Mapping[str, object]) -> tuple[str, ...]:
+    """Return the argv a resolved healthcheck ``test`` runs.
+
+    ``docker compose config`` normalises both spellings into a list with a form
+    marker: ``["CMD", "python", …]`` for the list form and
+    ``["CMD-SHELL", "python -m …"]`` for the string form. The pins judge the
+    command the container runs, so the marker is dropped and a shell string is
+    split — a probe written either way must be read the same way.
+
+    Args:
+        healthcheck: One resolved healthcheck definition.
+
+    Returns:
+        The tokens of the command, without the compose form marker.
+
+    """
+    command = healthcheck.get("test")
+
+    assert command, "the worker healthcheck must declare a test command"
+    if isinstance(command, str):
+        return tuple(shlex.split(command))
+    assert isinstance(command, (list, tuple)), (
+        f"a resolved healthcheck test command is a string or a list, got {command!r}"
+    )
+    form, *rest = (str(token) for token in command)
+
+    assert form in {_CMD, _CMD_SHELL}, f"unexpected healthcheck form marker: {form!r}"
+    if form != _CMD_SHELL:
+        return (form, *rest)
+    assert len(rest) == 1, f"a CMD-SHELL healthcheck carries one script, got {rest!r}"
+    return tuple(shlex.split(rest[0]))
+
+
+def _entry_point_offset(argv: tuple[str, ...]) -> int | None:
+    """Return the index just past ``python -m openpic_worker``, or ``None``.
+
+    Args:
+        argv: The healthcheck command's tokens.
+
+    Returns:
+        The index of the first token after the entry point invocation, or
+        ``None`` when the command does not start the entry point at all.
+
+    """
+    width = len(_ENTRY_POINT)
+
+    for offset in range(len(argv) - width + 1):
+        if argv[offset : offset + width] == _ENTRY_POINT:
+            return offset + width
+    return None
+
+
 def test_the_worker_service_declares_a_healthcheck(repo_root: Path) -> None:
-    """Every service in the stack reports its own health, including the worker."""
+    """Every service in the stack reports its own health, including the worker.
+
+    The worker's probe must be a cheap mode of the entry point, not the serving
+    invocation. ``python -m openpic_worker`` boots the worker and serves until
+    ``SIGTERM``: Docker kills the probe at its 10 s timeout, so the container can
+    never report healthy, and every probe boots a second worker that loads the
+    model set and may claim an item before it dies. The mode the probe passes must
+    be one ``src/openpic_worker/__main__.py`` implements, so a flag invented in
+    the compose file cannot stand in for a mode the worker does not have.
+    """
     services = _services(_compose_config(repo_root))
     worker = _service(services, _built_service_name(services))
     healthcheck = worker.get("healthcheck")
 
     assert isinstance(healthcheck, Mapping), "the worker service must declare a healthcheck"
     assert healthcheck.get("test"), "the worker healthcheck must declare a test command"
+
+    argv = _healthcheck_argv(healthcheck)
+    offset = _entry_point_offset(argv)
+    implemented = entry_point_mode_flags(repo_root)
+
+    assert offset is not None, (
+        "the worker healthcheck must start the shipped entry point as "
+        f"`{' '.join(_ENTRY_POINT)}`, got {list(argv)}"
+    )
+    mode_arguments = argv[offset:]
+
+    assert mode_arguments, (
+        "the worker healthcheck must not run the bare serving entry point: "
+        f"`{' '.join(argv)}` boots the worker and serves until SIGTERM, so Docker kills "
+        "the probe at its timeout, the container never reports healthy, and every probe "
+        "boots a second worker that may claim an item; pass one of the modes the entry "
+        f"point implements ({list(implemented)})"
+    )
+    assert any(argument in implemented for argument in mode_arguments), (
+        "the worker healthcheck must pass a mode flag src/openpic_worker/__main__.py "
+        f"implements ({list(implemented)}); the command reads {list(argv)}, so none of "
+        f"{mode_arguments} selects a mode and the probe runs the serving entry point"
+    )
+
+    invented = [
+        argument
+        for argument in mode_arguments
+        if argument.startswith("--") and argument not in implemented
+    ]
+
+    assert invented == [], (
+        "the worker healthcheck passes flags src/openpic_worker/__main__.py does not "
+        f"implement: {invented}; the implemented modes are {list(implemented)}"
+    )

@@ -60,8 +60,11 @@ The worker validates its whole environment configuration at boot and exits
 non-zero on a bad value **before it claims anything**: a container that cannot
 start is a configuration error, not a crash. On success it logs one
 `worker.boot.ready` with `workerId`; on failure it logs `worker.boot.failed` with
-the offending environment keys — the same entry point the healthcheck runs
-(`tests/integration/test_boot.py`).
+the offending environment keys (`tests/integration/test_boot.py`). The
+healthcheck runs that same entry point in its non-serving `--plan` mode — it
+loads the settings, prints the compute plan and exits — so a probe never boots a
+second worker, and an unconfigured container reports itself unhealthy instead of
+being killed at the 10 s timeout.
 
 Stop with a signal, never with a kill:
 
