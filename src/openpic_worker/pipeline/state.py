@@ -116,7 +116,7 @@ def with_completion(state: SchedulerState) -> SchedulerState:
 
 
 def with_failure(state: SchedulerState) -> SchedulerState:
-    """Return the state after one item crashed and was handed back to the broker.
+    """Return the state after one item crashed and was returned or abandoned.
 
     Args:
         state: The state before the item settled.
