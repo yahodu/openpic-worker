@@ -306,10 +306,17 @@ class TestEnvironmentTable:
             found = rows.get(entry.name)
             if found is None:
                 continue
-            _, row = found
+            table, row = found
             wanted = _normalised(default)
-            if not any(wanted in _normalised(cell) for cell in row):
-                mismatched.append(f"{entry.name}: expected {default!r}, row reads {list(row)}")
+            # Compare the Default cell only: a default that also appears inside
+            # the allowed-range or Read-by cell (`<1-1000>`) must not satisfy the
+            # pin, or a wrong default stays green.
+            documented = _normalised(table.cell(row, "default") or "")
+            if wanted != documented:
+                mismatched.append(
+                    f"{entry.name}: expected {default!r}, Default column reads "
+                    f"{table.cell(row, 'default')!r}"
+                )
 
         assert mismatched == [], (
             f"the environment table in {MODEL_SWAP_RUNBOOK} must repeat the default "

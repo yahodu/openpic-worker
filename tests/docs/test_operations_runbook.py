@@ -23,6 +23,7 @@ from fixtures.runbook_docs import (
     Table,
     event_tokens,
     read_document,
+    section_containing,
     tables,
 )
 
@@ -62,6 +63,25 @@ OPERATING_TOPICS = (
     pytest.param(("pauseRequested", "worker.paused"), id="pause-switch"),
     pytest.param(("HEARTBEAT_SECONDS", "worker.config.applied"), id="config-channel"),
     pytest.param(("MAX_CONCURRENCY", "replicas"), id="scale"),
+)
+
+#: The heading of the start procedure the boot preconditions belong to.
+START_SECTION = "Start, stop, scale and rolling restart"
+
+#: The tokens §1 must name before it says to start the stack. Each is a real
+#: precondition of the boot path: an absent `platformSettings` singleton is
+#: `worker.boot.failed` keys `["platformSettings"]` (`runtime/service.py`), a
+#: missing `faceModels` role is a fatal `inference.model_load_failed`
+#: (`inference/registry.py`), a cold `MODEL_CACHE_DIR` is the same fatal event
+#: (`runtime/service.py::_NoModelSource`), `WATERMARK_ASSET_PATH` is required
+#: whenever `WATERMARK_MODE` is `event` (`media/thumbnail.py`), and
+#: `tests/e2e/seeding.py` is the worked example that writes them.
+START_PRECONDITIONS = (
+    "platformSettings",
+    "faceModels",
+    "MODEL_CACHE_DIR",
+    "WATERMARK_ASSET_PATH",
+    "tests/e2e/seeding.py",
 )
 
 #: A worker event emitted as a string literal in `src/`.
@@ -200,4 +220,27 @@ class TestOperatingProcedures:
             f"{OPERATIONS_RUNBOOK} must document this operating procedure by naming "
             f"{list(tokens)}; missing: {missing}. The exact variable, module or event is "
             "the deliverable, not a description of it"
+        )
+
+
+class TestBootPreconditions:
+    """D1 — §1 states what the stack must already hold before it can boot."""
+
+    @pytest.mark.parametrize("token", START_PRECONDITIONS)
+    def test_the_start_procedure_names_the_precondition(self, repo_root: Path, token: str) -> None:
+        """A start procedure that omits a precondition sends an operator after a crash."""
+        text = read_document(repo_root, OPERATIONS_RUNBOOK)
+        start = section_containing(text, START_SECTION)
+
+        assert start, (
+            f"{OPERATIONS_RUNBOOK} must keep a section headed {START_SECTION!r}; the boot "
+            "preconditions live there"
+        )
+        assert token in start, (
+            f"{OPERATIONS_RUNBOOK} §1 ({START_SECTION!r}) must name `{token}`: a fresh "
+            "database exits 2 with `worker.boot.failed` keys [\"platformSettings\"], a "
+            "missing registry row or a cold model cache exits 2 with "
+            "`inference.model_load_failed`, and `WATERMARK_ASSET_PATH` is required while "
+            "WATERMARK_MODE is event. The start procedure must state them before it says "
+            "`docker compose up`"
         )
