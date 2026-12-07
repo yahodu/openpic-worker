@@ -109,6 +109,15 @@ cannot arbitrate (ADR-0830 §7, ADR-0834 §3, ADR-0837).
   through `workflow_dispatch` — never on `pull_request`.
 - **Markers are enforced.** `unit`, `integration`, `gpu`, `e2e`, `docs`; the
   default `pytest` run is `-m "not gpu and not e2e"` and must stay under 60 s.
+  That 60 s bounds the default selection **as it runs without the backing
+  services** — the workload `ADR-0027` calibrated it on, where the integration
+  layer skips (the CI `Tests` and merge-result steps). With the compose stack up
+  the same command executes that layer for real and is a **different workload**:
+  the plain ceiling does not bound it, CI must not assert it against one, and the
+  `E2E (compose stack)` job runs the gate specs with the stack down and the
+  journey specs with it up (`ADR-0030`). A developer who runs the default command
+  with the stack up raises the ceiling with `OPENPIC_UNIT_BUDGET_SECONDS` or reads
+  the report as a workload note, not a regression.
   The coverage-instrumented run carries its own ceiling: `pytest --cov` — the
   command the CI `Tests` step runs — must stay under 90 s, because coverage's
   tracer observes every line the suite executes and inflates the measured `call`
