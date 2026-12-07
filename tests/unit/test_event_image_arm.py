@@ -45,15 +45,18 @@ is written against (conventions §2, RED).
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
+from factories import build_queue_envelope
 from fakes.mongo_store import touched_paths
 from fixtures.event_image_arm import (
     ARM_INSTANT,
     LEASE_MINUTES,
     MAX_ATTEMPTS,
     RETRY_BASE_DELAY_MS,
+    WORKER_ID,
     ArmHarness,
     arm_harness,
     report_bodies,
@@ -62,6 +65,7 @@ from fixtures.log_records import records_for
 from fixtures.report_builders import answer
 from openpic_worker.contracts.errors import ErrorCode
 from openpic_worker.contracts.report import ReportOutcome
+from openpic_worker.logging.port import Logger
 from openpic_worker.pipeline.arms.event_image import run_event_image_item
 from openpic_worker.pipeline.derivative import DerivativeOutcome
 from openpic_worker.pipeline.outcome import PipelineStatus
@@ -134,6 +138,14 @@ EVENT_IMAGES = "event_images"
 
 #: A count already on the row, so "wrote zero" and "wrote nothing" differ.
 STALE_FACE_COUNT = 3
+
+#: The trace the envelope under test names. The fixture hard-codes another and the
+#: boot logger a third, so only the envelope can explain a line carrying this one.
+ENVELOPE_TRACE_ID = "trace-from-the-envelope"
+
+#: The boot context: a process logger carries the two process fields and no item
+#: scope at all (ADR-0029).
+BOOT_TRACE_ID = "trace-at-boot"
 
 
 async def _run(harness: ArmHarness) -> ItemOutcome | None:
@@ -369,6 +381,91 @@ class TestTheSkippedItem:
         assert reason == expected_reason, (
             f"the line names the reason the item was skipped for, ``{expected_reason}``; "
             f"got {reason!r}"
+        )
+
+
+class TestTheSkippedLineNamesTheEnvelope:
+    """P3 (ADR-0029) — the post-claim skip names the envelope under a boot logger.
+
+    The organizer hides or deletes the row after the claim won it, so the run is
+    the production shape: a claim line, then one ``info`` skip and nothing else.
+    The caller hands in the process logger, which carries no item scope, so the
+    line only exists because the arm's entry bound the envelope.
+    """
+
+    @pytest.mark.parametrize(
+        ("overrides", "expected_reason"),
+        [({"visibility": "hidden"}, "hidden"), ({"deletedAt": ARM_INSTANT}, "deleted")],
+        ids=["hidden", "soft-deleted"],
+    )
+    async def test_the_skip_line_names_the_envelopes_own_scope(
+        self,
+        tmp_path: Path,
+        worker_environment: dict[str, str],
+        overrides: dict[str, object],
+        expected_reason: str,
+    ) -> None:
+        """The claim wins, the read skips, and the one info line names the envelope.
+
+        Args:
+            tmp_path: The one writable spool directory.
+            worker_environment: The validated worker environment.
+            overrides: The stored state that makes the read skip.
+            expected_reason: The reason the one skipped line must name.
+
+        """
+        harness = arm_harness(
+            spool_dir=tmp_path,
+            environ=worker_environment,
+            item_overrides=overrides,
+        )
+        harness.transport.answer(answer(applied=1))
+        process_logger = Logger(
+            harness.sink,
+            "trace",
+            {"traceId": BOOT_TRACE_ID, "workerId": WORKER_ID},
+        )
+        envelope = build_queue_envelope(
+            kind="event_image",
+            id=harness.envelope.id,
+            tenant_id=harness.envelope.tenant_id,
+            event_id=harness.envelope.event_id,
+            trace_id=ENVELOPE_TRACE_ID,
+            attempt=0,
+        )
+
+        outcome = await run_event_image_item(
+            envelope, wiring=replace(harness.wiring, logger=process_logger)
+        )
+
+        assert outcome is not None
+        assert outcome.status is PipelineStatus.skipped
+        assert records_for(harness.sink, CLAIMED_EVENT) != [], (
+            "this row is the post-claim path: the claim won the item before the read "
+            "answered that it is hidden or deleted"
+        )
+        skipped = records_for(harness.sink, SKIPPED_EVENT)
+        assert len(skipped) == 1, (
+            "one info skip per item, got "
+            f"{[(record.level, record.event) for record in harness.sink.records]}"
+        )
+        line = skipped[0]
+        assert line.level == "info", (
+            f"the post-claim skip is an info lifecycle fact, got {line.level!r}"
+        )
+        assert line.kind == "event_image"
+        assert line.item_id == envelope.id
+        assert (line.model_extra or {}).get("reason") == expected_reason
+        assert line.tenant_id == envelope.tenant_id, (
+            "the line names the envelope's tenant; got "
+            f"{line.tenant_id!r} for {envelope.tenant_id!r}"
+        )
+        assert line.event_id == envelope.event_id, (
+            f"the line names the envelope's event; got {line.event_id!r} for {envelope.event_id!r}"
+        )
+        assert line.trace_id == envelope.trace_id, (
+            "the line names the envelope's trace, not the process logger's; got "
+            f"{line.trace_id!r} for {envelope.trace_id!r}"
         )
 
 
