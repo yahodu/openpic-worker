@@ -22,13 +22,15 @@ reached its ready line nor that the drain finished.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import socket
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from bson import ObjectId
-from e2e.worker_process import WorkerProcess, decoded_records
+from e2e.journey import MONGO_DATABASE, STACK_ENDPOINTS
+from e2e.worker_process import WorkerProcess, decoded_records, shared_cpu
 from factories import mongo as documents
 from openpic_worker.repositories.collections import FACE_MODELS, PLATFORM_SETTINGS
 
@@ -71,16 +73,6 @@ BOOT_DEADLINE_SECONDS = 60.0
 
 #: How long the drain may take after ``SIGTERM``; ``SHUTDOWN_GRACE_SECONDS`` is 25.
 SHUTDOWN_DEADLINE_SECONDS = 45.0
-
-#: The shim the Upstash-compatible queue of docker-compose.yml answers on.
-QUEUE_REST_URL = "http://127.0.0.1:8079"
-
-#: The S3-compatible store of docker-compose.yml, and its one region.
-STORAGE_ENDPOINT = "http://127.0.0.1:9000"
-STORAGE_REGION = "us-east-1"
-
-#: The database the worker is scoped to.
-MONGO_DATABASE = "openpic"
 
 #: The model key each swappable role is registered under. The fake backend adopts
 #: whatever keys the registry holds, so the key only has to be one per role.
@@ -196,13 +188,13 @@ def boot_environment(
     environment["PATH"] = os.environ.get("PATH", "/usr/bin:/bin")
     environment["MONGODB_URI"] = replica_set_uri()
     environment["MONGODB_DATABASE"] = MONGO_DATABASE
-    environment["QUEUE_URL"] = QUEUE_REST_URL
+    environment["QUEUE_URL"] = STACK_ENDPOINTS["queue_url"]
     environment["QUEUE_TOKEN"] = credentials["UPSTASH_REDIS_REST_TOKEN"]
-    environment["STORAGE_ENDPOINT"] = STORAGE_ENDPOINT
-    environment["STORAGE_REGION"] = STORAGE_REGION
+    environment["STORAGE_ENDPOINT"] = STACK_ENDPOINTS["storage_endpoint"]
+    environment["STORAGE_REGION"] = STACK_ENDPOINTS["storage_region"]
     environment["STORAGE_ACCESS_KEY_ID"] = credentials["MINIO_ROOT_USER"]
     environment["STORAGE_SECRET_ACCESS_KEY"] = credentials["MINIO_ROOT_PASSWORD"]
-    environment["STORAGE_ALLOWED_HOSTS"] = "127.0.0.1"
+    environment["STORAGE_ALLOWED_HOSTS"] = STACK_ENDPOINTS["storage_host"]
     environment["INTERNAL_API_BASE_URL"] = internal_api_url
     environment["LOG_SINK"] = "stdout"
     environment["LOG_LEVEL"] = "info"
@@ -251,47 +243,75 @@ def run_booted_entry_point(
     repo_root: Path,
     environment: Mapping[str, str],
     *,
+    signal_after: str = HEARTBEAT_OUTAGE_EVENT,
+    share_cpu: bool = False,
     deadline_seconds: float = BOOT_DEADLINE_SECONDS,
     shutdown_deadline_seconds: float = SHUTDOWN_DEADLINE_SECONDS,
 ) -> BootedRun:
     """Start the entry point, wait for its ready line, then stop it with ``SIGTERM``.
 
     The signal waits for two records, in order: the ready line the boot writes
-    before its first claim, and the heartbeat outage the loop's first beat writes.
-    The second wait is what makes the signal land on a process that owns its
-    handlers: ``boot.ready`` is written just before the composition root enters
-    ``WorkerLifecycle.run``, which installs them, so a signal sent the instant the
-    ready record arrives would reach the process before the handler exists and
-    kill it with ``SIGTERM``'s default disposition. The beat is posted from an
-    auxiliary task of that loop, so its refusal is the earliest observable proof
-    that the handlers are installed.
+    before its first claim, and the event ``signal_after`` names. The default
+    second wait is the heartbeat outage the loop's first beat writes, which is
+    what makes the signal land on a process that owns its handlers: ``boot.ready``
+    is written just before the composition root enters ``WorkerLifecycle.run``,
+    which installs them, so a signal sent the instant the ready record arrives
+    would reach the process before the handler exists and kill it with
+    ``SIGTERM``'s default disposition. The beat is posted from an auxiliary task
+    of that loop, so its refusal is the earliest observable proof that the
+    handlers are installed.
 
-    A child that exits before its ready line is not signalled: its exit code is
-    read as it stands, which is what makes "the boot died on a valid environment"
-    a measured fact instead of a timeout.
+    ``signal_after`` is acted on by the stream reader, not by this function: the
+    reader thread is the first observer of a record, so it sends the one
+    ``SIGTERM`` before the record is even buffered. A spec that pins the window
+    itself therefore passes ``signal_after=BOOT_READY_EVENT`` and gets the
+    tightest signal the harness can send — the one that follows the ready line
+    with no wait at all. ``share_cpu`` completes that ordering: the child starts
+    in the idle scheduling class on this process's CPU, so the reader runs the
+    moment the record's write lands instead of racing a child that may install
+    its handlers first (see ``e2e.worker_process.shared_cpu``).
+
+    A run that never logs the ready line, or never logs ``signal_after``, fails
+    here and names the missing record together with both streams: the child is not
+    signalled, so "the boot died on a valid environment" stays a measured fact
+    instead of costing two deadlines before a later assertion fires.
 
     Args:
         repo_root: The checkout the child runs from.
         environment: The complete environment for the child.
-        deadline_seconds: The budget for the ready line, and for the first beat.
+        signal_after: The event whose record sends ``SIGTERM``.
+        share_cpu: Whether the child is scheduled to yield to this process.
+        deadline_seconds: The budget for the ready line, and for ``signal_after``.
         shutdown_deadline_seconds: The budget the drain is given after the signal.
 
     Returns:
         The exit code, the decoded records and the two captured streams.
 
     """
-    process = WorkerProcess(repo_root=repo_root, environment=environment)
+    process = WorkerProcess(repo_root=repo_root, environment=environment, signal_on=signal_after)
     process.start()
     try:
-        process.wait_for_record(
-            lambda record: record.get("event") == BOOT_READY_EVENT,
-            deadline_seconds=deadline_seconds,
-        )
-        process.wait_for_record(
-            lambda record: record.get("event") == HEARTBEAT_OUTAGE_EVENT,
-            deadline_seconds=deadline_seconds,
-        )
-        exit_code = process.terminate(deadline_seconds=shutdown_deadline_seconds)
+        with contextlib.ExitStack() as side:
+            if share_cpu:
+                side.enter_context(shared_cpu(process))
+            ready = process.wait_for_record(
+                lambda record: record.get("event") == BOOT_READY_EVENT,
+                deadline_seconds=deadline_seconds,
+            )
+            assert ready is not None, (
+                f"the boot must log {BOOT_READY_EVENT} within {deadline_seconds}s; "
+                f"STDOUT:\n{process.stdout_text}\nSTDERR:\n{process.stderr_text}"
+            )
+            armed = process.wait_for_record(
+                lambda record: record.get("event") == signal_after,
+                deadline_seconds=deadline_seconds,
+            )
+            assert armed is not None, (
+                f"the boot must log {signal_after} within {deadline_seconds}s of "
+                f"{BOOT_READY_EVENT}; STDOUT:\n{process.stdout_text}\n"
+                f"STDERR:\n{process.stderr_text}"
+            )
+            exit_code = process.terminate(deadline_seconds=shutdown_deadline_seconds)
     finally:
         process.stop()
     return BootedRun(
