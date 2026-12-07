@@ -36,6 +36,16 @@ this module pins the same promise for the flush leg — at the ``Logger`` bounda
 on the return only, so a guard in either place satisfies it — and pins that
 ``KeyboardInterrupt`` and ``SystemExit`` still propagate, so a bare
 ``except BaseException`` is not a fix.
+
+F1d follow-up (OP-168, finding of the ``t_6eadb5d2`` review of PR #336): the guard
+covers a closed pipe (``BrokenPipeError``) and a closed stream (``ValueError``), and
+one shape of a closed stdout is neither. A process that starts with fd 1 already
+closed gets ``sys.stdout = None`` from CPython, so ``sys.stdout.write`` and
+``sys.stdout.flush`` raise ``AttributeError`` — measured here as
+``python3 probe.py 1>&-`` on this repo's CPython 3.12 — which the
+``(OSError, ValueError)`` guard does not catch. ``TestANoneStdoutNeverFailsTheCaller``
+pins that shape at the same ``Logger`` boundary, on both legs, without naming where
+the guard belongs.
 """
 
 from __future__ import annotations
@@ -798,4 +808,123 @@ class TestAClosedStdoutNeverFailsAFlushCaller:
         assert stream.writes == [], (
             "stdout is written eagerly by emit, so a bare flush must not add a line "
             f"of its own; got {stream.writes!r}"
+        )
+
+
+class TestANoneStdoutNeverFailsTheCaller:
+    """F1d — a stdout the interpreter installed as None is a dropped line as well.
+
+    A process that starts with fd 1 already closed gets ``sys.stdout = None``, so
+    the dead stream is not an exception from a write or a flush: it is a missing
+    object, and the attribute lookup itself raises ``AttributeError``. These specs
+    stand at the ``Logger`` boundary and assert the return and the raise only, so a
+    guard inside ``StdoutSink`` and a guard inside ``Logger`` both satisfy them,
+    and no spec here chooses one.
+    """
+
+    def test_log_returns_none_and_raises_nothing_when_stdout_is_none(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One warn line against a None stdout must return None, not raise.
+
+        Args:
+            monkeypatch: The fixture that replaces ``sys.stdout`` for this test.
+
+        """
+        logger = _stdout_logger()
+        monkeypatch.setattr(sys, "stdout", None)
+
+        returned = logger.log("warn", PROBE_EVENT, role=ROLE_VALUE)
+
+        assert returned is None, (
+            "a stdout the interpreter installed as None is a dropped line, so the "
+            f"port must still return None to its caller (conventions §6.1); got {returned!r}"
+        )
+
+    def test_flush_returns_none_and_raises_nothing_when_stdout_is_none(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One flush against a None stdout must return None, not raise.
+
+        Args:
+            monkeypatch: The fixture that replaces ``sys.stdout`` for this test.
+
+        """
+        logger = _stdout_logger()
+        monkeypatch.setattr(sys, "stdout", None)
+
+        returned = logger.flush()
+
+        assert returned is None, (
+            "a stdout the interpreter installed as None is a dropped flush, so the "
+            f"port must still return None to its caller (conventions §6.1); got {returned!r}"
+        )
+
+    def test_a_none_stdout_does_not_latch_the_sink_off(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A line dropped while stdout is None must not stop the next captured line.
+
+        Args:
+            monkeypatch: The fixture that replaces ``sys.stdout`` for this test.
+
+        """
+        logger = _stdout_logger()
+        monkeypatch.setattr(sys, "stdout", None)
+        logger.log("warn", PROBE_EVENT, role="dropped")
+        restored = _RecordingStdout()
+        monkeypatch.setattr(sys, "stdout", restored)
+
+        logger.info(PROBE_EVENT, role="after")
+
+        lines = _json_lines("".join(restored.writes))
+        assert [line["role"] for line in lines] == ["after"], (
+            "a dead stdout never latches the sink off: the next line that can be "
+            f"written still is (conventions §6.1); got {restored.writes!r}"
+        )
+
+    @pytest.mark.parametrize("build", _INTERRUPTS, ids=INTERRUPT_IDS)
+    def test_log_lets_keyboard_interrupt_and_system_exit_propagate(
+        self, monkeypatch: pytest.MonkeyPatch, build: Callable[[], BaseException]
+    ) -> None:
+        """A Ctrl-C or a process exit is the process's signal, so log re-raises it.
+
+        Args:
+            monkeypatch: The fixture that replaces ``sys.stdout`` for this test.
+            build: The factory of the process-level error this row drives.
+
+        """
+        logger = _stdout_logger()
+        error = build()
+        monkeypatch.setattr(sys, "stdout", _BrokenPipeStdout(error))
+
+        with pytest.raises(type(error)) as raised:
+            logger.log("warn", PROBE_EVENT, role=ROLE_VALUE)
+
+        assert raised.value is error, (
+            "a guard on the emit leg must catch only the dead-stream failures, so "
+            f"the process-level error propagates unchanged; got {raised.value!r}"
+        )
+
+    @pytest.mark.parametrize("build", _INTERRUPTS, ids=INTERRUPT_IDS)
+    def test_flush_lets_keyboard_interrupt_and_system_exit_propagate(
+        self, monkeypatch: pytest.MonkeyPatch, build: Callable[[], BaseException]
+    ) -> None:
+        """A Ctrl-C or a process exit is the process's signal, so flush re-raises it.
+
+        Args:
+            monkeypatch: The fixture that replaces ``sys.stdout`` for this test.
+            build: The factory of the process-level error this row drives.
+
+        """
+        logger = _stdout_logger()
+        error = build()
+        monkeypatch.setattr(sys, "stdout", _InterruptingStdout(error))
+
+        with pytest.raises(type(error)) as raised:
+            logger.flush()
+
+        assert raised.value is error, (
+            "a guard on the flush leg must catch only the dead-stream failures, so "
+            f"the process-level error propagates unchanged; got {raised.value!r}"
         )
