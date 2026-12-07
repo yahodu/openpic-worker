@@ -28,9 +28,10 @@ promise at the ``Logger`` boundary — never at the guard's location — so a gu
 ``StdoutSink.emit`` and a guard inside ``Logger.log`` satisfy it equally.
 
 F1c follow-up (OP-168, finding of the ``t_7e4100a1`` review of PR #333): that guard
-covers ``StdoutSink.emit`` only, and its sibling ``StdoutSink.flush`` still calls
-``sys.stdout.flush()`` with no guard of its own, so a closed stdout raises
-``ValueError`` (or ``BrokenPipeError``) out of ``Logger.flush``. The last class of
+covers ``StdoutSink.emit`` only, and its sibling ``StdoutSink.flush`` also called
+``sys.stdout.flush()`` with no guard of its own at the time of that finding, so a
+closed stdout raised ``ValueError`` (or ``BrokenPipeError``) out of ``Logger.flush``;
+PR #336 guarded the flush leg in the same lane. The last class of
 this module pins the same promise for the flush leg — at the ``Logger`` boundary and
 on the return only, so a guard in either place satisfies it — and pins that
 ``KeyboardInterrupt`` and ``SystemExit`` still propagate, so a bare
