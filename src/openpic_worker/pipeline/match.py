@@ -24,7 +24,7 @@ fall into the gap.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, cast
 
@@ -32,6 +32,7 @@ from openpic_worker.contracts.envelope import QueueKind
 from openpic_worker.contracts.errors import ErrorCode
 from openpic_worker.contracts.face_match import FaceMatchDoc, MatchConfidence
 from openpic_worker.contracts.work_items import ProfileStatus
+from openpic_worker.pipeline.item_scope import item_logger
 from openpic_worker.repositories.base import _object_id
 from openpic_worker.repositories.face_matches import upsert_matches
 from openpic_worker.repositories.image_faces import search_decisions
@@ -216,6 +217,7 @@ async def run_match(
             failure carries the retryable ``vector_search_failed`` code.
 
     """
+    wiring = replace(wiring, logger=item_logger(wiring.logger, envelope))
     run_started_at = wiring.clock.now()
     if not selfie.is_active or profile.active_selfie_id != selfie.id:
         return MatchOutcome((), 0, True, EPOCH, run_started_at)

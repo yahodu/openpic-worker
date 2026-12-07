@@ -22,10 +22,11 @@ line naming the reason.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from openpic_worker.contracts.work_items import ProfileStatus
+from openpic_worker.pipeline.item_scope import item_logger
 from openpic_worker.pipeline.match import run_match
 
 if TYPE_CHECKING:
@@ -70,6 +71,7 @@ async def run_match_incremental_item(
         The run's outcome, or ``None`` when the profile was skipped as if absent.
 
     """
+    wiring = replace(wiring, logger=item_logger(wiring.logger, envelope))
     resolved = await _resolved(envelope, wiring=wiring)
     if isinstance(resolved, str):
         wiring.logger.debug(
