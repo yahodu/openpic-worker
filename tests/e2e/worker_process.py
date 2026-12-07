@@ -15,6 +15,11 @@ The helper owns four facts and no assertions:
   wait ends the moment the condition holds or the deadline passes;
 - the signal path, so ``SIGTERM`` reaches the real handler the worker installs.
 
+A spec may name the record its signal waits for: the reader thread then sends the
+one ``SIGTERM`` the instant that record is seen, before the record is buffered,
+because that thread is the first observer in the process. :func:`shared_cpu`
+completes the ordering for a spec that must act inside a microsecond window.
+
 Waiting on a condition uses a ``threading.Condition``, which the harness's AST guard
 allows because it is not a synchronisation *delay*: the reader thread wakes the
 waiter as soon as a line arrives.
@@ -22,7 +27,9 @@ waiter as soon as a line arrives.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -32,14 +39,17 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Generator, Mapping
     from pathlib import Path
     from typing import TextIO
 
-__all__ = ["DRAINED_LINE", "WorkerProcess", "decoded_records"]
+__all__ = ["DRAINED_LINE", "WorkerProcess", "decoded_records", "shared_cpu"]
 
 #: The event the shutdown path emits once, when the drain finished (conventions §6.4).
 DRAINED_LINE = "worker.shutdown_drained"
+
+#: The CPU the observer and the child share inside :func:`shared_cpu`.
+OBSERVER_CPU = 0
 
 #: How long one poll of the condition waits before re-reading the buffer.
 _POLL_SECONDS = 0.05
@@ -52,8 +62,12 @@ class WorkerProcess:
     repo_root: Path
     environment: Mapping[str, str]
     name: str = "worker"
+    #: The event whose record sends the one ``SIGTERM``, from the reader thread
+    #: that sees it first; ``None`` leaves the signal to :meth:`terminate`.
+    signal_on: str | None = None
     _process: subprocess.Popen[str] | None = field(default=None, repr=False)
     _condition: threading.Condition = field(default_factory=threading.Condition, repr=False)
+    _signalled: threading.Event = field(default_factory=threading.Event, repr=False)
     _stdout: list[str] = field(default_factory=list, repr=False)
     _stderr: list[str] = field(default_factory=list, repr=False)
     _readers: list[threading.Thread] = field(default_factory=list, repr=False)
@@ -75,6 +89,7 @@ class WorkerProcess:
             threading.Thread(
                 target=self._read,
                 args=(self._process.stdout, self._stdout),
+                kwargs={"watch": self.signal_on},
                 daemon=True,
                 name=f"{self.name}-stdout",
             ),
@@ -88,23 +103,61 @@ class WorkerProcess:
         for reader in self._readers:
             reader.start()
 
-    def _read(self, stream: TextIO, target: list[str]) -> None:
+    def _read(self, stream: TextIO, target: list[str], *, watch: str | None = None) -> None:
         """Copy one stream's lines into a list, waking every waiter per line.
+
+        When ``watch`` names an event, the line that carries it is signalled on
+        before it is buffered: this thread is the first observer of the record,
+        so this is the earliest point at which a spec can act on it. The signal
+        is sent once, whatever else the stream carries afterwards.
 
         Args:
             stream: The child's pipe, read line by line until it closes.
             target: The list the lines are appended to.
+            watch: The event whose record sends ``SIGTERM``, or ``None``.
 
         """
         while True:
             line = stream.readline()
             if not line:
                 break
+            if watch is not None and self._carries(line, watch):
+                self._signal()
             with self._condition:
                 target.append(line)
                 self._condition.notify_all()
         with self._condition:
             self._condition.notify_all()
+
+    @staticmethod
+    def _carries(line: str, event: str) -> bool:
+        """Return whether one raw stdout line is the record that names an event.
+
+        The event name is matched as a JSON string value in the raw line, so the
+        check costs a substring scan and nothing else: the reader that sees the
+        line first is the only observer able to act inside the window some specs
+        measure, and a JSON decode there would spend a third of that window. The
+        stream is one JSON object per line (conventions §6.1), so a quoted event
+        name is the event field of such a record.
+
+        Args:
+            line: One raw stdout line.
+            event: The dotted event name to match.
+
+        Returns:
+            ``True`` when the line carries the event name as a quoted string.
+
+        """
+        return f'"{event}"' in line
+
+    def _signal(self) -> None:
+        """Send the one ``SIGTERM`` this process gets, if it still runs."""
+        if self._signalled.is_set():
+            return
+        self._signalled.set()
+        assert self._process is not None
+        with contextlib.suppress(ProcessLookupError):
+            self._process.send_signal(signal.SIGTERM)
 
     @property
     def lines(self) -> tuple[str, ...]:
@@ -205,8 +258,12 @@ class WorkerProcess:
     def terminate(self, *, deadline_seconds: float) -> int | None:
         """Send ``SIGTERM`` once and wait, bounded, for the exit code.
 
-        A child that is already gone is not signalled: its exit code is read as it
-        stands, which is what makes "it exited before the signal" a measured fact.
+        The signal is sent at most once per child, whichever path sends it: a
+        second ``SIGTERM`` is the crash-only forced exit of conventions §7, not a
+        retry, so a watcher that already signalled leaves the wait to this call
+        and nothing more. A child that is already gone is not signalled: its exit
+        code is read as it stands, which is what makes "it exited before the
+        signal" a measured fact.
 
         Args:
             deadline_seconds: The wall-clock budget the drain is given.
@@ -216,14 +273,18 @@ class WorkerProcess:
 
         """
         assert self._process is not None
-        if self._process.poll() is None:
-            self._process.send_signal(signal.SIGTERM)
+        self._signal()
         code = self.wait_for_exit(deadline_seconds=deadline_seconds)
         if code is None:
             self._process.kill()
             code = self._process.wait()
         self._join_readers()
         return code
+
+    @property
+    def pid(self) -> int | None:
+        """Return the child's process id, or ``None`` before it was started."""
+        return None if self._process is None else self._process.pid
 
     def kill(self) -> int | None:
         """Kill the child outright, as an abrupt host stop would.
@@ -297,3 +358,39 @@ def decoded_records(lines: tuple[str, ...]) -> tuple[Mapping[str, object], ...]:
         if record is not None:
             records.append(record)
     return tuple(records)
+
+
+@contextlib.contextmanager
+def shared_cpu(process: WorkerProcess) -> Generator[None]:
+    """Share one CPU with a started child and put the child in the idle class.
+
+    A spec that must act inside a microsecond window — a record written just
+    before the worker installs the handlers it honours — needs the reader that
+    observes the record to run before the child can execute its next statement.
+    Sharing one CPU and starting the child in the idle scheduling class gives
+    exactly that ordering: the woken reader outranks an idle-class task, so the
+    reader acts as soon as the record's write lands, where two normal tasks on two
+    CPUs would race. The contract under test does not change: the same record is
+    observed and the same signal is sent.
+
+    The child's class and affinity disappear with the child; this process's
+    affinity is put back however the block exits.
+
+    Args:
+        process: The child, already started, to schedule beside this process.
+
+    Yields:
+        Nothing; the ordering holds for the duration of the block.
+
+    """
+    original = os.sched_getaffinity(0)
+    try:
+        os.sched_setaffinity(0, {OBSERVER_CPU})
+        pid = process.pid
+        if pid is not None and process.alive:
+            with contextlib.suppress(ProcessLookupError):
+                os.sched_setaffinity(pid, {OBSERVER_CPU})
+                os.sched_setscheduler(pid, os.SCHED_IDLE, os.sched_param(0))
+        yield
+    finally:
+        os.sched_setaffinity(0, original)
