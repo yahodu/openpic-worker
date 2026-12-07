@@ -162,14 +162,15 @@ def claim_environment(
         pause_requested=False,
     )
     sink = MemorySink()
+    # Boot-shaped on purpose (ADR-0029): the process logger carries no item scope;
+    # the claim's own lines are bound from the envelope it is handed, and the
+    # tenant-scoped handle binds the tenant its mismatch line names.
     logger = Logger(
         sink,
         "debug",
         {
             "traceId": TRACE_ID,
             "workerId": WORKER_ID,
-            "tenantId": documents.TENANT_ID,
-            "eventId": documents.EVENT_ID,
         },
     )
     clock = FixedInstantClock(instant)

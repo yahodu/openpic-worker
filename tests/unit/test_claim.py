@@ -51,6 +51,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from bson import ObjectId
+from factories import build_queue_envelope
 from factories.mongo import build_processing
 from fixtures.claim_builders import (
     INSTANT,
@@ -59,21 +60,27 @@ from fixtures.claim_builders import (
     OTHER_SPACE_KEY,
     OTHER_TENANT_ID,
     OTHER_WORKER_ID,
+    SPACE_KEY,
     WORKER_ID,
     ClaimEnvironment,
     claim_environment,
     collection_for,
+    item_id_for,
     seed_document,
 )
 from fixtures.log_records import logged_text, records_for
 from openpic_worker.contracts.envelope import QueueKind, queue_key_for
 from openpic_worker.contracts.work_items import EventImageDoc, ProcessingStatus, SelfieDoc
+from openpic_worker.logging.port import Logger
 from openpic_worker.pipeline.claim import claim_item
+from openpic_worker.repositories.base import tenant_repo
+from openpic_worker.repositories.event_images import EventImagesRepository
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from fakes.mongo import RecordedCall
+    from openpic_worker.contracts.envelope import QueueEnvelope
 
 pytestmark = pytest.mark.unit
 
@@ -723,3 +730,169 @@ def _claim_predicate_owners(root: Path) -> dict[str, tuple[str, ...]]:
             if _dict_key_strings(node) >= _CLAIM_PREDICATE_KEYS:
                 owners.setdefault(path.relative_to(root).as_posix(), []).append(node.name)
     return {name: tuple(functions) for name, functions in owners.items()}
+
+
+#: The scope the envelope under test names. Every value differs from the one the
+#: fixture hard-codes, so a line that copies the caller's context cannot pass.
+SCOPED_TENANT_ID = "64b7f0c2a1d3e4f5a6b7c8dd"
+SCOPED_EVENT_ID = "64b7f0c2a1d3e4f5a6b7c8de"
+SCOPED_TRACE_ID = "trace-from-the-envelope"
+
+#: The boot context: a process logger carries the two process fields and no item
+#: scope at all (ADR-0029).
+BOOT_TRACE_ID = "trace-at-boot"
+
+
+def _scoped_claim(
+    environment: ClaimEnvironment,
+) -> tuple[QueueEnvelope, Logger, EventImagesRepository]:
+    """Build the boot logger, the scoped envelope and the scoped repository.
+
+    Args:
+        environment: The item under test, whose fake database is shared.
+
+    Returns:
+        The envelope the claim is driven with, the boot-shaped process logger and
+        the repository that envelope's kind reads.
+
+    """
+    logger = Logger(
+        environment.sink,
+        "debug",
+        {"traceId": BOOT_TRACE_ID, "workerId": WORKER_ID},
+    )
+    handle = tenant_repo(
+        SCOPED_TENANT_ID,
+        environment.database,
+        clock=environment.clock,
+        logger=logger,
+    )
+    envelope = build_queue_envelope(
+        kind=QueueKind.event_image,
+        id=item_id_for(QueueKind.event_image),
+        tenant_id=SCOPED_TENANT_ID,
+        event_id=SCOPED_EVENT_ID,
+        space_key=SPACE_KEY,
+        trace_id=SCOPED_TRACE_ID,
+        attempt=0,
+    )
+    return envelope, logger, EventImagesRepository(handle)
+
+
+def _seed_scoped(environment: ClaimEnvironment, **overrides: object) -> None:
+    """Seed the one row under the scoped tenant and event.
+
+    Args:
+        environment: The item under test.
+        **overrides: Fields to replace, as the driver stores them.
+
+    """
+    seed_document(
+        environment,
+        tenantId=SCOPED_TENANT_ID,
+        eventId=ObjectId(SCOPED_EVENT_ID),
+        **overrides,
+    )
+
+
+class TestTheClaimLinesNameTheEnvelope:
+    """P2 (ADR-0029) — both claim lines name the envelope under a boot logger.
+
+    The composition root hands the claim the process logger, and the process
+    logger carries no item scope, so a lost claim must still be a quiet ``debug``
+    skip and a won claim must still be one ``info`` line that names its envelope.
+    """
+
+    async def test_a_lost_claim_names_the_envelope_at_debug(
+        self, environment: ClaimEnvironment
+    ) -> None:
+        """A live lease is a silent skip, and its one line names the envelope.
+
+        Args:
+            environment: The item under test.
+
+        """
+        _seed_scoped(
+            environment,
+            processing=build_processing(
+                status="processing",
+                attempts=1,
+                workerId=OTHER_WORKER_ID,
+                startedAt=INSTANT - LEASE_WINDOW,
+                leaseExpiresAt=INSTANT + LEASE_WINDOW,
+            ),
+        )
+        envelope, logger, repository = _scoped_claim(environment)
+
+        claimed = await claim_item(
+            repository,
+            envelope,
+            config=environment.config,
+            worker_id=WORKER_ID,
+            logger=logger,
+        )
+
+        assert claimed is None, "a live lease must answer None, never raise"
+        assert len(environment.sink.records) == 1, (
+            "a lost claim is one line and no second read, got "
+            f"{[record.event for record in environment.sink.records]}"
+        )
+        line = environment.sink.records[0]
+        assert line.level == "debug", (
+            f"a lost claim is a scheduler decision, not a warn; got {line.level!r}"
+        )
+        assert line.event == "pipeline.item.skipped"
+        assert line.kind == "event_image"
+        assert line.item_id == envelope.id
+        assert (line.model_extra or {}).get("reason") == "live_lease"
+        assert line.tenant_id == envelope.tenant_id, (
+            "the line names the envelope's tenant; got "
+            f"{line.tenant_id!r} for {envelope.tenant_id!r}"
+        )
+        assert line.event_id == envelope.event_id, (
+            f"the line names the envelope's event; got {line.event_id!r} for {envelope.event_id!r}"
+        )
+        assert line.trace_id == envelope.trace_id, (
+            "the line names the envelope's trace, not the process logger's; got "
+            f"{line.trace_id!r} for {envelope.trace_id!r}"
+        )
+        assert (line.tenant_id, line.event_id) == (SCOPED_TENANT_ID, SCOPED_EVENT_ID)
+
+    async def test_a_won_claim_names_the_envelope_at_info(
+        self, environment: ClaimEnvironment
+    ) -> None:
+        """The claimed line carries the row's attempt and the envelope's scope.
+
+        Args:
+            environment: The item under test.
+
+        """
+        _seed_scoped(environment)
+        envelope, logger, repository = _scoped_claim(environment)
+
+        claimed = await claim_item(
+            repository,
+            envelope,
+            config=environment.config,
+            worker_id=WORKER_ID,
+            logger=logger,
+        )
+
+        assert claimed is not None, "the row is queued and unleased, so the claim wins it"
+        claimed_lines = records_for(environment.sink, "pipeline.item.claimed")
+        assert len(claimed_lines) == 1, (
+            f"one info line per won claim, got {len(claimed_lines)}: "
+            f"{[record.event for record in environment.sink.records]}"
+        )
+        line = claimed_lines[0]
+        assert line.level == "info"
+        assert line.kind == "event_image"
+        assert line.item_id == claimed.id
+        assert line.attempt == claimed.processing.attempts
+        assert line.attempt == 1, "the attempt is the claimed row's, never the envelope's"
+        assert line.queue_key == queue_key_for(envelope.priority)
+        assert line.tenant_id == envelope.tenant_id
+        assert line.event_id == envelope.event_id
+        assert line.trace_id == envelope.trace_id
+        assert (line.tenant_id, line.event_id) == (SCOPED_TENANT_ID, SCOPED_EVENT_ID)
+        assert records_for(environment.sink, "pipeline.item.skipped") == []

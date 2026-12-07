@@ -741,8 +741,7 @@ def selfie_harness(
     batchers: list[ReportBatcher] = []
     wirings: list[SelfieArmWiring] = []
     for case in seeded:
-        bound = process_logger.bind(tenantId=case.tenant_id, eventId=case.event_id)
-        handle = tenant_repo(case.tenant_id, store, clock=handle_clock, logger=bound)
+        handle = tenant_repo(case.tenant_id, store, clock=handle_clock, logger=process_logger)
         selfies = SelfiesRepository(handle)
         media_assets = MediaAssetsRepository(handle)
         profiles = ProfilesRepository(handle)
@@ -817,14 +816,14 @@ def selfie_harness(
                     clock=clock,
                     rng=seeded_random(RETRY_SEED),
                     settings=settings,
-                    logger=bound,
+                    logger=process_logger,
                 ),
                 reports=batcher,
                 channel=channel,
                 clock=clock,
                 rng=seeded_random(RETRY_SEED),
                 settings=settings,
-                logger=bound,
+                logger=process_logger,
                 worker_id=WORKER_ID,
             )
         )
