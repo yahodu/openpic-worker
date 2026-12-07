@@ -38,9 +38,11 @@ does not create. **Boot preconditions**, in the order the boot reads them:
    `worker.boot.failed` (`docs/Notification and Database Design.md` §17.2).
 3. **The model artifacts in `MODEL_CACHE_DIR`, and a readable watermark asset at
    `WATERMARK_ASSET_PATH`.** The cache is a mount, not a seed: this image has no
-   downloader, so a cold cache is a fatal `inference.model_load_failed` at boot
-   and not a slow first item (ADR-0016). `WATERMARK_ASSET_PATH` is required
-   whenever `WATERMARK_MODE` is `event`, which is the default.
+   downloader, so with the `onnxruntime` backend (the default) a cold cache is a
+   fatal `inference.model_load_failed` at boot and not a slow first item
+   (ADR-0016). Only `INFERENCE_BACKEND=fake` loads without artifacts, which is
+   how CI and the journey run. `WATERMARK_ASSET_PATH` is required whenever
+   `WATERMARK_MODE` is `event`, which is the default.
 
 `tests/e2e/seeding.py` is the worked example: it writes the singleton, the four
 `faceModels` rows and the objects the journey reads, so the shape of each
@@ -190,7 +192,7 @@ renamed event is a compile-time-looking wire break, not a silent blind spot.
 | the container exits 2 with `inference.model_load_failed` | the registry or the cache is incomplete, not a bad environment value: check that the active space has one active `faceModels` row per required role and that `MODEL_CACHE_DIR` holds the artifacts (§1). The line names the missing roles |
 | no work at all, queue non-empty | check `worker.heartbeat.failed` (the control plane is unreachable) and `worker.heartbeat.depth_unknown` (the queue depth cannot be read) before touching the worker |
 | items claim and never finish | look for `runtime.retry.exhausted` and `pipeline.item.failed`; a single item that repeats is a poison payload, a whole batch is a backing service |
-| the model cache is empty after a restart | not expected at runtime: `start_engine` loads the model set before the first claim, so an empty `MODEL_CACHE_DIR` is a fatal `inference.model_load_failed` at boot (`_NoModelSource`, ADR-0016). Provision the artifacts before starting (§1) |
+| the model cache is empty after a restart | not expected at runtime: `start_engine` loads the model set before the first claim, so with the `onnxruntime` backend an empty `MODEL_CACHE_DIR` is a fatal `inference.model_load_failed` at boot (`_NoModelSource`, ADR-0016). Provision the artifacts before starting (§1) |
 | a promotion is half-done | stop claiming with `pauseRequested`, then run the index and space commands below; both are read-only |
 
 The one-off admin commands, none of which run at boot (§7):
