@@ -1832,9 +1832,10 @@ class BrokenSink:
     """A sink whose every ``emit`` raises, like a process whose own stdout is closed.
 
     Conventions §6.1 promises that a sink never raises into its caller, and
-    ``tests/conformance/test_log_sink.py`` pins that promise, but ``StdoutSink.emit``
-    writes and flushes the process's stdout with no guard, so a container whose stdout
-    is closed breaks the promise in practice. The release path must stay safe anyway,
+    ``tests/conformance/test_log_sink.py`` pins that promise, but ``StdoutSink`` guards
+    only its own write and flush (PR #333, and the flush leg in the same lane, PR #336),
+    so the double models a sink that still breaks the promise — any adapter, a future
+    sink, or a shape that guard does not cover. The release path must stay safe anyway,
     because ADR-0025's Decision says a failed close neither stops the remaining releases
     nor fails ``load``; this double is that broken promise, handed to the engine as the
     sink of a real ``Logger``.
@@ -1897,10 +1898,12 @@ class TestTheReleaseWarnNeverFailsTheLoad:
 
     Conventions §6.1 says a sink never raises into its caller, and
     ``tests/conformance/test_log_sink.py`` pins that a sink "may never fail it", but
-    ``StdoutSink.emit`` writes and flushes stdout with no guard. That promise is the
-    sink's, not the engine's: the release path must be safe regardless, so these specs
-    hand the engine a sink that breaks it. The control spec keeps the record itself
-    alive, so a fix cannot satisfy the two failure arms by silencing the warn.
+    ``StdoutSink`` guards only its own two legs (PR #333, and the flush leg in the same
+    lane, PR #336), and an adapter, a future sink or a shape that guard does not cover
+    can still break the promise. That promise is the sink's, not the engine's: the
+    release path must be safe regardless, so these specs hand the engine a sink that
+    breaks it. The control spec keeps the record itself alive, so a fix cannot satisfy
+    the two failure arms by silencing the warn.
     """
 
     async def test_a_raising_sink_does_not_fail_the_load(self, tmp_path: Path) -> None:
