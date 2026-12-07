@@ -116,6 +116,7 @@ class Scenario:
         max_attempts: int = MAX_ATTEMPTS,
         jitter_ms: int = RETRY_JITTER_MS,
         two_stage: bool = False,
+        queue: SchedulerQueue | None = None,
     ) -> None:
         """Build the broker, the seams and the scheduler under test.
 
@@ -128,6 +129,8 @@ class Scenario:
             max_attempts: The attempt ceiling the live configuration carries.
             jitter_ms: ``RETRY_JITTER_MS``: the jitter the back-off draws.
             two_stage: Whether the handler runs a gated download and a gated inference.
+            queue: The broker double; the recording double when omitted, and a
+                redelivering one for a spec that measures a retry boundary.
 
         """
         self.settings = load_settings(
@@ -141,7 +144,7 @@ class Scenario:
                 "RETRY_JITTER_MS": str(jitter_ms),
             }
         )
-        self.queue = SchedulerQueue()
+        self.queue = SchedulerQueue() if queue is None else queue
         self.sink = MemorySink()
         self.logger = Logger(self.sink, "trace", {"traceId": TRACE_ID, "workerId": WORKER_ID})
         self.clock = YieldingClock(FIXED_INSTANT)
