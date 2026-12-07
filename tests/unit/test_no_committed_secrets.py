@@ -339,6 +339,10 @@ def _scan_text(source: str, text: str) -> list[SecretFinding]:
 def _scanned_files(root: Path) -> list[Path]:
     """Return the text files the tree scan reads.
 
+    The walk prunes a skipped directory before descending into it: the virtual
+    environment holds thousands of installed files, and traversing it would cost
+    more than the scan itself.
+
     Args:
         root: The checkout to walk.
 
@@ -348,16 +352,19 @@ def _scanned_files(root: Path) -> list[Path]:
 
     """
     candidates: list[Path] = []
-    for path in sorted(root.rglob("*")):
-        if not path.is_file():
-            continue
-        relative = path.relative_to(root)
-        if any(part in SKIPPED_DIRECTORIES for part in relative.parts):
-            continue
-        if path.name in SKIPPED_FILES or path.suffix.lower() in SKIPPED_SUFFIXES:
-            continue
-        candidates.append(path)
-    return candidates
+    pending = [root]
+    while pending:
+        for path in sorted(pending.pop().iterdir()):
+            if path.is_symlink():
+                continue
+            if path.is_dir():
+                if path.name not in SKIPPED_DIRECTORIES:
+                    pending.append(path)
+                continue
+            if path.name in SKIPPED_FILES or path.suffix.lower() in SKIPPED_SUFFIXES:
+                continue
+            candidates.append(path)
+    return sorted(candidates)
 
 
 def _scan_tree(root: Path) -> list[SecretFinding]:
