@@ -248,12 +248,15 @@ jobs:
   # is initiated` step, because the journey needs the same real replica set,
   # queue and store.
   #
-  # `timeout-minutes: 25` bounds one hang, not the summed worst case: a single
-  # quality-gate command burning its 900 s subprocess timeout still leaves the
-  # other four gates and the journey layer room inside 1500 s, so that failure
-  # is a failing spec. Five 900 s gate timeouts (4500 s), or nine journey specs
-  # each burning their three deadlines (120 + 30 + 45 s = 1755 s), do not fit —
-  # more than one hang ends as a GitHub cancellation, not a failing spec.
+  # `timeout-minutes: 25` bounds one hang while the rest stays healthy. Measured
+  # on the merged tree: the five gate commands together take 134 s, the journey
+  # layer 11 s and setup ≈8 s. One gate command burning its 900 s subprocess
+  # timeout puts the gate step at ≈1030 s and the job at ≈1056 s < 1500 s, so
+  # that failure is a failing spec. Five 900 s gate timeouts (4500 s), or that
+  # one hang on top of the journey layer's own worst case — one module-scoped
+  # journey 195 s, E5's two processes 2 × 165 s, E8's two runs 2 × 195 s = 915 s
+  # — do not fit: the 1500 s bound ends as a GitHub cancellation, not a failing
+  # spec.
   e2e:
     name: E2E (compose stack)
     needs: project

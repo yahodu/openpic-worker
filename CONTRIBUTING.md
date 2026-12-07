@@ -204,10 +204,8 @@ A pull request is mergeable only when all of these hold:
 
 1. Branch name and PR title match the patterns in section 4.
 2. Every gating name in conventions §10.1 **G3** is `SUCCESS` on the **head
-   commit** — lint & format, type check, tests, integration (compose stack),
-   runtime dependency audit, secret scan, CodeQL, dependency review, and the
-   `PR Checks` names. G3 is the authoritative list; the names are not restated
-   here, so this item cannot drift from it.
+   commit**. G3 is the authoritative list; the names are not restated here, so
+   this item cannot drift from it.
 3. The PR body carries the RED and GREEN evidence and every DoD box is honest.
 4. Review has approved the change.
 5. The merge gate (conventions §10.1, conditions **G1–G7**) printed PASS on the
