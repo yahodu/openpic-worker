@@ -63,16 +63,18 @@ SECRET_VARIABLES = (
     "COMPUTE_TOKEN",
 )
 
-#: The seven ordered steps, as the phrase that identifies each one in the
-#: runbook's numbered list.
+#: The seven ordered steps, as the pattern that identifies each one in the
+#: runbook's numbered list. Each pattern matches one step: `\bhold` does not
+#: match inside `thresholds`, and `second vector index` does not match the
+#: `vectorIndexName` field of step 1.
 SWAP_STEPS = (
     pytest.param("shadow", id="shadow-registry-row"),
-    pytest.param("index", id="second-vector-index"),
+    pytest.param("second vector index", id="second-vector-index"),
     pytest.param("backfill", id="backfill"),
     pytest.param("evaluat", id="evaluate"),
     pytest.param("activespacekey", id="flip-the-active-space-key"),
-    pytest.param("hold", id="hold"),
-    pytest.param("retire", id="retire-the-old-space"),
+    pytest.param(r"\bhold", id="hold"),
+    pytest.param(r"\bretir", id="retire-the-old-space"),
 )
 
 #: An ordered-list item: `1.`, `2.` … at the start of its line.
@@ -89,23 +91,35 @@ _EMPTY_CELLS = {"", "-", "—"}
 def _step_items(text: str) -> tuple[str, ...]:
     """Return the runbook's numbered steps, one string per item.
 
+    A step's text is its own line plus the indented lines that follow it — a
+    wrapped sentence or a fenced command — until the next heading. The runbook
+    may hold other numbered lists or wrapped prose in later sections, and none of
+    it belongs to a promotion step.
+
     Args:
         text: The model-swap runbook.
 
     Returns:
-        The body of every ordered-list item, including an indented continuation
-        line, in document order.
+        The body of every ordered-list item, in document order.
 
     """
     items: list[list[str]] = []
+    current: list[str] | None = None
 
     for line in text.splitlines():
-        found = _ORDERED_ITEM.match(line)
-        if found is not None:
-            items.append([found.group("body").strip()])
+        if line.lstrip().startswith("#"):
+            current = None
             continue
-        if items and line.startswith((" ", "\t")) and line.strip():
-            items[-1].append(line.strip())
+
+        found = _ORDERED_ITEM.match(line)
+
+        if found is not None:
+            current = [found.group("body").strip()]
+            items.append(current)
+            continue
+
+        if current is not None and line.startswith((" ", "\t")) and line.strip():
+            current.append(line.strip())
 
     return tuple(" ".join(item) for item in items)
 
@@ -149,26 +163,38 @@ def _normalised(value: str) -> str:
 class TestSwapProcedure:
     """D1 — the seven documented steps are present, in the documented order."""
 
-    @pytest.mark.parametrize("marker", SWAP_STEPS)
-    def test_the_procedure_carries_the_step(self, repo_root: Path, marker: str) -> None:
+    @pytest.mark.parametrize("pattern", SWAP_STEPS)
+    def test_the_procedure_carries_the_step(self, repo_root: Path, pattern: str) -> None:
         """A promotion with a missing step is a promotion that loses vectors."""
         text = read_document(repo_root, MODEL_SWAP_RUNBOOK)
         steps = " ".join(_step_items(text)).lower()
 
-        assert marker in steps, (
+        assert re.search(pattern.lower(), steps) is not None, (
             f"{MODEL_SWAP_RUNBOOK} must carry every step of the documented promotion as a "
-            f"numbered item; no item names `{marker}` (steps found: {_step_items(text)})"
+            f"numbered item; no item matches `{pattern}` (steps found: {_step_items(text)})"
         )
 
     def test_the_steps_appear_in_the_documented_order(self, repo_root: Path) -> None:
         """Shadow, index, backfill, evaluate, flip, hold, retire — in that order."""
         text = read_document(repo_root, MODEL_SWAP_RUNBOOK)
         items = [item.lower() for item in _step_items(text)]
+        markers = (
+            "shadow",
+            "second vector index",
+            "backfill",
+            "evaluat",
+            "activespacekey",
+            r"\bhold",
+            r"\bretir",
+        )
         positions: list[int] = []
         missing: list[str] = []
 
-        for marker in ("shadow", "index", "backfill", "evaluat", "activespacekey", "hold", "retir"):
-            position = next((index for index, item in enumerate(items) if marker in item), None)
+        for marker in markers:
+            position = next(
+                (index for index, item in enumerate(items) if re.search(marker, item) is not None),
+                None,
+            )
             if position is None:
                 missing.append(marker)
             else:
@@ -178,9 +204,10 @@ class TestSwapProcedure:
             f"{MODEL_SWAP_RUNBOOK} has no numbered step for {missing}; the promotion is an "
             "ordered procedure, not a checklist"
         )
-        assert positions == sorted(positions), (
-            "the promotion steps must be numbered in the documented order (shadow row, "
-            f"second index, backfill, evaluate, flip, hold, retire); the items read {items}"
+        assert positions == sorted(set(positions)), (
+            "the promotion steps must be numbered in the documented order, one step each "
+            f"(shadow row, second index, backfill, evaluate, flip, hold, retire); the items "
+            f"read {items}"
         )
 
 

@@ -50,7 +50,7 @@ CONTRACT_DOCUMENTS = (
 _HEADING = re.compile(r"^(?P<hashes>#{1,6})\s+(?P<title>\S.*?)\s*$")
 _FENCE = re.compile(r"^\s*(?P<fence>```|~~~)")
 _BACKTICK = re.compile(r"`(?P<body>[^`\n]+)`")
-_DEFAULT = re.compile(r"Default:\s*(?P<value>[^.]+)\.")
+_DEFAULT = re.compile(r"Default:\s*(?P<value>.+)\.\s*$")
 _SEPARATOR_CELL = re.compile(r"^[-: ]+$")
 _WORKER_MARKER = "# (worker)"
 
