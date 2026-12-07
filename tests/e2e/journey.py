@@ -51,6 +51,9 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ARM_COMPLETION_EVENTS",
+    "INCREMENTAL_DEADLINE_SECONDS",
+    "INCREMENTAL_KIND",
+    "ITEM_FAILED_EVENT",
     "JOURNEY_DEADLINE_SECONDS",
     "SHUTDOWN_DEADLINE_SECONDS",
     "TRACE_HEADER",
@@ -91,8 +94,21 @@ ARM_COMPLETION_EVENTS = frozenset(
     }
 )
 
+#: The one ``error`` line the scheduler writes when an item's handler raised.
+ITEM_FAILED_EVENT = "pipeline.item.failed"
+
+#: The ``kind`` a ``match_incremental`` envelope and its log lines carry (contract
+#: §10.4), spelled here rather than imported from ``QueueKind``: a contract import
+#: would put this module's environment builder under the fixture-library rule of
+#: `tests/unit/test_no_handwritten_fixtures.py`.
+INCREMENTAL_KIND = "match_incremental"
+
 #: How long the journey may take to reach its verdicts, in seconds.
 JOURNEY_DEADLINE_SECONDS = 120.0
+
+#: How long the incremental arm may take to reach its terminal line, in seconds.
+#: It is a failure on a non-Atlas server, and it settles in under a second there.
+INCREMENTAL_DEADLINE_SECONDS = 30.0
 
 #: How long the drain may take after ``SIGTERM``; ``SHUTDOWN_GRACE_SECONDS`` is 10.
 SHUTDOWN_DEADLINE_SECONDS = 45.0
@@ -294,9 +310,18 @@ def run_journey(
     )
     process = WorkerProcess(repo_root=stack.repo_root, environment=environment)
     process.start()
-    expected = _expected_verdicts(images=images)
     process.wait_for_records(
-        _is_arm_completion, count=expected, deadline_seconds=JOURNEY_DEADLINE_SECONDS
+        _is_item_verdict,
+        count=_expected_verdicts(images=images),
+        deadline_seconds=JOURNEY_DEADLINE_SECONDS,
+    )
+    # The incremental arm's terminal line is waited for on its own budget: a
+    # server without Atlas answers `$vectorSearch` with a refusal, so the arm
+    # ends failed and never logs the completion the item verdicts are counted by.
+    process.wait_for_records(
+        _is_incremental_verdict,
+        count=1,
+        deadline_seconds=INCREMENTAL_DEADLINE_SECONDS,
     )
     exit_code = process.terminate(deadline_seconds=SHUTDOWN_DEADLINE_SECONDS)
     observation = observe(
@@ -365,29 +390,59 @@ def reset_stack(stack: Stack) -> None:
 
 
 def _expected_verdicts(*, images: int) -> int:
-    """Return how many arm verdicts one journey must reach.
+    """Return how many item verdicts one journey must reach.
+
+    One verdict per ``event_image`` item and one for the selfie. The incremental
+    arm is waited for separately: on a server that does not serve
+    ``$vectorSearch`` its terminal line is a failure and not a completion, so
+    counting it here would make the journey wait out its whole deadline.
 
     Args:
         images: How many ``event_image`` items were seeded.
 
     Returns:
-        One verdict per image, one for the selfie and one for the incremental run.
+        One verdict per image, plus the selfie's.
 
     """
-    return images + 2
+    return images + 1
 
 
-def _is_arm_completion(record: Mapping[str, object]) -> bool:
-    """Return whether one log record is an arm's verdict line (conventions §6.4).
+def _is_item_verdict(record: Mapping[str, object]) -> bool:
+    """Return whether one log record is the verdict of a queue item.
 
     Args:
         record: One decoded stdout record.
 
     Returns:
-        ``True`` for the four completion events the journey waits on.
+        ``True`` for an ``event_image`` or ``selfie`` verdict line, and never for
+        the incremental arm's, whose terminal line is counted separately.
 
     """
-    return str(record.get("event")) in ARM_COMPLETION_EVENTS
+    return (
+        str(record.get("event")) in ARM_COMPLETION_EVENTS
+        and str(record.get("kind")) != INCREMENTAL_KIND
+    )
+
+
+def _is_incremental_verdict(record: Mapping[str, object]) -> bool:
+    """Return whether one log record is the incremental arm's terminal line.
+
+    The arm completes as ``pipeline.match.done`` on a server that answers
+    ``$vectorSearch``, and it ends as ``pipeline.item.failed`` everywhere else,
+    because the scheduler reports a handler that raised and the search is refused
+    there (contract §10.3.3).
+
+    Args:
+        record: One decoded stdout record.
+
+    Returns:
+        ``True`` for either terminal line of the ``match_incremental`` kind.
+
+    """
+    if str(record.get("kind")) != INCREMENTAL_KIND:
+        return False
+    event = str(record.get("event"))
+    return event in ARM_COMPLETION_EVENTS or event == ITEM_FAILED_EVENT
 
 
 def observe(
