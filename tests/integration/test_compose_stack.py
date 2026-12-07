@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 from fixtures.entry_point_modes import entry_point_mode_flags
+from fixtures.runbook_docs import OPERATIONS_RUNBOOK, healthcheck_paragraphs, read_document
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -431,7 +432,9 @@ def test_the_worker_service_declares_a_healthcheck(repo_root: Path) -> None:
     never report healthy, and every probe boots a second worker that loads the
     model set and may claim an item before it dies. The mode the probe passes must
     be one ``src/openpic_worker/__main__.py`` implements, so a flag invented in
-    the compose file cannot stand in for a mode the worker does not have.
+    the compose file cannot stand in for a mode the worker does not have — and
+    it must be the mode the runbook tells an operator to run, so the two
+    artefacts that name the probe cannot drift apart while both pins stay green.
     """
     services = _services(_compose_config(repo_root))
     worker = _service(services, _built_service_name(services))
@@ -472,4 +475,22 @@ def test_the_worker_service_declares_a_healthcheck(repo_root: Path) -> None:
     assert invented == [], (
         "the worker healthcheck passes flags src/openpic_worker/__main__.py does not "
         f"implement: {invented}; the implemented modes are {list(implemented)}"
+    )
+
+    # Two artefacts name the probe: the compose healthcheck that runs and the
+    # runbook sentence that tells an operator how to reproduce it. Each pin on
+    # its own only requires *an* implemented mode, so the two can drift apart
+    # while both stay green — the runbook then documents a command the probe
+    # does not run. This is the one place that resolves the composed argv, so
+    # the comparison lives here and reads the runbook from disk.
+    runbook = read_document(repo_root, OPERATIONS_RUNBOOK)
+    sentences = healthcheck_paragraphs(runbook)
+    documented = [flag for flag in implemented if any(flag in block for block in sentences)]
+    probed = sorted({argument for argument in mode_arguments if argument in implemented})
+
+    assert documented == probed, (
+        f"{OPERATIONS_RUNBOOK} and the compose healthcheck must name the same entry "
+        f"point mode. The runbook's healthcheck sentences name {documented} and the "
+        f"compose probe passes {probed} (`{' '.join(argv)}`), so the command an "
+        "operator is told to run is not the command the probe runs"
     )

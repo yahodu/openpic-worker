@@ -3,7 +3,8 @@
 The runbooks are prose, so the specs in `tests/docs/` cannot import them. They
 read the markdown from disk and assert over the structures the runbooks must
 carry: a fenced command block, a markdown table with named columns, a
-backticked module path, a backticked environment variable, a dotted event name.
+backticked module path, a backticked environment variable, a dotted event name,
+and the paragraph that describes the container probe.
 
 Every reader is pure and takes text, so a spec can hand it the document it read
 without touching the filesystem a second time.
@@ -97,6 +98,39 @@ def read_document(root: Path, relative: Path) -> str:
     text = path.read_text(encoding="utf-8")
     assert text.strip(), f"{relative} must not be empty"
     return text
+
+
+#: The word every sentence about the container probe carries.
+HEALTHCHECK_WORD = "healthcheck"
+
+#: A blank line, which ends a paragraph.
+_PARAGRAPH_BREAK = re.compile(r"\n\s*\n")
+
+
+def healthcheck_paragraphs(text: str) -> tuple[str, ...]:
+    """Return the blank-line separated paragraphs that name the healthcheck.
+
+    The healthcheck pins are scoped to a paragraph, not to the document: a
+    runbook that names the probe's mode in one paragraph still leaves the
+    sentence an operator reads in another unable to reproduce the probe. Both
+    healthcheck pins read the paragraphs through this function, so the unit of
+    an assertion is the same on both sides.
+
+    Args:
+        text: A markdown document, normally the operations runbook.
+
+    Returns:
+        One string per paragraph naming the healthcheck, in document order.
+
+    """
+    paragraphs: list[str] = []
+
+    for block in _PARAGRAPH_BREAK.split(text):
+        stripped = block.strip()
+        if HEALTHCHECK_WORD in stripped:
+            paragraphs.append(stripped)
+
+    return tuple(paragraphs)
 
 
 @dataclass(frozen=True)
