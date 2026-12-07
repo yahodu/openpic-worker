@@ -59,14 +59,22 @@ _RUN_KEY = re.compile(r"^(?P<indent> +)(?:- +)?run:(?P<value>.*)$")
 #: One document-root key, and the inline value it carries.
 _ROOT_KEY = re.compile(r"^(?P<key>[A-Za-z_][\w-]*):(?P<value>.*)$")
 
+#: One ``VAR=value`` assignment a step may put at the head of a command line.
+_ENVIRONMENT_ASSIGNMENT = r"[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]*"
+
 #: A container build at command position. The alternatives are the shell
 #: separators and keywords that start a command, so a build that runs inside an
 #: ``if``/``then`` block is read and a mention inside a quoted ``echo`` is not:
 #: in ``echo "docker build ."`` the token is preceded by a quote, which is none of
-#: the openers below. ``buildx build`` is the same build behind the plugin.
+#: the openers below. ``buildx build`` is the same build behind the plugin. One or
+#: more ``VAR=value`` assignments may precede the command — ``DOCKER_BUILDKIT=1
+#: docker build .`` is the same build, and a step that sets the builder's
+#: environment must not read as no build.
 _BUILD_COMMAND = re.compile(
-    r"(?:^|[;&|({]|\bthen\b|\bdo\b|\belse\b)\s*(?:sudo\s+)?docker\s+"
-    r"(?P<subcommand>buildx\s+build|build)\b(?P<arguments>[^;&|\n]*)",
+    rf"(?:^|[;&|({{]|\bthen\b|\bdo\b|\belse\b)\s*"
+    rf"(?:{_ENVIRONMENT_ASSIGNMENT}[ \t]+)*"
+    rf"(?P<build>(?:sudo[ \t]+)?docker[ \t]+"
+    rf"(?P<subcommand>buildx\s+build|build)\b(?P<arguments>[^;&|\n]*))",
     re.MULTILINE,
 )
 
@@ -115,6 +123,7 @@ class ImageBuild:
         source: The workflow file's name.
         line: The one-based line of the ``run:`` key that carries the command.
         command: The command as written, from ``docker`` to the end of the line.
+            Any ``VAR=value`` assignment in front of ``docker`` is not part of it.
 
     """
 
@@ -238,14 +247,228 @@ def _run_scripts(text: str) -> list[tuple[int, str]]:
     return scripts
 
 
+#: The one event that runs a pull-request workflow against the head's own ref.
+#: ``pull_request_target`` is a different event: it runs in the base ref's
+#: context, so the head's ``Dockerfile`` is never the one built — and building a
+#: contributor's ``Dockerfile`` with a write token is the shape that event carries
+#: a warning about.
+_PULL_REQUEST_EVENT = "pull_request"
+
+#: The ``pull_request`` activity types that run while the head can still change.
+#: A ``types:`` filter that names none of them — ``[closed]``, say — runs only
+#: after the moment a gate could block, so it is not a gate.
+_HEAD_ACTIVITY_TYPES = frozenset({"opened", "synchronize", "reopened"})
+
+
+def _flow_sequence_items(value: str) -> list[str]:
+    """Return the members of one YAML flow sequence, ``[a, b]``, as written.
+
+    Args:
+        value: The sequence, brackets included or not.
+
+    Returns:
+        One stripped, unquoted member per item, in order.
+
+    """
+    body = value.strip()
+    if body.startswith("["):
+        body = body[1:]
+    if body.endswith("]"):
+        body = body[:-1]
+    return [item.strip().strip("\"'") for item in body.split(",") if item.strip()]
+
+
+def _flow_mapping_entries(value: str) -> list[tuple[str, str]]:
+    """Split one YAML flow mapping into its top-level ``(key, value)`` pairs.
+
+    A comma inside a nested sequence or mapping is not a separator, so
+    ``{pull_request: {types: [opened, synchronize]}}`` yields one pair.
+
+    Args:
+        value: The mapping, braces included or not.
+
+    Returns:
+        One ``(key, value)`` pair per top-level entry, in order.
+
+    """
+    body = value.strip()
+    if body.startswith("{"):
+        body = body[1:]
+    if body.endswith("}"):
+        body = body[:-1]
+
+    entries: list[str] = []
+    depth = 0
+    current = ""
+    for character in body:
+        if character in "[{":
+            depth += 1
+        elif character in "]}":
+            depth -= 1
+        if character == "," and depth == 0:
+            entries.append(current)
+            current = ""
+            continue
+        current += character
+    entries.append(current)
+
+    pairs: list[tuple[str, str]] = []
+    for entry in entries:
+        key, separator, rest = entry.partition(":")
+        if not separator:
+            continue
+        pairs.append((key.strip().strip("\"'"), rest.strip()))
+    return pairs
+
+
+def _activity_types_gate_the_head(types: list[str]) -> bool:
+    """Report whether an activity-type filter runs while the head can change.
+
+    Args:
+        types: The filter's members, empty when the trigger names no filter and
+            therefore runs on every documented activity.
+
+    Returns:
+        True when the filter is absent or names a head-refreshing activity.
+
+    """
+    return not types or bool(set(types) & _HEAD_ACTIVITY_TYPES)
+
+
+def _block_sequence_items(lines: list[str]) -> list[str]:
+    """Return the ``- item`` members of one block sequence.
+
+    Args:
+        lines: The stripped lines that may open with a sequence member.
+
+    Returns:
+        One unquoted member per ``- item`` line, up to the first line that is not
+        one.
+
+    """
+    items: list[str] = []
+    for line in lines:
+        if not line or line.startswith("#"):
+            continue
+        if not line.startswith("-"):
+            break
+        items.append(line[1:].strip().strip("\"'"))
+    return items
+
+
+def _pull_request_entry_gates_the_head(
+    lines: list[str], start: int, indent: int, rest: str
+) -> bool:
+    """Judge the ``types:`` filter of one ``pull_request`` block entry.
+
+    Args:
+        lines: The workflow's lines.
+        start: The index of the first line after the ``pull_request:`` key.
+        indent: The indentation of that key, which bounds its nested lines.
+        rest: The value written after the key on its own line, if any.
+
+    Returns:
+        True when the entry carries no filter, or one that runs while the head
+        can change.
+
+    """
+    if rest.startswith("{"):
+        for key, value in _flow_mapping_entries(rest):
+            if key == "types":
+                return _activity_types_gate_the_head(_flow_sequence_items(value))
+        return True
+    if rest:
+        return True
+
+    nested: list[str] = []
+    for index in range(start, len(lines)):
+        candidate = lines[index]
+        stripped = candidate.strip()
+        if stripped and (len(candidate) - len(candidate.lstrip())) <= indent:
+            break
+        nested.append(stripped)
+
+    for position, stripped in enumerate(nested):
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, separator, value = stripped.partition(":")
+        if not separator or key.strip().strip("\"'") != "types":
+            continue
+        value = value.strip()
+        if value:
+            return _activity_types_gate_the_head(_flow_sequence_items(value))
+        return _activity_types_gate_the_head(_block_sequence_items(nested[position + 1 :]))
+    return True
+
+
+def _inline_trigger_selects_pull_request(value: str) -> bool:
+    """Judge an ``on:`` value written on the key's own line.
+
+    Args:
+        value: Everything after ``on:``, stripped.
+
+    Returns:
+        True for the scalar ``pull_request``, for a flow list that names it as a
+        member, and for a flow mapping whose ``pull_request`` entry runs on a
+        head-refreshing activity. ``pull_request_target`` is a different name and
+        never matches.
+
+    """
+    if value.startswith("["):
+        return _PULL_REQUEST_EVENT in _flow_sequence_items(value)
+    if value.startswith("{"):
+        for key, rest in _flow_mapping_entries(value):
+            if key != _PULL_REQUEST_EVENT:
+                continue
+            return _pull_request_entry_gates_the_head([], 0, 0, rest)
+        return False
+    return value.strip("\"'") == _PULL_REQUEST_EVENT
+
+
+def _block_trigger_selects_pull_request(lines: list[str], start: int) -> bool:
+    """Judge an ``on:`` block written on the lines after the key.
+
+    Args:
+        lines: The workflow's lines.
+        start: The index of the first line after ``on:``.
+
+    Returns:
+        True when the block names ``pull_request`` exactly and the entry's
+        ``types:`` filter, if it carries one, runs while the head can change.
+
+    """
+    for index in range(start, len(lines)):
+        candidate = lines[index]
+        stripped = candidate.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not candidate.startswith((" ", "\t")):
+            return False
+
+        key, separator, rest = stripped.partition(":")
+        if not separator or key.strip().strip("\"'") != _PULL_REQUEST_EVENT:
+            continue
+        return _pull_request_entry_gates_the_head(
+            lines, index + 1, len(candidate) - len(candidate.lstrip()), rest.strip()
+        )
+    return False
+
+
 def _triggers_on_pull_request(text: str) -> bool:
     """Report whether a workflow's ``on:`` block selects ``pull_request``.
+
+    Only the event named exactly ``pull_request`` counts: ``pull_request_target``
+    runs against the base ref, so the head's ``Dockerfile`` is never built. A
+    ``types:`` filter that names only post-close activities is refused in every
+    spelling, because a build that starts as the pull request closes cannot block
+    it.
 
     Args:
         text: Workflow YAML as written.
 
     Returns:
-        True for the block form and for the inline flow list.
+        True for the block form and for the inline flow list, mapping or scalar
+        that selects the event.
 
     """
     lines = text.splitlines()
@@ -256,17 +479,8 @@ def _triggers_on_pull_request(text: str) -> bool:
 
         inline = root.group("value").strip()
         if inline:
-            return "pull_request" in inline
-
-        for candidate in lines[index + 1 :]:
-            stripped = candidate.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            if not candidate.startswith((" ", "\t")):
-                return False
-            if stripped.split(":", 1)[0].strip("\"'") == "pull_request":
-                return True
-        return False
+            return _inline_trigger_selects_pull_request(inline)
+        return _block_trigger_selects_pull_request(lines, index + 1)
 
     return False
 
@@ -330,7 +544,7 @@ def _pull_request_image_builds(workflows: Path) -> list[ImageBuild]:
                 if not _targets_shipped_dockerfile(match.group("arguments")):
                     continue
                 builds.append(
-                    ImageBuild(source=path.name, line=line, command=match.group(0).strip())
+                    ImageBuild(source=path.name, line=line, command=match.group("build").strip())
                 )
     return builds
 
@@ -366,6 +580,55 @@ def _python_base_images(text: str) -> list[PythonBaseImage]:
     return images
 
 
+def _ordered_minors(
+    accepted: set[tuple[int, int]], operator: str, candidate: tuple[int, int]
+) -> set[tuple[int, int]]:
+    """Return the minors one inequality clause leaves accepted.
+
+    Args:
+        accepted: The minors the clauses read so far accept.
+        operator: One of ``>=``, ``>``, ``<=``, ``<``.
+        candidate: The ``(major, minor)`` the clause names.
+
+    Returns:
+        The narrowed set. An operator this reader does not know narrows to
+        nothing, so a clause it cannot read never reads as satisfied.
+
+    """
+    if operator == ">=":
+        return {value for value in accepted if value >= candidate}
+    if operator == ">":
+        return {value for value in accepted if value > candidate}
+    if operator == "<=":
+        return {value for value in accepted if value <= candidate}
+    if operator == "<":
+        return {value for value in accepted if value < candidate}
+    return set()
+
+
+def _compatible_release_minors(
+    accepted: set[tuple[int, int]], candidate: tuple[int, int], patch: bool
+) -> set[tuple[int, int]]:
+    """Return the minors a ``~=`` clause leaves accepted, per PEP 440.
+
+    ``~=X.Y`` means ``>=X.Y, ==X.*``: every minor of the named major at or above
+    the named one. ``~=X.Y.Z`` means ``>=X.Y.Z, ==X.Y.*``: the one minor the patch
+    segment names.
+
+    Args:
+        accepted: The minors the clauses read so far accept.
+        candidate: The ``(major, minor)`` the clause names.
+        patch: Whether the clause names a patch segment.
+
+    Returns:
+        The narrowed set.
+
+    """
+    if patch:
+        return accepted & {candidate}
+    return {value for value in accepted if value[0] == candidate[0] and value[1] >= candidate[1]}
+
+
 def _python_requirement(requires_python: str) -> PythonRequirement:
     """Read a ``requires-python`` value into the minors it accepts.
 
@@ -395,16 +658,11 @@ def _python_requirement(requires_python: str) -> PythonRequirement:
             accepted &= {candidate}
         elif operator == "!=":
             accepted.discard(candidate)
-        elif operator == ">=":
-            accepted = {value for value in accepted if value >= candidate}
-        elif operator == ">":
-            accepted = {value for value in accepted if value > candidate}
-        elif operator == "<=":
-            accepted = {value for value in accepted if value <= candidate}
-        elif operator == "<":
-            accepted = {value for value in accepted if value < candidate}
-        else:  # "~=" accepts the minor it names and nothing above it.
-            accepted = {value for value in accepted if value == candidate}
+        elif operator == "~=":
+            # PEP 440: `~=X.Y` is `>=X.Y, ==X.*`; `~=X.Y.Z` is `>=X.Y.Z, ==X.Y.*`.
+            accepted = _compatible_release_minors(accepted, candidate, bool(match.group("patch")))
+        else:
+            accepted = _ordered_minors(accepted, operator, candidate)
 
     return PythonRequirement(accepted=frozenset(accepted), unsupported=tuple(unsupported))
 
@@ -508,6 +766,16 @@ class TestTheBuildStepReader:
             ),
             pytest.param("uv sync --frozen && docker build .", id="after-and-operator"),
             pytest.param("cd . && sudo docker build .", id="after-sudo"),
+            # A step may set the builder's environment on the same command line;
+            # the build is still the shipped image's build.
+            pytest.param(
+                "DOCKER_BUILDKIT=1 docker build --build-arg INFERENCE_RUNTIME=cpu .",
+                id="environment-prefix",
+            ),
+            pytest.param(
+                "DOCKER_BUILDKIT=1 DOCKER_DEFAULT_PLATFORM=linux/amd64 docker build .",
+                id="several-environment-prefixes",
+            ),
         ],
     )
     def test_a_build_of_the_shipped_image_is_recognized(self, script: str) -> None:
@@ -531,6 +799,13 @@ class TestTheBuildStepReader:
             pytest.param('echo "docker build ."', id="quoted-echo"),
             pytest.param('echo "run docker build . to reproduce"', id="quoted-prose"),
             pytest.param("cat Dockerfile", id="reads-the-file"),
+            # `docker compose build worker` stays refused even though the service
+            # carries `build: context: .` in docker-compose.yml: that fact lives in
+            # a second file this reader does not read, and the pin wants the step
+            # named on the pull-request head — `docker build` of ./Dockerfile — so
+            # the gating intent is reviewable in the workflow itself. Accepting
+            # compose would make the pin depend on a service definition it never
+            # inspects.
             pytest.param("docker compose build worker", id="compose-build"),
             pytest.param("docker buildx bake", id="bake"),
         ],
@@ -607,6 +882,47 @@ class TestTheBuildStepReader:
             pytest.param("on:\n  workflow_dispatch:\n", False, id="dispatch-only"),
             pytest.param("on:\n\n  pull_request:\n", True, id="blank-line-in-block"),
             pytest.param("on:\n  # pull_request is added later\n  push:\n", False, id="commented"),
+            # The flow list is read as a list of event names, not as a substring:
+            # `pull_request_target` contains `pull_request` and is a different
+            # event, which runs against the base ref and never builds the head.
+            pytest.param("on: [pull_request]\n", True, id="flow-list-one-event"),
+            pytest.param("on: [pull_request_target]\n", False, id="flow-list-target-only"),
+            pytest.param(
+                "on: [push, pull_request_target]\n", False, id="flow-list-target-beside-push"
+            ),
+            pytest.param("on: pull_request\n", True, id="flow-scalar"),
+            # A `types:` filter that names only `closed` runs after the moment a
+            # gate can block, in any spelling.
+            pytest.param(
+                "on: {pull_request: {types: [closed]}}\n",
+                False,
+                id="flow-mapping-closed-only",
+            ),
+            pytest.param(
+                "on: {pull_request: {types: [opened, synchronize]}}\n",
+                True,
+                id="flow-mapping-head-activities",
+            ),
+            pytest.param(
+                "on: {pull_request_target: {types: [opened]}}\n",
+                False,
+                id="flow-mapping-target",
+            ),
+            pytest.param(
+                "on:\n  pull_request:\n    types: [closed]\n",
+                False,
+                id="block-form-closed-only",
+            ),
+            pytest.param(
+                "on:\n  pull_request:\n    types: [opened, synchronize, reopened]\n",
+                True,
+                id="block-form-head-activities",
+            ),
+            pytest.param(
+                "on:\n  pull_request:\n    types:\n      - closed\n",
+                False,
+                id="block-form-closed-only-list",
+            ),
         ],
     )
     def test_the_trigger_reader_reads_each_documented_shape(
@@ -680,7 +996,16 @@ class TestTheBaseImageMatchesTheDeclaredInterpreter:
             pytest.param("==3.12.*", (3, 12), True, id="wildcard-pin"),
             pytest.param("==3.12.*", (3, 13), False, id="wildcard-pin-other-minor"),
             pytest.param("~=3.12", (3, 12), True, id="compatible-release"),
-            pytest.param("~=3.12", (3, 13), False, id="compatible-release-other-minor"),
+            # PEP 440: `~=X.Y` is `>=X.Y, ==X.*`, so every minor of X at or above
+            # Y is accepted; `~=X.Y.Z` is `>=X.Y.Z, ==X.Y.*`, which pins the minor.
+            # The reader's candidate window names 3.8-3.20 only, so the `==X.*`
+            # ceiling above 3.20 is not observable through the accepted set: the
+            # rows below prove the minor floor and the patch form.
+            pytest.param("~=3.12", (3, 13), True, id="compatible-release-other-minor"),
+            pytest.param("~=3.12", (3, 14), True, id="compatible-release-later-minor"),
+            pytest.param("~=3.13", (3, 12), False, id="compatible-release-below-the-named-minor"),
+            pytest.param("~=3.12.1", (3, 12), True, id="compatible-release-with-a-patch"),
+            pytest.param("~=3.12.1", (3, 13), False, id="compatible-release-patch-pins-the-minor"),
             pytest.param(">=3.12.1", (3, 12), True, id="patch-floor"),
             pytest.param(">=3.12", (3, 17), True, id="open-ended"),
             pytest.param(">=3.12,!=3.13", (3, 13), False, id="exclusion"),
