@@ -412,6 +412,7 @@ class TestASecondTenantIsInvisible:
             await selfies.store_embedding(
                 selfie_id,
                 event_id=identities.event_id,
+                worker_id=WORKER_ID,
                 embedding=EMBEDDING,
                 space_key=SPACE_KEY,
             )

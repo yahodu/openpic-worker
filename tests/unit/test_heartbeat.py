@@ -594,6 +594,46 @@ class TestTheObservedQueueDepth:
         assert len(records_for(harness.sink, "worker.heartbeat.depth_unknown")) == 2
 
 
+class TestTheThroughputWindow:
+    """U10 — ``throughputPerMin`` is the last minute of clock time, not a running total."""
+
+    def test_a_completion_older_than_the_window_stops_counting(self) -> None:
+        """Two completions count while they are young, and neither after a minute."""
+        harness = heartbeat_harness()
+        clock = cast("RecordingClock", harness.clock)
+        harness.metrics.record_completion()
+        harness.metrics.record_completion()
+
+        assert harness.metrics.throughput_per_min == 2, (
+            "a completion at the current instant is inside the window; got "
+            f"{harness.metrics.throughput_per_min}"
+        )
+
+        clock.advance(61)
+
+        assert harness.metrics.throughput_per_min == 0, (
+            "the window is the last 60 s of clock time, so a completion 61 s old has aged "
+            f"out; got {harness.metrics.throughput_per_min}"
+        )
+
+    def test_only_the_completions_inside_the_window_are_counted(self) -> None:
+        """A young completion and an old one are one reading apart, not one total."""
+        harness = heartbeat_harness()
+        clock = cast("RecordingClock", harness.clock)
+        harness.metrics.record_completion()
+        clock.advance(59)
+        harness.metrics.record_completion()
+
+        assert harness.metrics.throughput_per_min == 2
+
+        clock.advance(2)
+
+        assert harness.metrics.throughput_per_min == 1, (
+            "the completion at 0 s is now 61 s old and only the one at 59 s is inside the "
+            f"window; got {harness.metrics.throughput_per_min}"
+        )
+
+
 class TestTheGpuSample:
     """U9 — no device is a documented answer, not an exception and not a guess."""
 

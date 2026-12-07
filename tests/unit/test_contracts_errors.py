@@ -17,8 +17,11 @@ from openpic_worker.contracts.report import EventImageReportItem, ReportOutcome,
 
 pytestmark = pytest.mark.unit
 
-#: The eleven rows of conventions §8.1, in the document's order, with the
+#: The twelve rows of conventions §8.1, in the document's order, with the
 #: ``retryable`` flag as the table spells it. ``None`` is the table's ``—``.
+#: ADR-0026 appends the twelfth row: a quality refusal is a verdict about the
+#: photograph, so it is never retried, and it crosses the boundary so the item
+#: goes terminal instead of being requeued forever.
 TAXONOMY: tuple[tuple[str, bool | None], ...] = (
     ("download_failed", True),
     ("corrupt_image", False),
@@ -31,9 +34,10 @@ TAXONOMY: tuple[tuple[str, bool | None], ...] = (
     ("lease_lost", None),
     ("liveness_failed", False),
     ("internal_error", True),
+    ("quality_rejected", False),
 )
 
-#: The nine codes a report error object may carry: conventions §8.1 minus the
+#: The ten codes a report error object may carry: conventions §8.1 minus the
 #: two rows that are not errors. Both internal codes cross the boundary, because
 #: the report route owns the terminal ``processing.status``: a liveness verdict
 #: and an unclassified failure must be reportable, or the item never goes
@@ -48,13 +52,14 @@ REPORTABLE: tuple[str, ...] = (
     "vector_search_failed",
     "liveness_failed",
     "internal_error",
+    "quality_rejected",
 )
 
 
 class TestTaxonomy:
     """U8 — the taxonomy is closed, and every code carries its retryable flag."""
 
-    def test_the_enum_is_exactly_the_eleven_codes_of_the_documents(self) -> None:
+    def test_the_enum_is_exactly_the_twelve_codes_of_the_documents(self) -> None:
         """A code that is not in the table cannot be spelled, so no module invents one."""
         assert {code.value for code in ErrorCode} == {code for code, _ in TAXONOMY}
 
@@ -130,7 +135,7 @@ class TestNoFacesVerdict:
 
     @pytest.mark.parametrize("code", REPORTABLE)
     def test_every_reportable_code_maps_to_the_failed_outcome(self, code: str) -> None:
-        """Each of the nine wire codes is a failure carrying an error object.
+        """Each of the ten wire codes is a failure carrying an error object.
 
         ``no_faces_detected`` is the only ``done`` code and ``lease_lost`` the only
         silent one, so a partial mapping that returns ``None`` for a reportable

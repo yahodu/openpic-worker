@@ -11,14 +11,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from openpic_worker.contracts.work_items import AttendeeEventProfileDoc
+from openpic_worker.contracts.work_items import AttendeeEventProfileDoc, ProfileStatus
 from openpic_worker.repositories.base import _object_id, _Repository
 from openpic_worker.repositories.collections import ATTENDEE_EVENT_PROFILES
 
 if TYPE_CHECKING:
     from datetime import datetime
 
-    from openpic_worker.contracts.work_items import ProfileStatus
     from openpic_worker.repositories.base import ClientSessionPort
 
 __all__ = ["ProfilesRepository"]
@@ -63,6 +62,12 @@ class ProfilesRepository(_Repository):
     ) -> bool:
         """Write the match projection, only while the active selfie is unchanged.
 
+        Docstring contract: `docs/API Contract.md` §10.3.1 and ADR-0007. The
+        write is pointer-guarded: the filter names the active selfie the
+        projection was computed from, so a stale run cannot overwrite a newer
+        profile, and it refuses a withdrawn profile so a run in flight cannot
+        resurrect one.
+
         Args:
             profile_id: The profile's id.
             event_id: The event the envelope names.
@@ -70,11 +75,12 @@ class ProfilesRepository(_Repository):
                 the pointer guard, not a field this write may change.
             status: The participation state to project.
             match_count: The number of matches the run produced.
-            last_match_run_at: The instant the run finished.
+            last_match_run_at: The instant the run started at, which is the
+                watermark the next run searches from.
             session: The transaction session, when one was passed.
 
         Returns:
-            ``True`` when the row still pointed at that selfie.
+            ``True`` when the row still pointed at that selfie and was live.
 
         """
         return await self._handle.update_one(
@@ -83,6 +89,7 @@ class ProfilesRepository(_Repository):
                 "_id": _object_id(profile_id),
                 "eventId": _object_id(event_id),
                 "activeSelfieId": _object_id(active_selfie_id),
+                "status": {"$ne": ProfileStatus.withdrawn.value},
             },
             {
                 "$set": {

@@ -50,6 +50,7 @@ from fakes.mongo import FixedInstantClock
 from fakes.mongo_store import StoreDatabase
 from fakes.recording_storage import RecordingStorage
 from openpic_worker.adapters.api.report import ReportBatcher, ReportClient
+from openpic_worker.adapters.storage.keys import build_object_key
 from openpic_worker.config.settings import Settings, load_settings
 from openpic_worker.contracts.envelope import QueueEnvelope
 from openpic_worker.contracts.inference import BoundingBox, FaceDetection, FaceEmbedding
@@ -127,8 +128,10 @@ SPACE_KEY = SPACE_A
 ITEM_ID = documents.hex_id("event-image")
 ASSET_ID = documents.hex_id("asset")
 
-#: The content-addressed key the fixture original lives under (ADR-0013 grammar).
-ORIGINAL_KEY = f"images/{'ab' * 32}.png"
+#: The content-addressed key the fixture original lives under (ADR-0013 grammar:
+#: ``images/<64-hex>.<ext>``). Derived from the builder, which is the only
+#: spelling of the grammar, so a change there cannot silently break a spec.
+ORIGINAL_KEY = build_object_key("ab" * 32, "png")
 
 #: The payload every fixture original holds: a decodable PNG, so the media guards
 #: admit it and the stage reaches inference.

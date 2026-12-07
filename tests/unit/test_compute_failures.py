@@ -1,7 +1,7 @@
 """A provider failure is classified once, and its vendor code goes no further.
 
 Contract: `docs/CONVENTIONS.md` §8 ("catch the narrowest type and map it into the
-error taxonomy (§8.1)"), §8.1 (the eleven codes and their retryable flags) and
+error taxonomy (§8.1)"), §8.1 (the twelve codes and their retryable flags) and
 `docs/adr/ADR-0021` (the compute swap conformance suite and the Vast.ai adapter)
 (the classification decision). `docs/adr/ADR-0013` is the precedent: an adapter
 states its own classification, and the report boundary is still the contract's
@@ -229,8 +229,8 @@ class TestTheTaxonomyIsNotExtended:
             f"failure maps into it instead of extending it, got {sorted(codes)}"
         )
 
-    def test_the_table_holds_the_documented_eleven_codes(self) -> None:
-        """The taxonomy is the eleven §8.1 codes, and nothing grew beside them."""
-        assert len(ErrorCode) == 11, (
-            f"conventions §8.1 names eleven codes, got {sorted(code.value for code in ErrorCode)}"
+    def test_the_table_holds_the_documented_twelve_codes(self) -> None:
+        """The taxonomy is the twelve §8.1 codes, and nothing grew beside them."""
+        assert len(ErrorCode) == 12, (
+            f"conventions §8.1 names twelve codes, got {sorted(code.value for code in ErrorCode)}"
         )

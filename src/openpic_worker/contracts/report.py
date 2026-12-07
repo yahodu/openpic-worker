@@ -196,6 +196,7 @@ _OUTCOME_BY_CODE: dict[ErrorCode, ReportOutcome | None] = {
     ErrorCode.vector_search_failed: ReportOutcome.failed,
     ErrorCode.liveness_failed: ReportOutcome.failed,
     ErrorCode.internal_error: ReportOutcome.failed,
+    ErrorCode.quality_rejected: ReportOutcome.failed,
 }
 
 
@@ -203,7 +204,7 @@ def outcome_for_code(code: ErrorCode) -> ReportOutcome | None:
     """Return the report verdict a taxonomy code produces.
 
     Args:
-        code: One of the eleven closed codes.
+        code: One of the twelve closed codes.
 
     Returns:
         ``done`` for ``no_faces_detected``, ``failed`` for a reportable error, and

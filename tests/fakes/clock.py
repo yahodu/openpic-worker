@@ -13,7 +13,10 @@ measured with:
   racing a loop that never yields;
 - ``SteppingClock`` numbers every wait, so a spec can drive a renewal loop through
   interval after interval — ``wait_for_wait(2)`` then ``release(2)`` — instead of
-  holding the loop at its first wait, which is all a single gate can do.
+  holding the loop at its first wait, which is all a single gate can do;
+- ``YieldingClock`` records the delay, advances the virtual time and yields one
+  event-loop turn, so a *loop* under test that backs off cannot starve the spec
+  that drives it (a synchronous ``sleep`` would).
 
 None of the doubles is a mock: each has behaviour, and none records a call the
 spec has to re-assert.
@@ -23,8 +26,12 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta
+from typing import TYPE_CHECKING
 
-__all__ = ["BlockingClock", "RecordingClock", "SteppingClock"]
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+__all__ = ["BlockingClock", "RecordingClock", "SteppingClock", "YieldingClock"]
 
 
 class RecordingClock:
@@ -146,6 +153,63 @@ class BlockingClock:
         self.sleeps.append(seconds)
         self.entered.set()
         await self.release.wait()
+
+
+class YieldingClock:
+    """A virtual clock whose ``sleep`` records the delay and yields one loop turn.
+
+    ``RecordingClock`` returns from ``sleep`` synchronously, so a loop that backs
+    off on it never gives the event loop a turn: the loop under test would starve
+    the spec that drives it. This double keeps the virtual time (nothing waits for
+    real) but suspends for one ``asyncio.sleep(0)``, which is what a real sleep
+    does for every other task — so a spec observes a loop that backs off and still
+    yields, and the recorded delays stay the literal list the loop asked for.
+    """
+
+    def __init__(self, start: datetime) -> None:
+        """Build a clock parked at ``start`` with no delay recorded.
+
+        Args:
+            start: The aware instant ``now`` answers; it never moves on its own.
+
+        """
+        self._start = start
+        self._instant = start
+        #: Every delay the code under test asked the clock to wait.
+        self.sleeps: list[float] = []
+        #: Runs on every ``sleep``, so a spec can record the world at the wait.
+        self.on_sleep: Callable[[], None] | None = None
+
+    def now(self) -> datetime:
+        """Return the current virtual instant.
+
+        Returns:
+            The instant the sleeps so far have advanced to.
+
+        """
+        return self._instant
+
+    def monotonic(self) -> float:
+        """Return the virtual seconds the recorded sleeps have advanced.
+
+        Returns:
+            The elapsed seconds since the start instant; it never moves backwards.
+
+        """
+        return (self._instant - self._start).total_seconds()
+
+    async def sleep(self, seconds: float) -> None:
+        """Record the delay, advance the virtual instant, then yield one turn.
+
+        Args:
+            seconds: The delay the caller asked for.
+
+        """
+        self.sleeps.append(seconds)
+        self._instant += timedelta(seconds=seconds)
+        if self.on_sleep is not None:
+            self.on_sleep()
+        await asyncio.sleep(0)
 
 
 class SteppingClock:

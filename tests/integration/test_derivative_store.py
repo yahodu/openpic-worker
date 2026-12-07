@@ -42,6 +42,7 @@ from fixtures.api_values import BASE_URL, FIXED_INSTANT, TRACE_ID, WORKER_ID
 from fixtures.storage_builders import s3_storage
 from fixtures.thumbnail_builders import thumbnail_preset
 from openpic_worker.adapters.api.derivative import DerivativeClient
+from openpic_worker.adapters.storage.keys import build_derivative_key
 from openpic_worker.logging.memory_sink import MemorySink
 from openpic_worker.logging.port import Logger
 from openpic_worker.media.thumbnail import PillowRenderer, Watermark
@@ -373,7 +374,7 @@ async def test_a_multi_megapixel_jpeg_round_trips_into_the_store(
     await stage.storage.aclose()
 
     assert outcome.code is None, f"the stage refused a legal JPEG: {outcome.code}"
-    key = f"thumbnails/{content_hash}.webp"
+    key = build_derivative_key("thumbnails", content_hash, "webp")
     assert store.has(DERIVATIVE_LOCATION, key)
     stored = store.read(DERIVATIVE_LOCATION, key)
     body = _reported(stage)
@@ -420,7 +421,7 @@ async def test_a_second_run_overwrites_the_same_key_and_adds_no_object(
     )
 
     first = await _run(stage, content_hash=content_hash, original_key=original_key)
-    key = f"thumbnails/{content_hash}.webp"
+    key = build_derivative_key("thumbnails", content_hash, "webp")
     stored_once = store.read(DERIVATIVE_LOCATION, key)
     second = await _run(stage, content_hash=content_hash, original_key=original_key)
     stored_twice = store.read(DERIVATIVE_LOCATION, key)
@@ -479,7 +480,7 @@ async def test_the_report_advances_the_asset_and_the_derivative_is_retrievable(
         "the completion the worker posted must be one the route accepts; the asset is "
         f"still {asset.status!r}"
     )
-    derived = f"thumbnails/{asset.content_hash}.webp"
+    derived = build_derivative_key("thumbnails", asset.content_hash, "webp")
     assert asset.derivatives == {"thumbnail": derived}, (
         f"the route derives the key from the asset's own hash; it stored {asset.derivatives}"
     )
