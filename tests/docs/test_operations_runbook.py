@@ -20,9 +20,11 @@ from typing import TYPE_CHECKING
 import pytest
 from fixtures.entry_point_modes import entry_point_mode_flags
 from fixtures.runbook_docs import (
+    HEALTHCHECK_WORD,
     OPERATIONS_RUNBOOK,
     Table,
     event_tokens,
+    healthcheck_paragraphs,
     read_document,
     section_containing,
     tables,
@@ -88,34 +90,12 @@ START_PRECONDITIONS = (
 #: A worker event emitted as a string literal in `src/`.
 _EMITTED_EVENT = re.compile(r'"([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+)"')
 
-#: The word every sentence about the container probe carries.
-_HEALTHCHECK = "healthcheck"
-
-#: A blank line, which ends a paragraph.
-_PARAGRAPH_BREAK = re.compile(r"\n\s*\n")
-
-
-def _healthcheck_paragraphs(text: str) -> tuple[str, ...]:
-    """Return the blank-line separated paragraphs that name the healthcheck.
-
-    The pin is scoped to a paragraph, not to the document: a runbook that names
-    the probe's mode somewhere else still leaves the sentence an operator reads
-    unable to reproduce the probe.
-
-    Args:
-        text: The operations runbook.
-
-    Returns:
-        One string per paragraph naming the healthcheck, in document order.
-
-    """
-    paragraphs: list[str] = []
-
-    for block in _PARAGRAPH_BREAK.split(text):
-        stripped = str(block).strip()
-        if _HEALTHCHECK in stripped:
-            paragraphs.append(stripped)
-    return tuple(paragraphs)
+#: The tokens with which a healthcheck paragraph describes *what the probe runs*:
+#: the module the container invokes, or the words the runbook uses for it. Such
+#: a paragraph tells an operator how to reproduce the probe, so it must name the
+#: mode; leaving one without a mode sends an operator to a command the probe does
+#: not run, even when another paragraph names the mode.
+_PROBE_DESCRIPTION_TOKENS = ("openpic_worker", "entry point")
 
 
 def _emitted_events(root: Path) -> set[str]:
@@ -279,7 +259,7 @@ class TestBootPreconditions:
 class TestHealthcheckMode:
     """D1 — §1 names the entry point mode the container healthcheck runs."""
 
-    def test_the_sentence_about_the_healthcheck_names_the_mode_it_runs(
+    def test_every_healthcheck_sentence_that_describes_the_probe_names_the_mode(
         self, repo_root: Path
     ) -> None:
         """`the same entry point the healthcheck runs` is not reproducible by hand.
@@ -290,10 +270,15 @@ class TestHealthcheckMode:
         reads must therefore name the mode the probe passes, and the modes are
         read from `src/openpic_worker/__main__.py`, so the runbook cannot name a
         flag the entry point does not implement.
+
+        Naming the mode in *a* paragraph is not enough: a second sentence that
+        describes what the probe runs and names no mode still tells an operator
+        to run a command the probe does not run, so every such paragraph is
+        checked, not just the first one that names a mode.
         """
         text = read_document(repo_root, OPERATIONS_RUNBOOK)
         implemented = entry_point_mode_flags(repo_root)
-        paragraphs = _healthcheck_paragraphs(text)
+        paragraphs = healthcheck_paragraphs(text)
 
         assert implemented, (
             "src/openpic_worker/__main__.py must implement at least one non-serving "
@@ -301,7 +286,7 @@ class TestHealthcheckMode:
         )
         assert paragraphs, (
             f"{OPERATIONS_RUNBOOK} must keep a sentence naming the container "
-            f"`{_HEALTHCHECK}`: the probe's mode is documented there"
+            f"`{HEALTHCHECK_WORD}`: the probe's mode is documented there"
         )
 
         named = [flag for flag in implemented if any(flag in block for block in paragraphs)]
@@ -312,4 +297,18 @@ class TestHealthcheckMode:
             f"{list(implemented)} and the healthcheck sentence names none of them, so an "
             "operator cannot reproduce the probe — `python -m openpic_worker` alone "
             "serves until SIGTERM"
+        )
+
+        stale = [
+            block
+            for block in paragraphs
+            if any(token in block.lower() for token in _PROBE_DESCRIPTION_TOKENS)
+            and not any(flag in block for flag in implemented)
+        ]
+
+        assert stale == [], (
+            f"every {OPERATIONS_RUNBOOK} sentence that describes what the container "
+            "healthcheck runs must name the entry point mode it passes. These describe "
+            f"the probe and name none of {list(implemented)}, so an operator following "
+            f"them runs `python -m openpic_worker` and serves until SIGTERM: {stale}"
         )
