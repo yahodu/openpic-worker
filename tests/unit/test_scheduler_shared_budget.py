@@ -15,8 +15,10 @@ them, so the count that bounds the retries has to travel on the payload.
 Two harness decisions make the measurement honest:
 
 - the broker is the shipped ``adapters.queue.memory.MemoryQueue``, not a double, so
-  the payload that comes back is the one the adapter re-pushes — today the same
-  ``attempt`` every time, because neither adapter reads it;
+  the payload that comes back is the one the adapter re-pushes. When these pins were
+  written the adapter re-pushed the same ``attempt`` every time, because neither
+  shipped adapter read the field; since ADR-0028 a nack re-pushes ``attempt + 1``, so
+  the journal this run records is the envelope's count, delivery by delivery;
 - the two loops are separate ``Scheduler`` objects over that one broker, driven one
   delivery each in turn. A run takes only its own delivery: the handler parks on a
   per-worker gate, so the spec stops the loop and releases the crash while the item
