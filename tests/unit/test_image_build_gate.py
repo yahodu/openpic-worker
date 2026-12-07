@@ -776,6 +776,42 @@ class TestTheBuildStepReader:
                 "DOCKER_BUILDKIT=1 DOCKER_DEFAULT_PLATFORM=linux/amd64 docker build .",
                 id="several-environment-prefixes",
             ),
+            # A step may also put one wrapper program in front of that assignment
+            # run. `env DOCKER_BUILDKIT=1 docker build .` and
+            # `sudo -E DOCKER_BUILDKIT=1 docker build .` both build ./Dockerfile,
+            # so a reader that only knows `VAR=value docker` reports no build and
+            # reddens the real-tree spec on a step that does build it.
+            #
+            # The accepted wrappers are the four that run the command after them
+            # and nothing else in a CI step: `env` (set or clear the builder's
+            # environment), `sudo` (the runner's daemon needs root on some
+            # images), `time` (a step that times the build) and `exec` (hand the
+            # shell over so the build's exit code is the step's). Two are refused
+            # on purpose: `command -v docker` looks the CLI up and runs nothing,
+            # and `timeout 600 docker …` carries a bare duration this wrapper
+            # reader does not model — both stay loud at the spec that owns them.
+            # A path-qualified wrapper (`/usr/bin/env`) is refused the same way.
+            pytest.param(
+                "env DOCKER_BUILDKIT=1 docker build .",
+                id="wrapped-by-env",
+            ),
+            pytest.param(
+                "env -i docker build --build-arg INFERENCE_RUNTIME=cpu .",
+                id="wrapped-by-env-with-a-flag",
+            ),
+            pytest.param(
+                "sudo -E DOCKER_BUILDKIT=1 docker build .",
+                id="wrapped-by-sudo-with-a-flag",
+            ),
+            pytest.param("time docker build .", id="wrapped-by-time"),
+            pytest.param("exec docker build .", id="wrapped-by-exec"),
+            # The two prefix runs compose in either order, and the `sudo` that
+            # used to sit inside the command group must survive the move into the
+            # wrapper group.
+            pytest.param(
+                "DOCKER_BUILDKIT=1 sudo docker build .",
+                id="environment-prefix-then-wrapper",
+            ),
         ],
     )
     def test_a_build_of_the_shipped_image_is_recognized(self, script: str) -> None:
@@ -798,6 +834,11 @@ class TestTheBuildStepReader:
             pytest.param("# docker build .", id="comment-line"),
             pytest.param('echo "docker build ."', id="quoted-echo"),
             pytest.param('echo "run docker build . to reproduce"', id="quoted-prose"),
+            # Unquoted, this is the control for the wrapper group: `echo` is not a
+            # program that runs the command after it, so a reader that accepts any
+            # word in front of `docker` (a `\S+` wrapper) turns this print into a
+            # build and satisfies the pin on a workflow that builds nothing.
+            pytest.param("echo docker build .", id="unquoted-echo"),
             pytest.param("cat Dockerfile", id="reads-the-file"),
             # `docker compose build worker` stays refused even though the service
             # carries `build: context: .` in docker-compose.yml: that fact lives in
@@ -821,6 +862,95 @@ class TestTheBuildStepReader:
         assert builds == [], (
             f"{script!r} does not run `docker build` of ./{DOCKERFILE}; the reader "
             f"reported {builds}, which would let a mention stand in for the build"
+        )
+
+    @pytest.mark.parametrize(
+        "script",
+        [
+            # A wrapper in front of `docker` widens what the reader *reads*, never
+            # what counts as the shipped image: the target is still judged from the
+            # arguments after `docker build`, so a wrapped build of another
+            # definition, another context, or no context stays refused.
+            pytest.param(
+                "env FOO=1 docker build -f Dockerfile.gpu .", id="wrapped-another-file"
+            ),
+            pytest.param(
+                "sudo -E FOO=1 docker build --file Dockerfile.cuda .", id="wrapped-cuda-file"
+            ),
+            pytest.param(
+                "env FOO=1 docker build --file Dockerfile /tmp/other-context",
+                id="wrapped-another-context",
+            ),
+            pytest.param("time DOCKER_BUILDKIT=1 docker build -t x", id="wrapped-no-context"),
+            pytest.param("env FOO=1 docker buildx bake", id="wrapped-bake"),
+            # Only the four accepted programs are read as a wrapper. The rest are
+            # refused, which fails loudly at the spec that owns the workflow: a
+            # `command -v docker` looks the CLI up and runs nothing, `timeout 600
+            # docker …` carries a bare duration this reader would have to guess at,
+            # and `/usr/bin/env` is a different token from `env`.
+            pytest.param("command -v docker build .", id="command-look-up"),
+            pytest.param("timeout 600 docker build .", id="timeout-with-a-duration"),
+            pytest.param(
+                "/usr/bin/env DOCKER_BUILDKIT=1 docker build .",
+                id="path-qualified-wrapper",
+            ),
+        ],
+    )
+    def test_a_wrapped_build_of_anything_but_the_shipped_image_is_refused(
+        self, script: str
+    ) -> None:
+        """The wrapper changes what is read, never what counts as the shipped image."""
+        builds = [
+            match.group(0)
+            for match in _BUILD_COMMAND.finditer(script)
+            if _targets_shipped_dockerfile(match.group("arguments"))
+        ]
+
+        assert builds == [], (
+            f"{script!r} does not build ./{DOCKERFILE} from the repository root; the "
+            f"reader reported {builds}, so reading a wrapper would count a build the pin "
+            "must not accept"
+        )
+
+    @pytest.mark.parametrize(
+        ("script", "command"),
+        [
+            pytest.param("docker build .", "docker build .", id="plain"),
+            pytest.param(
+                "DOCKER_BUILDKIT=1 docker build .", "docker build .", id="environment-prefix"
+            ),
+            pytest.param("sudo docker build .", "docker build .", id="sudo-prefix"),
+            pytest.param(
+                "env DOCKER_BUILDKIT=1 docker build .", "docker build .", id="wrapped-by-env"
+            ),
+            pytest.param(
+                "sudo -E DOCKER_BUILDKIT=1 docker build --build-arg INFERENCE_RUNTIME=cpu .",
+                "docker build --build-arg INFERENCE_RUNTIME=cpu .",
+                id="wrapped-by-sudo-with-a-flag",
+            ),
+        ],
+    )
+    def test_the_reported_command_starts_at_docker(
+        self, tmp_path: Path, script: str, command: str
+    ) -> None:
+        """The reported command is the build itself: no wrapper, no assignment run.
+
+        ``ImageBuild.command`` is what the push rule reads and what the failure
+        message prints, so every prefix shape must report the one shape — from
+        ``docker`` to the end of the line. A wrapper in front is not part of it,
+        exactly as a ``VAR=value`` run is not.
+        """
+        (tmp_path / "probe.yml").write_text(
+            f"on:\n  pull_request:\n\njobs:\n  build:\n    steps:\n      - run: {script}\n",
+            encoding="utf-8",
+        )
+
+        builds = _pull_request_image_builds(tmp_path)
+
+        assert [build.command for build in builds] == [command], (
+            f"{script!r} builds ./{DOCKERFILE}, and the command it reports must start at "
+            "`docker` so the push rule and its failure message read one shape; the reader "
+            f"reported {[build.command for build in builds]}"
         )
 
     @pytest.mark.parametrize(
@@ -922,6 +1052,23 @@ class TestTheBuildStepReader:
                 "on:\n  pull_request:\n    types:\n      - closed\n",
                 False,
                 id="block-form-closed-only-list",
+            ),
+            # An empty filter names no activity at all, so it is not a head filter
+            # either. Reading it as a gate would be the one fail-open shape left in
+            # this reader: a workflow that starts no run would satisfy the
+            # image-build pin while building nothing. Refusing it fails loudly at
+            # the spec that owns the workflow instead. Whether GitHub starts a run
+            # for `types: []` is unmeasured; these rows pin the reading this reader
+            # takes — a filter that names nothing is not a filter that runs on the
+            # head — and not a claim about when a run starts.
+            pytest.param(
+                "on: {pull_request: {types: []}}\n", False, id="flow-mapping-empty-filter"
+            ),
+            pytest.param(
+                "on:\n  pull_request:\n    types: []\n", False, id="block-form-empty-filter"
+            ),
+            pytest.param(
+                "on:\n  pull_request:\n    types:\n", False, id="block-form-filter-with-no-members"
             ),
         ],
     )
