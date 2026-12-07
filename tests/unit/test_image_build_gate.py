@@ -56,24 +56,51 @@ PYPROJECT = "pyproject.toml"
 #: One ``run:`` key of a workflow step, with the indentation that places it.
 _RUN_KEY = re.compile(r"^(?P<indent> +)(?:- +)?run:(?P<value>.*)$")
 
-#: One document-root key, and the inline value it carries.
+#: One document-root key, and the inline value it carries. A quoted root key
+#: (``"on":`` at column 0) is not matched: no shipped workflow quotes one, and
+#: refusing that spelling fails closed — the workflow reads as not a
+#: pull-request workflow, which the real-tree spec reports.
 _ROOT_KEY = re.compile(r"^(?P<key>[A-Za-z_][\w-]*):(?P<value>.*)$")
 
 #: One ``VAR=value`` assignment a step may put at the head of a command line.
 _ENVIRONMENT_ASSIGNMENT = r"[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]*"
+
+#: The one wrapper program a step may put in front of that assignment run. Each
+#: of the four runs the command after it and changes nothing else about it:
+#: ``env`` sets or clears the builder's environment, ``sudo`` reaches a daemon
+#: that needs root, ``time`` reports the build's duration, and ``exec`` hands the
+#: shell over so the build's exit code is the step's. ``command`` is refused
+#: because ``command -v docker`` looks the CLI up and runs nothing, and
+#: ``timeout`` because ``timeout 600 docker …`` carries a bare duration this
+#: reader does not model; refusing either stays loud at the spec that owns the
+#: workflow. A path-qualified wrapper (``/usr/bin/env``) is a different token and
+#: is refused the same way.
+_COMMAND_WRAPPER = r"(?:env|sudo|time|exec)"
+
+#: One option a wrapper may carry before the command, ``-E`` or
+#: ``--preserve-env``. An option whose value is the next token (``sudo -u root``,
+#: ``exec -a name``) is not read: nothing in the text tells that token from the
+#: command's own, and a guess would report a build the step does not run.
+_WRAPPER_OPTION = r"-{1,2}[A-Za-z][\w-]*"
 
 #: A container build at command position. The alternatives are the shell
 #: separators and keywords that start a command, so a build that runs inside an
 #: ``if``/``then`` block is read and a mention inside a quoted ``echo`` is not:
 #: in ``echo "docker build ."`` the token is preceded by a quote, which is none of
 #: the openers below. ``buildx build`` is the same build behind the plugin. One or
-#: more ``VAR=value`` assignments may precede the command — ``DOCKER_BUILDKIT=1
-#: docker build .`` is the same build, and a step that sets the builder's
-#: environment must not read as no build.
+#: more ``VAR=value`` assignments may precede the command, and one wrapper
+#: program may sit on either side of them — ``DOCKER_BUILDKIT=1 docker build .``,
+#: ``env DOCKER_BUILDKIT=1 docker build .`` and ``sudo -E
+#: DOCKER_BUILDKIT=1 docker build .`` are the same build, so a step that sets the
+#: builder's environment or reaches root must not read as no build. The reported
+#: command starts at ``docker``: neither the assignment run nor the wrapper is
+#: part of it.
 _BUILD_COMMAND = re.compile(
     rf"(?:^|[;&|({{]|\bthen\b|\bdo\b|\belse\b)\s*"
     rf"(?:{_ENVIRONMENT_ASSIGNMENT}[ \t]+)*"
-    rf"(?P<build>(?:sudo[ \t]+)?docker[ \t]+"
+    rf"(?:{_COMMAND_WRAPPER}[ \t]+(?:{_WRAPPER_OPTION}[ \t]+)*)?"
+    rf"(?:{_ENVIRONMENT_ASSIGNMENT}[ \t]+)*"
+    rf"(?P<build>docker[ \t]+"
     rf"(?P<subcommand>buildx\s+build|build)\b(?P<arguments>[^;&|\n]*))",
     re.MULTILINE,
 )
@@ -123,7 +150,8 @@ class ImageBuild:
         source: The workflow file's name.
         line: The one-based line of the ``run:`` key that carries the command.
         command: The command as written, from ``docker`` to the end of the line.
-            Any ``VAR=value`` assignment in front of ``docker`` is not part of it.
+            Neither a ``VAR=value`` assignment nor a wrapper program in front of
+            ``docker`` is part of it.
 
     """
 
@@ -324,15 +352,20 @@ def _flow_mapping_entries(value: str) -> list[tuple[str, str]]:
 def _activity_types_gate_the_head(types: list[str]) -> bool:
     """Report whether an activity-type filter runs while the head can change.
 
+    An absent filter never reaches here: the caller returns True before this
+    point. A filter that is present but names no activity (``types: []``, or a
+    ``types:`` key with no members) starts no run on the head, so it is not a
+    gate — reading it as one would let a workflow that never runs satisfy the
+    pin.
+
     Args:
-        types: The filter's members, empty when the trigger names no filter and
-            therefore runs on every documented activity.
+        types: The filter's members, as written.
 
     Returns:
-        True when the filter is absent or names a head-refreshing activity.
+        True only when the filter names a head-refreshing activity.
 
     """
-    return not types or bool(set(types) & _HEAD_ACTIVITY_TYPES)
+    return bool(set(types) & _HEAD_ACTIVITY_TYPES)
 
 
 def _block_sequence_items(lines: list[str]) -> list[str]:
@@ -871,9 +904,7 @@ class TestTheBuildStepReader:
             # what counts as the shipped image: the target is still judged from the
             # arguments after `docker build`, so a wrapped build of another
             # definition, another context, or no context stays refused.
-            pytest.param(
-                "env FOO=1 docker build -f Dockerfile.gpu .", id="wrapped-another-file"
-            ),
+            pytest.param("env FOO=1 docker build -f Dockerfile.gpu .", id="wrapped-another-file"),
             pytest.param(
                 "sudo -E FOO=1 docker build --file Dockerfile.cuda .", id="wrapped-cuda-file"
             ),
