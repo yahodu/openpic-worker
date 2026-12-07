@@ -475,14 +475,13 @@ def arm_harness(
     model_set = build_model_set(space_key=SPACE_A, dimensions=DIMENSIONS)
 
     sink = MemorySink()
+    # Boot-shaped on purpose (ADR-0029): the process logger carries no item scope.
     logger = Logger(
         sink,
         "trace",
         {
             "traceId": TRACE_ID,
             "workerId": WORKER_ID,
-            "tenantId": documents.TENANT_ID,
-            "eventId": documents.EVENT_ID,
         },
     )
     handle_clock = FixedInstantClock(ARM_INSTANT)

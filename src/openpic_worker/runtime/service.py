@@ -48,6 +48,7 @@ from openpic_worker.pipeline.arms.match_incremental import (
 from openpic_worker.pipeline.arms.selfie import SelfieArmWiring, run_selfie_item
 from openpic_worker.pipeline.dispatch import ROUTES
 from openpic_worker.pipeline.heartbeat import HeartbeatService
+from openpic_worker.pipeline.item_scope import item_logger
 from openpic_worker.pipeline.match import MatchWiring
 from openpic_worker.pipeline.scheduler import Scheduler
 from openpic_worker.pipeline.stages import reporter_for_envelope
@@ -219,10 +220,10 @@ class _Pipeline:
 
         """
         envelope = message.envelope
-        bound = self._logger.bind(tenantId=envelope.tenant_id, eventId=envelope.event_id)
+        bound = item_logger(self._logger, envelope)
         handle = self._database(envelope.tenant_id, bound)
         if envelope.kind is QueueKind.selfie:
-            await run_selfie_item(envelope, wiring=self._selfie(handle, bound, envelope))
+            await run_selfie_item(envelope, wiring=self._selfie(handle, envelope))
             return
         if envelope.kind is QueueKind.event_image:
             await run_event_image_item(envelope, wiring=self._event_image(handle, bound, envelope))
@@ -232,8 +233,8 @@ class _Pipeline:
             wiring=MatchIncrementalArmWiring(
                 profiles=ProfilesRepository(handle),
                 selfies=SelfiesRepository(handle),
-                match=self._match(handle, bound, envelope),
-                logger=bound,
+                match=self._match(handle, self._logger, envelope),
+                logger=self._logger,
             ),
         )
 
@@ -244,7 +245,8 @@ class _Pipeline:
 
         Args:
             handle: The tenant-scoped handle every repository is built from.
-            bound: The logger bound to the envelope's tenant and event.
+            bound: The logger the per-envelope collaborators are built over; the
+                arm itself is handed the process logger and binds its own entry.
             envelope: The pointer the report batch belongs to.
 
         Returns:
@@ -272,24 +274,21 @@ class _Pipeline:
                 logger=bound,
             ),
             reports=reporter_for_envelope(
-                envelope, client=self._api, logger=bound, worker_id=self._worker_id
+                envelope, client=self._api, logger=self._logger, worker_id=self._worker_id
             ),
             channel=self._channel,
             clock=self._clock,
             rng=seeded_random(_seed(envelope.id)),
             settings=self._settings,
-            logger=bound,
+            logger=self._logger,
             worker_id=self._worker_id,
         )
 
-    def _selfie(
-        self, handle: TenantRepository, bound: Logger, envelope: QueueEnvelope
-    ) -> SelfieArmWiring:
+    def _selfie(self, handle: TenantRepository, envelope: QueueEnvelope) -> SelfieArmWiring:
         """Build one selfie's wiring over the tenant's repositories.
 
         Args:
             handle: The tenant-scoped handle every repository is built from.
-            bound: The logger bound to the envelope's tenant and event.
             envelope: The pointer the report batch belongs to.
 
         Returns:
@@ -305,15 +304,15 @@ class _Pipeline:
             selfies=SelfiesRepository(handle),
             media_assets=MediaAssetsRepository(handle),
             profiles=ProfilesRepository(handle),
-            match=self._match(handle, bound, envelope),
+            match=self._match(handle, self._logger, envelope),
             reports=reporter_for_envelope(
-                envelope, client=self._api, logger=bound, worker_id=self._worker_id
+                envelope, client=self._api, logger=self._logger, worker_id=self._worker_id
             ),
             channel=self._channel,
             clock=self._clock,
             rng=seeded_random(_seed(envelope.id)),
             settings=self._settings,
-            logger=bound,
+            logger=self._logger,
             worker_id=self._worker_id,
         )
 
