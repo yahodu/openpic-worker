@@ -480,10 +480,13 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   remedy above before the merge.
   G6 is unchanged; the repository-level equivalent is the owner's "Require
   branches to be up to date before merging" toggle on the `main` ruleset, which
-  is an owner action, not an agent's, and it binds only merges that do not
-  bypass the ruleset: every board merge is `gh pr merge --admin`, so the toggle
-  cannot enforce freshness for an agent merge and the re-check above stays the
-  enforcement for board merges (measured on PR #316: 0 reviews, `BLOCKED` at
+  binds only merges that do not bypass the ruleset — every board merge is
+  `gh pr merge --admin`, so the toggle could not enforce freshness for an agent
+  merge — and the owner **declined** it on 2026-12-07 (owner card `t_b1370abb`,
+  plan cannot enforce rule sets), so **no owner action is pending** and the
+  re-check above is the sole enforcement for board merges; `--admin` is
+  authorized only after G1–G7 PASS on an up-to-date head, and a failing gate is
+  fixed and re-run, never merged (measured on PR #316: 0 reviews, `BLOCKED` at
   22:04:57Z, merged four seconds later).
 - **G2** reads **per check name**, not per rollup entry: collapse the head's
   `statusCheckRollup` to one run per **workflow-qualified** name —
