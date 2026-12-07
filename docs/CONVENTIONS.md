@@ -577,6 +577,7 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   `CI / Type check`, `CI / Tests`, `CI / Merge result (merge ref)`,
   `CI / Dependency audit (runtime)`,
   `CI / Integration (compose stack)`, `CI / E2E (compose stack)`,
+  `CI / Image build (worker)`,
   `CI / Secret scan (gitleaks)`, `PR Checks / Branch name`,
   `PR Checks / PR title (conventional commits)`,
   `PR Checks / Lockfile consistency`,
@@ -584,10 +585,11 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   `CodeQL / Detect project layout`, `Security / Dependency review`.
   **Bootstrap carve-out (G2 and G3).** Each Python name follows its own
   detector. While `CI / Detect project layout` reports no Python project
-  (`pyproject.toml` absent), the seven `CI / …` names — `CI / Lint & format`,
+  (`pyproject.toml` absent), the eight `CI / …` names — `CI / Lint & format`,
   `CI / Type check`, `CI / Tests`, `CI / Merge result (merge ref)`,
   `CI / Dependency audit (runtime)`,
-  `CI / Integration (compose stack)`, `CI / E2E (compose stack)` — report
+  `CI / Integration (compose stack)`, `CI / E2E (compose stack)`,
+  `CI / Image build (worker)` — report
   `SKIPPED` and are neither a G2
   failure nor required by G3: *not applicable*, never passing.
   `CodeQL / Analyze (python)` follows `CodeQL / Detect project

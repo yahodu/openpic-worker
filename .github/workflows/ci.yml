@@ -240,6 +240,27 @@ jobs:
         if: always()
         run: docker compose down -v
 
+  # The image is a shipped artefact, so a Dockerfile that cannot build is a merge
+  # blocker, not a CD-only surprise (conventions §10.1 G3, ADR-0031). Build only:
+  # publishing is `build-image` in cd.yml, which holds the registry credential a
+  # pull-request run does not have.
+  image-build:
+    name: Image build (worker)
+    needs: project
+    if: needs.project.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # The CPU runtime is the image's default extra (ADR-0016): one build, no
+      # `--push`, no registry output.
+      - name: Build the worker image
+        run: docker build --build-arg INFERENCE_RUNTIME=cpu --tag openpic-worker:gate .
+
   # The e2e layer runs the shipped worker end to end on the same stack with the
   # fake inference backend (conventions §3). Nothing else selects it — the
   # default `addopts` deselects the marker — so without this job a journey
