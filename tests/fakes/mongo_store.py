@@ -35,19 +35,27 @@ from typing import Any, cast
 
 from bson import ObjectId
 
-from fakes.mongo import FakeClient, FakeUpdateResult, _matches
+from fakes.mongo import FakeClient, FakeUpdateResult, _matches, _resolve
 
 __all__ = [
     "StoreCollection",
     "StoreCursor",
     "StoreDatabase",
+    "StoreFindCursor",
     "WriteRecord",
     "touched_paths",
 ]
 
+#: The one index every collection carries on a real server, so a fake that was
+#: never seeded still answers what the driver answers.
+_ID_INDEX: dict[str, Any] = {"name": "_id_", "key": [("_id", 1)], "unique": False}
+
 #: The operators this double implements; an unknown one raises rather than
 #: silently writing nothing, because a write nobody applied must never look clean.
-_OPERATORS = frozenset({"$set", "$setOnInsert", "$inc", "$addToSet"})
+#: ``$unset`` and ``$pull`` are implemented so a write that *removes* the old
+#: space is applied and then measured, instead of dying as an unknown operator and
+#: hiding which assertion it broke.
+_OPERATORS = frozenset({"$set", "$setOnInsert", "$inc", "$addToSet", "$unset", "$pull"})
 
 #: The collections whose single-row read is a work-item read: a spec measuring the
 #: arm's stage order sees the same ``read`` stage for a selfie and an event image.
@@ -133,6 +141,46 @@ def _add_to_set(target: dict[str, Any], parts: list[str], value: object) -> None
     _add_to_set(cast("dict[str, Any]", parent), parts[1:], value)
 
 
+def _unset(target: dict[str, Any], parts: list[str], value: object) -> None:
+    """Remove a field at a dotted path, as ``$unset`` does.
+
+    Args:
+        target: The document to modify.
+        parts: The path split on ``.``.
+        value: Ignored, as the driver ignores it.
+
+    """
+    del value
+    key = parts[0]
+    if len(parts) == 1:
+        target.pop(key, None)
+        return
+    child = target.get(key)
+    if isinstance(child, dict):
+        _unset(cast("dict[str, Any]", child), parts[1:], None)
+
+
+def _pull(target: dict[str, Any], parts: list[str], value: object) -> None:
+    """Remove every array element equal to ``value`` at a dotted path.
+
+    Args:
+        target: The document to modify.
+        parts: The path split on ``.``.
+        value: The element to remove.
+
+    """
+    parent: object = target
+    for part in parts[:-1]:
+        if not isinstance(parent, dict):
+            return
+        parent = parent.get(part)
+    if not isinstance(parent, dict):
+        return
+    current = parent.get(parts[-1])
+    if isinstance(current, list):
+        parent[parts[-1]] = [item for item in current if item != value]
+
+
 def _apply(document: dict[str, Any], update: Mapping[str, Any], *, inserting: bool) -> None:
     """Apply one update document to a stored document.
 
@@ -151,22 +199,34 @@ def _apply(document: dict[str, Any], update: Mapping[str, Any], *, inserting: bo
     if unknown:
         message = f"the store fake does not implement {unknown}"
         raise NotImplementedError(message)
-    set_fields = update.get("$set")
-    if isinstance(set_fields, Mapping):
-        for path, value in set_fields.items():
+    if inserting:
+        for path, value in _payload(update, "$setOnInsert").items():
             _assign(document, str(path).split("."), copy.deepcopy(value))
-    insert_fields = update.get("$setOnInsert")
-    if inserting and isinstance(insert_fields, Mapping):
-        for path, value in insert_fields.items():
-            _assign(document, str(path).split("."), copy.deepcopy(value))
-    increments = update.get("$inc")
-    if isinstance(increments, Mapping):
-        for path, amount in increments.items():
-            _increment(document, str(path).split("."), amount)
-    additions = update.get("$addToSet")
-    if isinstance(additions, Mapping):
-        for path, value in additions.items():
-            _add_to_set(document, str(path).split("."), copy.deepcopy(value))
+    for path, value in _payload(update, "$set").items():
+        _assign(document, str(path).split("."), copy.deepcopy(value))
+    for path, amount in _payload(update, "$inc").items():
+        _increment(document, str(path).split("."), amount)
+    for path, value in _payload(update, "$addToSet").items():
+        _add_to_set(document, str(path).split("."), copy.deepcopy(value))
+    for path, value in _payload(update, "$unset").items():
+        _unset(document, str(path).split("."), value)
+    for path, value in _payload(update, "$pull").items():
+        _pull(document, str(path).split("."), value)
+
+
+def _payload(update: Mapping[str, Any], operator: str) -> Mapping[str, Any]:
+    """Return one operator's payload, or an empty mapping when it is absent.
+
+    Args:
+        update: The update document the repository built.
+        operator: The operator whose payload is wanted.
+
+    Returns:
+        The mapping-shaped payload, empty when the operator is absent or scalar.
+
+    """
+    payload = update.get(operator)
+    return cast("Mapping[str, Any]", payload) if isinstance(payload, Mapping) else {}
 
 
 def _seed_equality(document: dict[str, Any], criteria: Mapping[str, Any]) -> None:
@@ -297,6 +357,13 @@ class StoreCollection:
         self.reads: list[Mapping[str, Any]] = []
         #: The rows an aggregation answers, in order.
         self.aggregate_answers: list[Mapping[str, Any]] = []
+        #: The regular indexes this collection reports, ``_id_`` included.
+        self.indexes: list[Mapping[str, Any]] = [dict(_ID_INDEX)]
+        #: The Atlas search indexes this collection reports, keyed by name.
+        self.search_indexes: list[Mapping[str, Any]] = []
+        #: Failures one ``list_search_indexes`` call spends, first one first; the
+        #: last repeats. A non-Atlas deployment is modelled by raising here.
+        self.search_index_failures: list[BaseException | None] = []
         #: Failures one aggregation call spends, first one first; the last repeats.
         self.aggregate_failures: list[BaseException | None] = []
         #: Failures one ``bulk_write`` call spends, first one first; the last repeats.
@@ -601,6 +668,166 @@ class StoreCollection:
         self._raise_if_failing()
         return sum(1 for document in self.documents if _matches(document, dict(criteria)))
 
+    def seed_indexes(self, *documents: Mapping[str, Any]) -> StoreCollection:
+        """Replace the regular-index catalogue this collection reports.
+
+        Args:
+            *documents: The driver's index documents, ``_id_`` included when the
+                caller wants it reported.
+
+        Returns:
+            This collection, so a seed chains.
+
+        """
+        self.indexes = [copy.deepcopy(dict(document)) for document in documents]
+        return self
+
+    def seed_search_indexes(self, *documents: Mapping[str, Any]) -> StoreCollection:
+        """Seed the Atlas search-index documents a read answers.
+
+        Args:
+            *documents: The documents ``list_search_indexes`` answers.
+
+        Returns:
+            This collection, so a seed chains.
+
+        """
+        self.search_indexes.extend(copy.deepcopy(dict(document)) for document in documents)
+        return self
+
+    def fail_search_indexes(self, *failures: BaseException | None) -> StoreCollection:
+        """Bind the failures ``list_search_indexes`` calls spend, last one repeating.
+
+        Args:
+            *failures: The failures, in call order.
+
+        Returns:
+            This collection, so a binding chains.
+
+        """
+        self.search_index_failures.extend(failures)
+        return self
+
+    def index_names(self) -> tuple[str, ...]:
+        """Return the names of the regular indexes this collection reports.
+
+        Returns:
+            The names, in reported order.
+
+        """
+        return tuple(str(document.get("name")) for document in self.indexes)
+
+    async def list_indexes(self) -> StoreCursor:
+        """Answer the regular index catalogue, as ``list_indexes`` does.
+
+        Returns:
+            The cursor over the seed index documents.
+
+        """
+        self.timeline.append("indexes")
+        self._raise_if_failing()
+        return StoreCursor(self.indexes)
+
+    async def list_search_indexes(self, name: str | None = None) -> StoreCursor:
+        """Answer the search-index documents, or raise the deployment's refusal.
+
+        A non-Atlas deployment refuses the ``$listSearchIndexes`` stage, which the
+        driver reports as an ``OperationFailure``; the fake replays one the caller
+        bound, so the unsupported path is measured and not assumed.
+
+        Args:
+            name: The index name to select, or ``None`` for every index.
+
+        Returns:
+            The cursor over the selected documents.
+
+        """
+        self.timeline.append("search_indexes")
+        self._raise_if_failing()
+        failure = self._spent(self.search_index_failures)
+        if failure is not None:
+            raise failure
+        return StoreCursor(
+            [
+                document
+                for document in self.search_indexes
+                if name is None or document.get("name") == name
+            ]
+        )
+
+    async def create_index(self, keys: object, **options: object) -> str:
+        """Record a create-index write, so a read-only run is measurable.
+
+        Args:
+            keys: The index key specification.
+            **options: The driver's index options, ``name`` and ``unique`` included.
+
+        Returns:
+            The index name the server would have answered.
+
+        """
+        name = str(options.get("name") or _index_name(keys))
+        self.writes.append(WriteRecord(self.name, "create_index", {}, {"keys": keys, **options}))
+        self.timeline.append("create_index")
+        self.indexes.append(
+            {
+                "name": name,
+                "key": dict(cast("list[tuple[str, int]]", keys)),
+                "unique": bool(options.get("unique", False)),
+            }
+        )
+        return name
+
+    async def drop_index(self, name: str) -> None:
+        """Record a drop-index write and remove the index.
+
+        Args:
+            name: The index name to drop.
+
+        """
+        self.writes.append(WriteRecord(self.name, "drop_index", {"name": name}, {}))
+        self.timeline.append("drop_index")
+        self.indexes = [document for document in self.indexes if document.get("name") != name]
+
+    async def drop_indexes(self) -> None:
+        """Record a drop-all-indexes write, leaving only the ``_id_`` index."""
+        self.writes.append(WriteRecord(self.name, "drop_indexes", {}, {}))
+        self.timeline.append("drop_indexes")
+        self.indexes = [dict(_ID_INDEX)]
+
+    def find(
+        self,
+        criteria: Mapping[str, Any] | None = None,
+        *args: object,
+        sort: object = None,
+        limit: int | None = None,
+    ) -> StoreFindCursor:
+        """Answer the documents a filter matches, as the driver's cursor does.
+
+        The driver returns the cursor synchronously and the rows are read with
+        ``to_list`` or ``async for``, so the fake answers the same shape.
+
+        Args:
+            criteria: The filter to evaluate, or ``None`` for every document.
+            *args: A positional sort specification, as the driver accepts.
+            sort: The sort specification, e.g. ``[("_id", 1)]``.
+            limit: The maximum number of rows to answer.
+
+        Returns:
+            The cursor over the matched rows.
+
+        """
+        filter_ = dict(criteria or {})
+        if args:
+            sort = args[0]
+        self.reads.append(filter_)
+        self.timeline.append("find")
+        self._raise_if_failing()
+        rows = [
+            copy.deepcopy(document) for document in self.documents if _matches(document, filter_)
+        ]
+        return StoreFindCursor(rows, sort=sort, limit=limit)
+
 
 def _touches(update: Mapping[str, Any], field: str) -> bool:
     """Return whether an update names a dotted field under any operator.
@@ -620,6 +847,159 @@ def _touches(update: Mapping[str, Any], field: str) -> bool:
         if any(str(key).split(".")[-1] == field for key in payload):
             return True
     return False
+
+
+class StoreFindCursor:
+    """The driver's find cursor: a sort, a limit and the rows a filter matched.
+
+    The real driver returns the cursor synchronously and reads it with ``to_list``
+    or ``async for``, so the fake answers the same shape. Sorting is applied on
+    read, and only a present field is sortable, which is all a bounded backfill
+    orders by.
+    """
+
+    def __init__(
+        self, rows: list[dict[str, Any]], *, sort: object = None, limit: int | None = None
+    ) -> None:
+        """Bind the matched rows and the cursor's initial sort and limit.
+
+        Args:
+            rows: The rows the filter matched, as stored.
+            sort: The sort specification, e.g. ``[("_id", 1)]``.
+            limit: The maximum number of rows to answer.
+
+        """
+        self._rows = rows
+        self._sort = _sort_pairs(sort)
+        self._limit = limit
+        self._position = 0
+        self._answered: list[dict[str, Any]] | None = None
+
+    def sort(self, key: object, direction: int | None = None) -> StoreFindCursor:
+        """Bind the sort specification, as the driver's cursor does.
+
+        Args:
+            key: A field name, or a list of ``(field, direction)`` pairs.
+            direction: The direction when ``key`` is a bare field name.
+
+        Returns:
+            This cursor, so a chain reads as the driver's.
+
+        """
+        self._sort = _sort_pairs(key if direction is None else [(key, direction)])
+        self._answered = None
+        return self
+
+    def limit(self, count: int) -> StoreFindCursor:
+        """Bind the maximum number of rows, as the driver's cursor does.
+
+        Args:
+            count: The row bound.
+
+        Returns:
+            This cursor, so a chain reads as the driver's.
+
+        """
+        self._limit = count
+        self._answered = None
+        return self
+
+    def _resolved(self) -> list[dict[str, Any]]:
+        """Apply the sort and the limit once, and answer the rows.
+
+        Returns:
+            The rows in answer order.
+
+        """
+        if self._answered is None:
+            rows = list(self._rows)
+            for field, direction in reversed(self._sort):
+                rows.sort(
+                    key=lambda document, name=field: cast("Any", _resolve(document, name)),
+                    reverse=direction < 0,
+                )
+            if self._limit is not None:
+                rows = rows[: self._limit]
+            self._answered = [copy.deepcopy(row) for row in rows]
+            self._position = 0
+        return self._answered
+
+    async def to_list(self, length: int | None = None) -> list[dict[str, Any]]:
+        """Return the rows, as ``AsyncCursor.to_list`` does.
+
+        Args:
+            length: The maximum number of rows, or ``None`` for every one.
+
+        Returns:
+            The answered rows, in order.
+
+        """
+        rows = self._resolved()
+        return rows if length is None else rows[:length]
+
+    def __aiter__(self) -> StoreFindCursor:
+        """Return this cursor, positioned at its first row.
+
+        Returns:
+            This cursor.
+
+        """
+        self._resolved()
+        return self
+
+    async def __anext__(self) -> dict[str, Any]:
+        """Return the next answered row, or stop.
+
+        Returns:
+            The next row.
+
+        Raises:
+            StopAsyncIteration: When every row has been answered.
+
+        """
+        rows = self._resolved()
+        if self._position >= len(rows):
+            raise StopAsyncIteration
+        row = copy.deepcopy(rows[self._position])
+        self._position += 1
+        return row
+
+
+def _sort_pairs(sort: object) -> list[tuple[str, int]]:
+    """Return a sort specification as ``(field, direction)`` pairs.
+
+    Args:
+        sort: ``None``, a field name, one ``(field, direction)`` pair, or a list
+            of them, as the driver accepts.
+
+    Returns:
+        The pairs, empty when no sort was bound.
+
+    """
+    if sort is None:
+        return []
+    if isinstance(sort, str):
+        return [(sort, 1)]
+    if isinstance(sort, tuple) and len(sort) == 2 and isinstance(sort[0], str):
+        return [(sort[0], int(sort[1]))]
+    return [
+        (str(field), int(direction)) for field, direction in cast("list[tuple[str, int]]", sort)
+    ]
+
+
+def _index_name(keys: object) -> str:
+    """Return the name MongoDB generates for an index key specification.
+
+    Args:
+        keys: ``[("imageId", 1), ("faceIndex", 1)]``.
+
+    Returns:
+        ``imageId_1_faceIndex_1``, the server's own default name.
+
+    """
+    return "_".join(
+        f"{field}_{direction}" for field, direction in cast("list[tuple[str, int]]", keys)
+    )
 
 
 @dataclass

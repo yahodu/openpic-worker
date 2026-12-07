@@ -303,7 +303,12 @@ def _matches_operator(value: object, operator: str, expected: object) -> bool:
             raise TypeError(message)
         return any(value is not MISSING and value == candidate for candidate in expected)
     if operator == "$ne":
-        return value is MISSING or value != expected
+        if value is MISSING:
+            return True
+        if isinstance(value, list | tuple):
+            # MongoDB: an array field is "not equal" only when no element is.
+            return all(candidate != expected for candidate in value)
+        return value != expected
     if operator not in _COMPARISON_OPERATORS:
         message = (
             f"the fake's filter evaluator does not implement {operator}; "
@@ -334,7 +339,14 @@ def _matches_value(value: object, condition: object) -> bool:
         )
     if value is MISSING:
         return condition is None
-    return value == condition
+    if value == condition:
+        return True
+    # MongoDB matches a scalar condition against an array field by membership, and
+    # a literal array only by equality. The coverage and backfill specs read
+    # ``spaceKeys`` that way, so the double must answer as the server does.
+    if isinstance(value, list | tuple) and not isinstance(condition, Mapping | list | tuple):
+        return any(element == condition for element in value)
+    return False
 
 
 def _matches(document: Mapping[str, Any], criteria: Mapping[str, Any]) -> bool:
