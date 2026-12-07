@@ -29,6 +29,7 @@ from fixtures.queue_contract import (
     QueueHarness,
     QueuePortConformance,
     envelope,
+    respent,
 )
 
 if TYPE_CHECKING:
@@ -93,7 +94,7 @@ class TestRedisListOrder:
     async def test_a_nacked_payload_is_claimable_behind_what_was_already_enqueued(
         self, build: Callable[[], QueueHarness]
     ) -> None:
-        """The retry lands behind the backlog, so a waiting payload is never starved."""
+        """The retry lands behind the backlog with one delivery spent, so no payload starves."""
         first, second, third = envelope(0), envelope(1), envelope(2)
 
         async with build() as harness:
@@ -104,7 +105,7 @@ class TestRedisListOrder:
             await harness.queue.nack(message.message_id)
             rest = await harness.queue.claim(HIGH_KEY, 3)
 
-        assert [claimed.envelope for claimed in rest] == [second, third, first]
+        assert [claimed.envelope for claimed in rest] == [second, third, respent(first)]
 
     async def test_two_adapters_claiming_concurrently_never_share_a_payload(
         self, build: Callable[[], QueueHarness]
