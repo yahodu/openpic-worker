@@ -365,7 +365,7 @@ def shared_cpu(process: WorkerProcess) -> Generator[None]:
     """Share one CPU with a started child and put the child in the idle class.
 
     A spec that must act inside a microsecond window — a record the child writes
-    and a reader that must act on it before the child can execute its next
+    and a reaction that must land before the child can execute its next
     statement — needs the reader that observes the record to run the moment the
     write lands, instead of racing a child that may have moved on. Sharing one CPU
     and starting the child in the idle scheduling class gives exactly that
