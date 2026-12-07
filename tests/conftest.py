@@ -58,6 +58,7 @@ WORKER_ENVIRONMENT: dict[str, str] = {
     "MAX_CONCURRENCY": "8",
     "CLAIM_BATCH_MAX": "100",
     "IDLE_MAX_BACKOFF_MS": "60000",
+    "QUEUE_PAUSE_DEPTH": "10000",
     "SHUTDOWN_GRACE_SECONDS": "25",
     "SPOOL_DIR": "/var/lib/openpic/spool",
     "SPOOL_MAX_BYTES": "10737418240",

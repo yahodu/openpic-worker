@@ -47,6 +47,7 @@ _INTEGER_BOUNDS: dict[str, tuple[int, int]] = {
     "MAX_CONCURRENCY": (1, 512),
     "CLAIM_BATCH_MAX": (1, 1000),
     "IDLE_MAX_BACKOFF_MS": (0, 600_000),
+    "QUEUE_PAUSE_DEPTH": (0, 1_000_000),
     "SHUTDOWN_GRACE_SECONDS": (1, 300),
     "SPOOL_MAX_BYTES": (1_048_576, 107_374_182_400),
     "SPOOL_MAX_AGE_SECONDS": (0, 86_400),
@@ -170,6 +171,7 @@ class Settings(BaseModel):
     max_concurrency: Annotated[int, _range("MAX_CONCURRENCY")] = 8
     claim_batch_max: Annotated[int, _range("CLAIM_BATCH_MAX")] = 100
     idle_max_backoff_ms: Annotated[int, _range("IDLE_MAX_BACKOFF_MS")] = 60_000
+    queue_pause_depth: Annotated[int, _range("QUEUE_PAUSE_DEPTH")] = 10_000
     shutdown_grace_seconds: Annotated[int, _range("SHUTDOWN_GRACE_SECONDS")] = 25
     spool_dir: Path = Path("/var/lib/openpic/spool")
     spool_max_bytes: Annotated[int, _range("SPOOL_MAX_BYTES")] = 10_737_418_240

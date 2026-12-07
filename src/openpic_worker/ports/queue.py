@@ -27,10 +27,13 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ClaimedMessage",
+    "DrainQueuePort",
     "QueueError",
     "QueuePort",
     "QueueTransportError",
     "UpstreamContractError",
+    "retire_claim",
+    "return_claim",
 ]
 
 
@@ -80,24 +83,14 @@ class ClaimedMessage(BaseModel):
     queue_key: str
 
 
-class QueuePort(Protocol):
-    """The four-method broker surface every adapter satisfies (contract §10.4)."""
+class DrainQueuePort(Protocol):
+    """The four methods a claim loop reads of a broker (contract §10.4).
 
-    provider: str
-
-    async def enqueue(self, envelope: QueueEnvelope | Mapping[str, object], queue_key: str) -> int:
-        """Push one payload and return the queue depth after the push.
-
-        Args:
-            envelope: A validated envelope or its wire mapping; a mapping is
-                validated before the wire, so a poison payload is refused locally.
-            queue_key: ``q:selfie`` or ``q:image`` (contract §10.4).
-
-        Returns:
-            The depth the broker reports after the push.
-
-        """
-        ...
+    A consumer that only drains — the scheduler — never pushes and never closes
+    the broker, so it is typed against this half of the surface: a recording
+    double that answers claims then satisfies it without pretending to be a full
+    adapter.
+    """
 
     async def claim(self, queue_key: str, max: int) -> tuple[ClaimedMessage, ...]:
         """Pop up to ``max`` payloads, oldest first, and return their claims.
@@ -156,6 +149,55 @@ class QueuePort(Protocol):
         """
         ...
 
+
+class QueuePort(DrainQueuePort, Protocol):
+    """The broker surface every adapter satisfies (contract §10.4)."""
+
+    provider: str
+
+    async def enqueue(self, envelope: QueueEnvelope | Mapping[str, object], queue_key: str) -> int:
+        """Push one payload and return the queue depth after the push.
+
+        Args:
+            envelope: A validated envelope or its wire mapping; a mapping is
+                validated before the wire, so a poison payload is refused locally.
+            queue_key: ``q:selfie`` or ``q:image`` (contract §10.4).
+
+        Returns:
+            The depth the broker reports after the push.
+
+        """
+        ...
+
     async def aclose(self) -> None:
         """Drain the adapter's client; idempotent, so the boot may close twice."""
         ...
+
+
+async def retire_claim(queue: DrainQueuePort, claim: ClaimedMessage) -> None:
+    """Ack one claim, keeping the broker's handle inside the queue seam.
+
+    Contract §10.4 confines the handle to ``processing.queueRef``, and the closed
+    list of modules that may name it is this port and its adapters, so a consumer
+    retires a claim through this helper instead of naming the handle itself.
+
+    Args:
+        queue: The port the claim came from.
+        claim: The claimed message to retire.
+
+    """
+    await queue.ack(claim.message_id)
+
+
+async def return_claim(
+    queue: DrainQueuePort, claim: ClaimedMessage, *, delay_seconds: float
+) -> None:
+    """Hand one claim back to the broker behind the current backlog.
+
+    Args:
+        queue: The port the claim came from.
+        claim: The claimed message to hand back.
+        delay_seconds: The retry delay the broker is asked to honour.
+
+    """
+    await queue.nack(claim.message_id, delay_seconds)
