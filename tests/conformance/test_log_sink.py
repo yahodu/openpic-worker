@@ -26,6 +26,15 @@ the process stdout with none either, so today a closed stdout raises ``ValueErro
 two classes at the end of this module pin the promise at the ``Logger`` boundary —
 never at the guard's location — so a guard inside ``StdoutSink.emit`` and a guard
 inside ``Logger.log`` satisfy it equally.
+
+F1c follow-up (OP-168, finding of the ``t_7e4100a1`` review of PR #333): that guard
+covers ``StdoutSink.emit`` only, and its sibling ``StdoutSink.flush`` still calls
+``sys.stdout.flush()`` with no guard of its own, so a closed stdout raises
+``ValueError`` (or ``BrokenPipeError``) out of ``Logger.flush``. The last class of
+this module pins the same promise for the flush leg — at the ``Logger`` boundary and
+on the return only, so a guard in either place satisfies it — and pins that
+``KeyboardInterrupt`` and ``SystemExit`` still propagate, so a bare
+``except BaseException`` is not a fix.
 """
 
 from __future__ import annotations
@@ -36,7 +45,7 @@ import io
 import json
 import sys
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, override
 
 import httpx
 import pytest
@@ -345,6 +354,31 @@ def _broken_pipe_stdout() -> _BrokenPipeStdout:
     return _BrokenPipeStdout(BrokenPipeError("stdout stream is closed"))
 
 
+#: The message a closed text stream reports, spelled as CPython spells it.
+_CLOSED_STREAM_REASON = "I/O operation on closed file"
+
+
+class _ClosedStringIO(io.StringIO):
+    """A ``StringIO`` that reports its closed state on ``flush``, as a real stream does.
+
+    ``io.StringIO.flush`` is a silent no-op after ``close()`` (measured on this
+    repo's CPython 3.12), while a closed text stream raises ``ValueError``; this
+    subclass restores that behaviour so the ``closed-stringio`` row measures the
+    flush failure instead of passing vacuously. ``StringIO.close`` does not call
+    ``flush``, so no unraisable is produced when the stream is collected.
+    """
+
+    @override
+    def flush(self) -> None:
+        """Fail the way a closed text stream fails a flush.
+
+        Raises:
+            ValueError: Always, because the stream is closed.
+
+        """
+        raise ValueError(_CLOSED_STREAM_REASON)
+
+
 def _closed_stringio_stdout() -> io.StringIO:
     """Return a stdout that is already closed, the ``ValueError`` case.
 
@@ -352,7 +386,7 @@ def _closed_stringio_stdout() -> io.StringIO:
         A ``StringIO`` closed before any sink writes to it.
 
     """
-    stream = io.StringIO()
+    stream = _ClosedStringIO()
     stream.close()
     return stream
 
@@ -570,4 +604,197 @@ class TestTheHealthySinkIsUnchanged:
         assert _dump(sink.records[0])["role"] == ROLE_VALUE, (
             "a healthy sink receives the caller's fields unchanged, after redaction "
             f"(conventions §6.1); got {_dump(sink.records[0])!r}"
+        )
+
+
+class _InterruptingStdout:
+    """A stdout that writes to nothing and raises one process-level error on flush.
+
+    A ``KeyboardInterrupt`` or a ``SystemExit`` is the process's own signal, not a
+    sink failure, so the flush leg must let it out unchanged.
+    """
+
+    def __init__(self, error: BaseException) -> None:
+        """Bind the error every flush raises.
+
+        Args:
+            error: The process-level error the stream raises, unchanged.
+
+        """
+        self._error = error
+
+    @property
+    def closed(self) -> bool:
+        """Report the stream as open, so only the flush failure is under test."""
+        return False
+
+    def writable(self) -> bool:
+        """Report the stream as writable."""
+        return True
+
+    def write(self, text: str) -> int:
+        """Accept one line without recording it.
+
+        Args:
+            text: The line a sink would have written.
+
+        Returns:
+            The number of characters accepted.
+
+        """
+        return len(text)
+
+    def flush(self) -> None:
+        """Raise the bound process-level error.
+
+        Raises:
+            BaseException: The bound error, unchanged.
+
+        """
+        raise self._error
+
+
+class _RecordingStdout:
+    """A healthy stdout that discards what it is handed and counts its flushes."""
+
+    def __init__(self) -> None:
+        """Start with no write and no flush recorded."""
+        self.writes: list[str] = []
+        self.flushes = 0
+
+    @property
+    def closed(self) -> bool:
+        """Report the stream as open: this is the healthy path."""
+        return False
+
+    def writable(self) -> bool:
+        """Report the stream as writable."""
+        return True
+
+    def write(self, text: str) -> int:
+        """Record one line written to the healthy stream.
+
+        Args:
+            text: The line the sink wrote.
+
+        Returns:
+            The number of characters accepted.
+
+        """
+        self.writes.append(text)
+        return len(text)
+
+    def flush(self) -> None:
+        """Count one flush of the healthy stream."""
+        self.flushes += 1
+
+
+def _keyboard_interrupt() -> KeyboardInterrupt:
+    """Return the error a Ctrl-C delivers to the process.
+
+    Returns:
+        A fresh ``KeyboardInterrupt``, never raised here.
+
+    """
+    return KeyboardInterrupt()
+
+
+def _system_exit() -> SystemExit:
+    """Return the error a deliberate process exit delivers.
+
+    Returns:
+        A fresh ``SystemExit`` with a zero status, never raised here.
+
+    """
+    return SystemExit(0)
+
+
+#: The process-level errors a flush must never swallow, parametrised the same way
+#: as the failing streams so a fix cannot pass on one of them only.
+_INTERRUPTS: tuple[Callable[[], BaseException], ...] = (
+    _keyboard_interrupt,
+    _system_exit,
+)
+
+INTERRUPT_IDS = ("keyboard-interrupt", "system-exit")
+
+
+class TestAClosedStdoutNeverFailsAFlushCaller:
+    """F1c — a closed stdout is a dropped flush, never an exception in the caller.
+
+    Conventions §6.1 states the promise for the whole port, and ``Logger.flush`` is
+    the surface a shutdown path calls, so these specs stand at that boundary and
+    assert the return and the raise only: a guard inside ``StdoutSink.flush`` and a
+    guard inside ``Logger.flush`` both satisfy them, and no spec here chooses one.
+    """
+
+    @pytest.mark.parametrize("build", _FAILING_STDOUTS, ids=FAILING_STDOUT_IDS)
+    def test_flush_returns_none_and_raises_nothing_when_stdout_is_closed(
+        self, monkeypatch: pytest.MonkeyPatch, build: Callable[[], object]
+    ) -> None:
+        """One flush against a dead stdout must return None, not raise.
+
+        Args:
+            monkeypatch: The fixture that replaces ``sys.stdout`` for this test.
+            build: The factory of the dead stream this row drives.
+
+        """
+        logger = _stdout_logger()
+        monkeypatch.setattr(sys, "stdout", build())
+
+        returned = logger.flush()
+
+        assert returned is None, (
+            "a sink that cannot flush is a dropped flush, so the port must still "
+            f"return None to its caller (conventions §6.1); got {returned!r}"
+        )
+
+    @pytest.mark.parametrize("build", _INTERRUPTS, ids=INTERRUPT_IDS)
+    def test_flush_lets_keyboard_interrupt_and_system_exit_propagate(
+        self, monkeypatch: pytest.MonkeyPatch, build: Callable[[], BaseException]
+    ) -> None:
+        """A Ctrl-C or a process exit is the process's signal, so flush re-raises it.
+
+        Args:
+            monkeypatch: The fixture that replaces ``sys.stdout`` for this test.
+            build: The factory of the process-level error this row drives.
+
+        """
+        logger = _stdout_logger()
+        error = build()
+        monkeypatch.setattr(sys, "stdout", _InterruptingStdout(error))
+
+        with pytest.raises(type(error)) as raised:
+            logger.flush()
+
+        assert raised.value is error, (
+            "a guard on the flush leg must catch only the dead-stream failures, so "
+            f"the process-level error propagates unchanged; got {raised.value!r}"
+        )
+
+    def test_flush_flushes_a_healthy_stream_once_and_writes_nothing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One flush of a healthy stream is one flush and no line of its own.
+
+        Args:
+            monkeypatch: The fixture that replaces ``sys.stdout`` for this test.
+
+        """
+        logger = _stdout_logger()
+        stream = _RecordingStdout()
+        monkeypatch.setattr(sys, "stdout", stream)
+
+        returned = logger.flush()
+
+        assert returned is None, (
+            f"the flush leg returns the sink's None (conventions §6.1); got {returned!r}"
+        )
+        assert stream.flushes == 1, (
+            "one Logger.flush() must reach the process stream exactly once, or a "
+            f"buffered stream is left unflushed; got {stream.flushes} flushes"
+        )
+        assert stream.writes == [], (
+            "stdout is written eagerly by emit, so a bare flush must not add a line "
+            f"of its own; got {stream.writes!r}"
         )
