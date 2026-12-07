@@ -880,8 +880,10 @@ class _Repository:
         if document is None:
             return None
         if not self._owns(document, event_id=event_id):
-            # A read with no event scope names its tenant only: the port refuses an
-            # item-scoped line that cannot name its event (ADR-0029).
+            # The eventless branch logs no item scope because the read has no work
+            # item of its own; the bind still names the tenant and, when the logger
+            # carries one, the event. The port refuses an item-scoped line that
+            # cannot name its event (ADR-0029).
             if event_id is None:
                 self._handle.logger.log("warn", "security.tenant_mismatch")
             else:
