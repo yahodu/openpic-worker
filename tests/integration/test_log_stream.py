@@ -208,7 +208,8 @@ def test_the_entry_point_writes_one_parseable_record_per_line(
     The run is a booted worker, not a validated environment: it reads its
     registry from the real stack, writes its ready line and runs until
     ``SIGTERM``, so the stream measured here is every line the process wrote —
-    the model-load line, the ready line, the heartbeat's outage and the drain.
+    the model-load line, the ready line, the drain, and any line the loop wrote
+    between the signal's record and the drain.
     """
     environment = booted_environment(
         worker_environment,
