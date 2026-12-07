@@ -4,7 +4,8 @@ The runbooks are prose, so the specs in `tests/docs/` cannot import them. They
 read the markdown from disk and assert over the structures the runbooks must
 carry: a fenced command block, a markdown table with named columns, a
 backticked module path, a backticked environment variable, a dotted event name,
-and the paragraph that describes the container probe.
+the paragraph that describes the container probe, and the sentences of that
+paragraph.
 
 Every reader is pure and takes text, so a spec can hand it the document it read
 without touching the filesystem a second time.
@@ -131,6 +132,44 @@ def healthcheck_paragraphs(text: str) -> tuple[str, ...]:
             paragraphs.append(stripped)
 
     return tuple(paragraphs)
+
+
+#: A sentence ends at `.`, `!` or `?` followed by whitespace. A path such as
+#: `tests/integration/test_boot.py` carries no whitespace after its dot, so it
+#: stays inside one sentence: only the space after a real terminator starts the
+#: next one. That is why `10 s` and a `.py` token never split a sentence.
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+")
+
+
+def sentences(text: str) -> tuple[str, ...]:
+    """Return the sentences of a paragraph, in document order.
+
+    A healthcheck paragraph can carry several sentences, and only one of them
+    need name the probe's mode: scoping an assertion to the paragraph lets a
+    stale sentence sit beside the mode and pass. Splitting the paragraph first
+    makes each sentence the unit of every rule over it.
+
+    The runbook is hard-wrapped, so the whitespace a sentence carries is the
+    wrap and not the text: the runs are folded to one space, which keeps a
+    reported sentence readable as one line and a reflow of the document
+    invisible to a caller.
+
+    Args:
+        text: A paragraph, normally one returned by `healthcheck_paragraphs`.
+
+    Returns:
+        One string per sentence, with its whitespace folded, and an empty
+        trailing part dropped.
+
+    """
+    found: list[str] = []
+
+    for part in _SENTENCE_BREAK.split(text):
+        folded = " ".join(str(part).split())
+        if folded:
+            found.append(folded)
+
+    return tuple(found)
 
 
 @dataclass(frozen=True)
