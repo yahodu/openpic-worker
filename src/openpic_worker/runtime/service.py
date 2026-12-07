@@ -328,7 +328,8 @@ class _Pipeline:
 
         Args:
             handle: The tenant-scoped handle the tenant repositories are built from.
-            bound: The logger bound to the envelope's tenant and event.
+            bound: The logger the wiring is built over; both call sites hand in the
+                process logger and the shared runner binds its own entry.
             envelope: The pointer the run belongs to.
 
         Returns:

@@ -263,8 +263,10 @@ idempotent, so a caller that already bound the same envelope loses nothing.
 A tenant-scoped repository handle binds its own `tenantId` (`tenant_repo` in
 `repositories/base.py`), so a mismatch or failure line names the tenant the
 handle read under even when the caller handed in the process logger. A read with
-no event scope names its tenant only and carries no `kind`/`itemId`: the port
-refuses an item-scoped line that cannot name its event.
+no event scope of its own still names the scope it was bound to — the item's
+`traceId` and `tenantId`, and for an item-bound handle the bind's `eventId` — and
+carries no `kind`/`itemId`: the port refuses an item-scoped line that cannot name
+its event.
 
 Fields are passed explicitly only where no envelope is in hand — the scheduler's
 own settlement lines.
