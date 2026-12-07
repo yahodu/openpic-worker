@@ -503,13 +503,15 @@ def _allowlist_paths(configuration: Mapping[str, object]) -> list[str]:
 
 
 def _excludes_a_source_directory_wholesale(pattern: str) -> bool:
-    """Report whether one exclusion hides a whole source tree from the scan.
+    r"""Report whether one exclusion hides a whole source tree from the scan.
 
     A pattern anchored at a source root and matching everything below it
     (``^src/.*``, ``^src/``, ``src/**``) makes the scan report green over the
     directory every credential in this repository would live in. A pattern for a
     generated subdirectory (``^src/gen/.*``) or for a documented example
-    (``(?i)example``) is a legitimate exclusion and is not reported.
+    (``(?i)example``) is a legitimate exclusion and is not reported. The
+    escaped spellings a regex may use (``\\.``, ``\\/``) are normalised first, so
+    ``^\\.github/.*`` cannot slip past the rule by escaping its dot.
 
     Args:
         pattern: One ``paths`` entry.
@@ -523,7 +525,7 @@ def _excludes_a_source_directory_wholesale(pattern: str) -> bool:
         normalised = normalised[1:]
     if normalised.endswith("$"):
         normalised = normalised[:-1]
-    normalised = normalised.replace("\\/", "/").replace("**", "*")
+    normalised = normalised.replace("\\/", "/").replace("\\.", ".").replace("**", "*")
     segments = [segment for segment in normalised.split("/")]
     root = segments[0]
     if root not in SOURCE_DIRECTORIES:
@@ -614,7 +616,8 @@ class TestSecretScanConfiguration:
             pytest.param("src/**", True, id="src-glob"),
             pytest.param("^tests/.*", True, id="tests"),
             pytest.param("^docs/.*", True, id="docs"),
-            pytest.param("^\\.github/.*", False, id="escaped-slash-spelling"),
+            pytest.param("^\\.github/.*", True, id="escaped-dot"),
+            pytest.param("^\\.github/workflows/.*", False, id="workflow-subdirectory"),
             pytest.param("^src/gen/.*", False, id="generated-subdirectory"),
             pytest.param("^docs/api/.*", False, id="documented-subdirectory"),
             pytest.param("^tests/fixtures/.*", False, id="fixture-subdirectory"),
