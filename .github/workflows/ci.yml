@@ -273,6 +273,11 @@ jobs:
       - name: Sync environment
         run: uv sync --frozen
 
+      # TEMPORARY measurement step (OP-180 split proof, throwaway branch only).
+      - name: Measure the stack-down default selection
+        continue-on-error: true
+        run: OPENPIC_UNIT_BUDGET_SECONDS=0.0001 uv run --frozen pytest -q || true
+
       - name: Seed the compose environment
         run: cp .env.example .env
 
@@ -281,6 +286,11 @@ jobs:
 
       - name: Initialise the replica set
         run: docker compose run --rm mongo-init
+
+      # TEMPORARY measurement step (OP-180 split proof, throwaway branch only).
+      - name: Measure the compose-live default selection
+        continue-on-error: true
+        run: OPENPIC_UNIT_BUDGET_SECONDS=0.0001 uv run --frozen pytest -q || true
 
       - name: Run the e2e layer
         run: uv run --frozen pytest -q -m e2e
