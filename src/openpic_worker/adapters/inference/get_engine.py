@@ -7,7 +7,8 @@ once, from the host's probe.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import importlib
+from typing import TYPE_CHECKING, cast
 
 from openpic_worker.adapters.inference.fake import FakeInferenceEngine
 from openpic_worker.adapters.inference.onnx import OnnxInferenceEngine
@@ -19,7 +20,37 @@ if TYPE_CHECKING:
     from openpic_worker.logging.port import Logger
     from openpic_worker.ports.inference import DeviceProbe, InferencePort
 
-__all__ = ["build_engine"]
+__all__ = ["OnnxDeviceProbe", "build_engine"]
+
+#: The provider the vendor runtime reports when a CUDA device is usable.
+_CUDA_PROVIDER = "CUDAExecutionProvider"
+
+
+class OnnxDeviceProbe:
+    """The production probe: the devices the vendor runtime reports as available.
+
+    The probe is only read when an accelerator is requested (``COMPUTE_GPU``), so
+    a CPU deployment never imports the vendor runtime through it. A host without
+    the optional extra reports no accelerator, which is the documented CPU
+    fallback and not a guess.
+    """
+
+    def available_devices(self) -> frozenset[Device]:
+        """Return the devices this host can run the engine on.
+
+        Returns:
+            The CPU always, and CUDA when the vendor runtime reports its provider;
+            an empty set's accelerator is never claimed (ADR-0019).
+
+        """
+        try:
+            runtime = importlib.import_module("onnxruntime")
+        except ImportError:
+            return frozenset({Device.cpu})
+        providers = cast("tuple[str, ...]", tuple(runtime.get_available_providers()))
+        if _CUDA_PROVIDER in providers:
+            return frozenset({Device.cpu, Device.cuda})
+        return frozenset({Device.cpu})
 
 
 def build_engine(settings: Settings, *, logger: Logger, probe: DeviceProbe) -> InferencePort:
