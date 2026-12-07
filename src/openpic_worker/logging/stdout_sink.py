@@ -24,17 +24,32 @@ class StdoutSink:
     def emit(self, record: LogRecord) -> None:
         """Write one record as a single line and flush it immediately.
 
+        A dead stdout drops the line instead of raising into the caller: the port
+        never fails the application (conventions §6.1).
+
         Args:
             record: The checked record the port built.
 
         """
         line = json.dumps(record.model_dump(exclude_none=True), separators=(",", ":"))
-        sys.stdout.write(f"{line}\n")
-        sys.stdout.flush()
+        try:
+            sys.stdout.write(f"{line}\n")
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            # conventions §6.1: the sink never fails its caller; a closed stream is a dropped line.
+            return
 
     def flush(self) -> None:
-        """Flush stdout; every line is already written eagerly."""
-        sys.stdout.flush()
+        """Flush stdout; every line is already written eagerly.
+
+        A dead stdout drops the flush instead of raising into the caller: the
+        port never fails the application (conventions §6.1).
+        """
+        try:
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            # conventions §6.1: the sink never fails its caller; a closed stream is a dropped flush.
+            return
 
     def close(self) -> None:
         """Leave stdout open: the process owns it, not the sink."""

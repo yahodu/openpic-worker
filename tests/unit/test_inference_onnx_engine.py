@@ -47,6 +47,12 @@ failure's type only — never the cache path, a model key, the image the engine 
 the vendor's own text (conventions §6.5, §6.6). ``TestTheReleaseFailureWarn`` measures
 that record and ``TestTheEngineLoggerSeam`` measures that ``build_engine`` hands the
 engine the logger the boot owns, so no host has to guess a leak from silence.
+
+The warn added there is itself the release path's first failure channel, and ``load``
+awaits it, so the residual the PR #282 review measured is pinned here too: a sink whose
+``emit`` raises cannot fail a load whose promoted set is already installed, and cannot
+skip the releases that follow the failing one
+(``TestTheReleaseWarnNeverFailsTheLoad``).
 """
 
 from __future__ import annotations
@@ -81,6 +87,7 @@ from fakes.inference_onnx import (
     SessionPlan,
     scrfd_outputs,
 )
+from fixtures.api_values import TRACE_ID, WORKER_ID
 from fixtures.inference_contract import build_model_set, memory_logger, solid_image_png
 from openpic_worker.adapters.inference.get_engine import build_engine
 from openpic_worker.adapters.inference.onnx import (
@@ -93,13 +100,14 @@ from openpic_worker.contracts.inference import Device
 from openpic_worker.contracts.work_items import FaceModelRole, ModelKeys
 from openpic_worker.inference.model_cache import ModelCache
 from openpic_worker.inference.registry import REQUIRED_ROLES
+from openpic_worker.logging.port import Logger
 from openpic_worker.ports.inference import ModelLoadFailed
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from openpic_worker.inference.registry import ModelSet
-    from openpic_worker.logging.port import Logger
+    from openpic_worker.logging.port import LogRecord
 
 pytestmark = pytest.mark.unit
 
@@ -1817,6 +1825,210 @@ class TestTheReleaseFailureWarn:
         assert "message" not in warning.err, (
             "the vendor's message may hold the model path, so err must carry the "
             f"failure's type alone; got {warning.err!r}"
+        )
+
+
+class BrokenSink:
+    """A sink whose every ``emit`` raises, like a process whose own stdout is closed.
+
+    Conventions §6.1 promises that a sink never raises into its caller, and
+    ``tests/conformance/test_log_sink.py`` pins that promise, but ``StdoutSink`` guards
+    only its own write and flush (PR #333, and the flush leg in the same lane, PR #336),
+    so the double models a sink that still breaks the promise — any adapter, a future
+    sink, or a shape that guard does not cover. The release path must stay safe anyway,
+    because ADR-0025's Decision says a failed close neither stops the remaining releases
+    nor fails ``load``; this double is that broken promise, handed to the engine as the
+    sink of a real ``Logger``.
+    """
+
+    def __init__(self, error: BaseException) -> None:
+        """Bind the failure every later emit raises, after recording the line.
+
+        Args:
+            error: The failure the sink raises, unchanged.
+
+        """
+        self._error = error
+        self.attempts: list[LogRecord] = []
+
+    def emit(self, record: LogRecord) -> None:
+        """Record the line, then fail the way a closed stdout does.
+
+        Args:
+            record: The checked line the logger built.
+
+        Raises:
+            BaseException: The bound failure, unchanged.
+
+        """
+        self.attempts.append(record)
+        raise self._error
+
+    def flush(self) -> None:
+        """Do nothing: this sink holds no buffer."""
+
+    def close(self) -> None:
+        """Do nothing: this sink holds no resource."""
+
+
+def _broken_logger(error: BaseException) -> tuple[Logger, BrokenSink]:
+    """Build the logger a host with a closed stdout would hand the engine.
+
+    Args:
+        error: The failure every emit raises.
+
+    Returns:
+        The logger and the sink that fails it.
+
+    """
+    sink = BrokenSink(error)
+    logger = Logger(sink, context={"traceId": TRACE_ID, "workerId": WORKER_ID})
+    return logger, sink
+
+
+class TestTheReleaseWarnNeverFailsTheLoad:
+    """F2b residual — a raise from the release warn cannot fail the load nor skip a close.
+
+    ADR-0025's Decision says "a failed close still does not stop the remaining releases,
+    still does not fail ``load``". The warn it added is the release path's first failure
+    channel and ``load`` awaits it, so a sink whose ``emit`` raises (a closed stdout in a
+    container) can turn the report of a degraded release into a failed load after the
+    promoted set is already installed, and can skip every release that follows the
+    failing one — a silent second leak, the class ADR-0025 exists to name.
+
+    Conventions §6.1 says a sink never raises into its caller, and
+    ``tests/conformance/test_log_sink.py`` pins that a sink "may never fail it", but
+    ``StdoutSink`` guards only its own two legs (PR #333, and the flush leg in the same
+    lane, PR #336), and an adapter, a future sink or a shape that guard does not cover
+    can still break the promise. That promise is the sink's, not the engine's: the
+    release path must be safe regardless, so these specs hand the engine a sink that
+    breaks it. The control spec keeps the record itself alive, so a fix cannot satisfy
+    the two failure arms by silencing the warn.
+    """
+
+    async def test_a_raising_sink_does_not_fail_the_load(self, tmp_path: Path) -> None:
+        """The promoted set is installed before the release, so the load must return.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        current, promoted = _current_and_promoted()
+        logger, sink = _broken_logger(BrokenPipeError("stdout stream is closed"))
+        harness = _harness(
+            tmp_path,
+            boxes=(_box(10, 20, 0.9),),
+            model_set=current,
+            reload_sets=(promoted,),
+            logger=logger,
+        )
+        await _loaded(harness)
+        replaced = [harness.factory.session(key) for key in _session_keys(harness)]
+        replaced[0].fail_close(RuntimeError(RELEASE_FAILURE_TEXT))
+
+        await harness.engine.load(promoted, cache=harness.cache)
+
+        detections = harness.engine.detect(_image())
+        embedding = harness.engine.embed(_image(), detections[0])
+        assert [record.event for record in sink.attempts] == [RELEASE_FAILED_EVENT], (
+            "this spec is only meaningful if the release really reached the sink, so the "
+            f"engine must attempt one {RELEASE_FAILED_EVENT!r} line; it attempted "
+            f"{[record.event for record in sink.attempts]}"
+        )
+        assert embedding.space_key == promoted.space_key, (
+            "a sink that raises while the release is reported must not take the "
+            f"promotion down: the engine must serve {promoted.space_key!r}, got "
+            f"{embedding.space_key!r}"
+        )
+        assert len(embedding.vector) == promoted.dimensions, (
+            f"the promoted set is {promoted.dimensions} wide, so its vector must be; "
+            f"got {len(embedding.vector)}"
+        )
+
+    async def test_a_raising_sink_does_not_skip_the_remaining_releases(
+        self, tmp_path: Path
+    ) -> None:
+        """The warn is written inside the release loop, so it must not end the loop.
+
+        Two of the four replaced sessions fail their close, and both are the first two
+        the loop reaches: the warn of the first must not stop the second from being
+        attempted, and it must not stop the two clean releases after them. A raising
+        close can never increment ``closes`` — the double counts only the releases that
+        returned — so ``close_threads``, its documented attempt counter, is what "the
+        release still ran" means for a session whose close failed: both failing sessions
+        keep zero returned closes and exactly one attempt, and the two clean sessions
+        after them must still be released.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        current, promoted = _current_and_promoted()
+        logger, _sink = _broken_logger(BrokenPipeError("stdout stream is closed"))
+        harness = _harness(tmp_path, model_set=current, reload_sets=(promoted,), logger=logger)
+        await _loaded(harness)
+        replaced = [harness.factory.session(key) for key in _session_keys(harness)]
+        failure = RuntimeError(RELEASE_FAILURE_TEXT)
+        replaced[0].fail_close(failure)
+        replaced[1].fail_close(failure)
+
+        await harness.engine.load(promoted, cache=harness.cache)
+
+        attempts = [len(session.close_threads) for session in replaced]
+        releases = tuple(session.closes for session in replaced)
+        assert attempts == [1, 1, 1, 1], (
+            "a warn that raises must not skip a release: every replaced session must "
+            f"still have exactly one close attempted, got {attempts}"
+        )
+        assert releases == (0, 0, 1, 1), (
+            "the failed releases are reported, never swallowed into a skipped release: "
+            "both failing sessions keep zero returned closes and the two clean sessions "
+            f"after them must be released, got {list(releases)}"
+        )
+
+    async def test_two_failed_releases_over_a_working_sink_still_warn_for_their_roles(
+        self, tmp_path: Path
+    ) -> None:
+        """The control: a sink that works still gets one warn per failed close.
+
+        Without this arm a fix could swallow the warn — a bare ``except`` around the sink
+        call, or a skipped emit — and satisfy both failure arms while ADR-0025's line
+        disappeared. This spec is green before the fix and must stay green after it.
+
+        Args:
+            tmp_path: The one writable directory the cache may use.
+
+        """
+        current, promoted = _current_and_promoted()
+        logger, sink = memory_logger()
+        harness = _harness(tmp_path, model_set=current, reload_sets=(promoted,), logger=logger)
+        await _loaded(harness)
+        failed = (FaceModelRole.landmark2d, FaceModelRole.attribute)
+        key_for_role = dict(zip(REQUIRED_ROLES, _session_keys(harness), strict=True))
+        for role in failed:
+            harness.factory.session(key_for_role[role]).fail_close(
+                RuntimeError(RELEASE_FAILURE_TEXT)
+            )
+
+        await harness.engine.load(promoted, cache=harness.cache)
+
+        warnings = [record for record in sink.records if record.event == RELEASE_FAILED_EVENT]
+        named = sorted(str(record.model_dump().get("role")) for record in warnings)
+        assert len(warnings) == len(failed), (
+            f"two failed session.close() calls must emit two {RELEASE_FAILED_EVENT!r} "
+            f"lines, got {len(warnings)}"
+        )
+        assert named == sorted(role.value for role in failed), (
+            "each failed release must still warn for its own role: expected "
+            f"{sorted(role.value for role in failed)}, got {named}"
+        )
+        assert all(record.level == "warn" for record in warnings), (
+            f"every failed release is degraded but continuing, so each line is 'warn'; "
+            f"got {[record.level for record in warnings]}"
+        )
+        assert [record.err for record in warnings] == [{"type": "RuntimeError"}] * len(failed), (
+            "every warn must carry the failure's type alone, got "
+            f"{[record.err for record in warnings]!r}"
         )
 
 

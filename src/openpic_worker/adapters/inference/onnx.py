@@ -16,6 +16,7 @@ session factory is a seam and the vendor is reached only when a real load runs.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import importlib
 import math
@@ -227,7 +228,9 @@ class OnnxInferenceEngine:
         the new set is installed; a failed one leaves the previous set open and serving
         (ADR-0015 Consequences). The release is blocking vendor work too, so it runs on
         the same one executor — behind any run already queued there — and a release that
-        raises is best effort: the promotion stands and only that session leaks.
+        raises is best effort: the promotion stands and only that session leaks. The
+        warn that names the leak is best effort for the same reason, so a sink that
+        raises there cannot fail the load or skip the releases after it (ADR-0025).
 
         Args:
             model_set: The resolved set this process serves.
@@ -300,17 +303,19 @@ class OnnxInferenceEngine:
         """
         for role, session in replaced:
             # Best effort (ADR-0015): the promoted set already serves, so nothing here
-            # may fail the load.
+            # may fail the load — not the close, and not the warn that names it
+            # (ADR-0025, conventions §6.1).
             try:
                 session.close()
             except Exception as error:
                 if self._logger is not None:
-                    self._logger.log(
-                        "warn",
-                        _RELEASE_FAILED_EVENT,
-                        role=role.value,
-                        err={"type": type(error).__name__},
-                    )
+                    with contextlib.suppress(Exception):
+                        self._logger.log(
+                            "warn",
+                            _RELEASE_FAILED_EVENT,
+                            role=role.value,
+                            err={"type": type(error).__name__},
+                        )
 
     def detect(self, image: bytes) -> tuple[FaceDetection, ...]:
         """Return the faces one image holds, letterboxed and decoded in source pixels.

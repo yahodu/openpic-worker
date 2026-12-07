@@ -31,9 +31,10 @@ starts no PR run when `main` moves, so the check alone cannot see a merge ref
 built against an older base — §10.1 G1's up-to-date rider (merge `origin/main`
 in, push, re-evaluate) is what forces the fresh run. The repository-level
 equivalent, "Require branches to be up to date before merging" on the `main`
-ruleset, is an owner action, and it binds only merges that do not bypass the
-ruleset: every board merge is `gh pr merge --admin`, so the G1 rider above
-stays the enforcement for board merges.
+ruleset, binds only merges that do not bypass the ruleset — every board merge is
+`gh pr merge --admin` — and the owner declined it on 2026-12-07 (owner card
+`t_b1370abb`, plan cannot enforce rule sets), so no owner action is pending and
+the G1 rider above stays the sole enforcement for board merges.
 
 `Detect project layout` stays. It is the switch the Python jobs hang off —
 its `python` output gates `lint`, `typecheck`, `test`, `merge-result`,
