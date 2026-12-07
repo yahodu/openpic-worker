@@ -925,6 +925,18 @@ class TestTheBuildStepReader:
                 "/usr/bin/env DOCKER_BUILDKIT=1 docker build .",
                 id="path-qualified-wrapper",
             ),
+            # An option is read; the token after it is not. `sudo -u root docker
+            # build .` and `exec -a name docker build .` are legal builds the
+            # reader deliberately refuses: nothing in the text tells the option's
+            # value from the command's own token, so the step fails loudly at the
+            # spec that owns the workflow rather than being guessed at. The third
+            # row pins the other half of that reading: an option that takes no
+            # value must not be widened into one that does, because the widening
+            # consumes the command word and reads `sudo -E echo docker build .`
+            # -- a step that only prints -- as the gate's build.
+            pytest.param("sudo -u root docker build .", id="option-takes-a-value"),
+            pytest.param("exec -a name docker build .", id="exec-name-option"),
+            pytest.param("sudo -E echo docker build .", id="option-then-a-print"),
         ],
     )
     def test_a_wrapped_build_of_anything_but_the_shipped_image_is_refused(
