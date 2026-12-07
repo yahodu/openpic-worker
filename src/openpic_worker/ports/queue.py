@@ -125,9 +125,13 @@ class DrainQueuePort(Protocol):
     async def nack(self, message_id: str, delay_seconds: float = 0.0) -> None:
         """Make a claimable payload claimable again behind the current backlog.
 
-        An unknown handle is a no-op. The guaranteed ordering is FIFO over the
-        enqueued messages: a retried payload is claimed behind everything already
-        waiting, so a retry never starves another consumer.
+        A nack spends exactly one delivery: the adapter re-pushes the payload
+        with ``Envelope.attempt`` one higher and its other nine fields untouched,
+        so the delivery budget travels with the item (ADR-0028). Every adapter
+        must rewrite ``attempt`` on a nack; the conformance suite proves it. An
+        unknown handle is a no-op and increments nothing. The guaranteed ordering
+        is FIFO over the enqueued messages: a retried payload is claimed behind
+        everything already waiting, so a retry never starves another consumer.
 
         Args:
             message_id: The handle of a message a claim returned.
@@ -193,6 +197,10 @@ async def return_claim(
     queue: DrainQueuePort, claim: ClaimedMessage, *, delay_seconds: float
 ) -> None:
     """Hand one claim back to the broker behind the current backlog.
+
+    The hand-back spends one delivery: the adapter rewrites the payload's
+    ``attempt`` by exactly one (ADR-0028), so the budget the scheduler reads on
+    the next delivery counts this one.
 
     Args:
         queue: The port the claim came from.
