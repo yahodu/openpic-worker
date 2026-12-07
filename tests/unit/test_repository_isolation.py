@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from bson import ObjectId
+from factories import build_queue_envelope
 from factories import mongo as documents
 from fakes.mongo import (
     FakeDatabase,
@@ -45,6 +46,7 @@ from openpic_worker.contracts.work_items import (
 )
 from openpic_worker.logging.memory_sink import MemorySink
 from openpic_worker.logging.port import Logger
+from openpic_worker.pipeline.item_scope import item_logger
 from openpic_worker.repositories.base import platform_repo, tenant_repo
 from openpic_worker.repositories.collections import (
     ATTENDEE_EVENT_PROFILES,
@@ -71,6 +73,7 @@ from pymongo.errors import ServerSelectionTimeoutError
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from openpic_worker.contracts.envelope import QueueEnvelope
     from openpic_worker.logging.port import LogRecord
     from openpic_worker.repositories.base import PlatformRepository, TenantRepository
 
@@ -935,6 +938,10 @@ class TestTheRepositoryEdgeNeverRendersTheConnectionString:
 BOOT_TRACE_ID = "trace-at-boot"
 BOOT_WORKER_ID = "worker-at-boot"
 
+#: The trace the item's entry binds from its envelope, so every line below it
+#: names the item and not the boot (ADR-0029).
+ITEM_TRACE_ID = "trace-of-the-item"
+
 
 def _boot_handle(database: FakeDatabase) -> tuple[MemorySink, TenantRepository]:
     """Build the boot-shaped logger and this tenant's handle over a fake driver.
@@ -953,6 +960,36 @@ def _boot_handle(database: FakeDatabase) -> tuple[MemorySink, TenantRepository]:
         {"traceId": BOOT_TRACE_ID, "workerId": BOOT_WORKER_ID},
     )
     return sink, tenant_repo(TENANT_ID, database, clock=FixedInstantClock(INSTANT), logger=logger)
+
+
+def _item_bound_handle(
+    database: FakeDatabase, envelope: QueueEnvelope
+) -> tuple[MemorySink, TenantRepository]:
+    """Build the shipped path's handle: the item's bind, then this tenant's repo.
+
+    ``runtime/service.py`` binds the process logger to the claimed envelope with
+    ``item_logger`` and hands the child to ``tenant_repo``, so the handle's
+    logger already names the item's trace, tenant and event before the handle
+    binds the tenant again.
+
+    Args:
+        database: The fake driver the handle reads through.
+        envelope: The claimed item's pointer message.
+
+    Returns:
+        The sink the handle's lines land in, and the handle itself.
+
+    """
+    sink = MemorySink()
+    process = Logger(
+        sink,
+        "trace",
+        {"traceId": BOOT_TRACE_ID, "workerId": BOOT_WORKER_ID},
+    )
+    bound = item_logger(process, envelope)
+    return sink, tenant_repo(
+        envelope.tenant_id, database, clock=FixedInstantClock(INSTANT), logger=bound
+    )
 
 
 def _mismatches(sink: MemorySink) -> list[LogRecord]:
@@ -1051,3 +1088,58 @@ class TestTheMismatchLineNamesTheHandleScope:
             f"a line that cannot name its event may not name its item; got {record.item_id!r}"
         )
         assert record.trace_id == BOOT_TRACE_ID
+
+    async def test_an_item_bound_eventless_asset_read_keeps_the_binds_event(self) -> None:
+        """The handle the worker ships names the item's event even with no event scope.
+
+        ``runtime/service.py`` builds the handle from ``item_logger``, so its
+        logger already carries the envelope's ``traceId``, ``tenantId`` and
+        ``eventId``. ``MediaAssetDoc`` has no ``eventId``, so the read takes no
+        event scope and the mismatch branch omits ``kind`` and ``itemId`` — but
+        the bind still names the event, and the port only refuses an
+        item-scoped field that has no event, never an event with no item. A
+        handle rebuilt from the process logger would strip the bind silently, so
+        the line is pinned here for what it carries, not only for what it omits.
+        """
+        database = FakeDatabase()
+        database.seed(
+            MEDIA_ASSETS,
+            documents.build_media_asset_document(contentHash=CONTENT_HASH)
+            | {"tenantId": OTHER_TENANT_ID},
+        )
+        envelope = build_queue_envelope(
+            tenant_id=TENANT_ID,
+            event_id=EVENT_ID,
+            trace_id=ITEM_TRACE_ID,
+        )
+        sink, handle = _item_bound_handle(database, envelope)
+
+        result = await MediaAssetsRepository(handle).get_by_content_hash(CONTENT_HASH)
+
+        assert result is None, "an asset another tenant stored must be refused as absent"
+        mismatches = _mismatches(sink)
+        assert len(mismatches) == 1, (
+            f"exactly one security.tenant_mismatch line is required, got {len(mismatches)}"
+        )
+        record = mismatches[0]
+        assert record.level == "warn"
+        assert record.trace_id == ITEM_TRACE_ID, (
+            "the line names the item's trace, not the process logger's; got "
+            f"{record.trace_id!r} for {ITEM_TRACE_ID!r}"
+        )
+        assert record.tenant_id == TENANT_ID, (
+            "the line names the tenant the handle read under; got "
+            f"{record.tenant_id!r} for {TENANT_ID!r}"
+        )
+        assert record.event_id == EVENT_ID, (
+            "the item's bind supplies the event, and the eventless branch drops only the "
+            f"item scope; got eventId={record.event_id!r} for {EVENT_ID!r}"
+        )
+        assert record.kind is None, f"an eventless read names no kind; got kind={record.kind!r}"
+        assert record.item_id is None, (
+            "an eventless read must not name an item, because the asset is shared across "
+            f"the tenant's events; got itemId={record.item_id!r}"
+        )
+        assert OTHER_TENANT_ID not in record.model_dump_json(), (
+            "the mismatch line must not carry the other tenant's id, or the log enumerates tenants"
+        )
