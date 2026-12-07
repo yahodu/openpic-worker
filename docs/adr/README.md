@@ -39,8 +39,9 @@ here, landing in the same pull request as the record.
 | `ADR-0027` | The coverage-instrumented suite carries its own 90 s duration ceiling | Accepted | 2026-12-06 |
 | `ADR-0028` | The attempt count is carried by the envelope | Accepted | 2026-12-07 |
 | `ADR-0029` | An item's log scope is bound once, at the item's entry | Accepted | 2026-12-07 |
+| `ADR-0030` | The plain ceiling bounds the stack-down workload | Accepted | 2026-12-07 |
 
-**Next free: 0030** — informational only. Never derive a number from this cell;
+**Next free: 0031** — informational only. Never derive a number from this cell;
 see *Allocation* below.
 
 ## Reserved numbers
