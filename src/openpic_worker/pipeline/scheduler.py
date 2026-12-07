@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
+from openpic_worker.contracts.envelope import Priority, queue_key_for
 from openpic_worker.contracts.errors import ErrorCode
 from openpic_worker.pipeline.state import (
     SchedulerState,
@@ -53,11 +54,11 @@ if TYPE_CHECKING:
     from openpic_worker.runtime.config_channel import ConfigChannel, LiveConfig
     from openpic_worker.runtime.metrics import WorkerMetrics
 
-__all__ = ["IMAGE_QUEUE", "SELFIE_QUEUE", "Scheduler"]
+__all__ = ["IMAGE_QUEUE", "SELFIE_QUEUE", "Scheduler", "claim_work"]
 
-#: The two broker keys of contract §10.4, selfie first.
-SELFIE_QUEUE = "q:selfie"
-IMAGE_QUEUE = "q:image"
+#: The two broker keys of contract §10.4, selfie first, read from the contract's own map.
+SELFIE_QUEUE = queue_key_for(Priority.high)
+IMAGE_QUEUE = queue_key_for(Priority.normal)
 
 #: The claim the loop just issued, once per claim and never per item.
 _CLAIMED_EVENT = "pipeline.batch.claimed"
@@ -69,6 +70,27 @@ _CRASHED_EVENT = "pipeline.item.failed"
 #: Scheduler decisions: the settlement of one item and one idle delay.
 _SETTLED_EVENT = "scheduler.item.completed"
 _IDLE_EVENT = "scheduler.idle"
+
+
+async def claim_work(queue: DrainQueuePort, *, max_items: int) -> tuple[ClaimedMessage, ...]:
+    """Claim the next batch, draining the high-priority queue first.
+
+    Contract §10.4: while a selfie waits the image queue is never even probed, and
+    only an empty selfie queue lets the call fall through to ``q:image``.
+
+    Args:
+        queue: The claim surface of the broker port.
+        max_items: The per-tick batch size the caller passes (``CLAIM_BATCH_MAX``).
+
+    Returns:
+        The first non-empty batch, or an empty tuple when both queues are empty.
+
+    """
+    for queue_key in (SELFIE_QUEUE, IMAGE_QUEUE):
+        claimed = await queue.claim(queue_key, max_items)
+        if claimed:
+            return claimed
+    return ()
 
 
 class Scheduler:
@@ -196,10 +218,7 @@ class Scheduler:
         if size < 1:
             return ()
         try:
-            messages = await self._queue.claim(SELFIE_QUEUE, size)
-            if messages:
-                return messages
-            return await self._queue.claim(IMAGE_QUEUE, size)
+            return await claim_work(self._queue, max_items=size)
         except UpstreamContractError:
             # The adapter already dropped the payload and warned once; a second
             # line here would report the same fact twice.

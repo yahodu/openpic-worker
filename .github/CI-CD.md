@@ -6,7 +6,7 @@ lands there through a PR, and `main` is what deploys.
 
 | Workflow | Trigger | Blocks merge | Purpose |
 | -------- | ------- | ------------ | ------- |
-| `ci.yml` | PR, push to `main` | yes | lint, format, types, tests, integration against the compose stack, runtime dependency audit, secret scan |
+| `ci.yml` | PR, push to `main` | yes | lint, format, types, tests, the merge result, integration against the compose stack, runtime dependency audit, secret scan |
 | `pr-checks.yml` | PR | yes | branch name, conventional PR title, lockfile consistency, env docs |
 | `codeql.yml` | PR, push to `main`, weekly | yes (Security tab) | static analysis of the Python surface |
 | `security.yml` | PR, push to `main`, weekly, branch-protection changes | yes (dependency review) | dependency review on PRs, OpenSSF Scorecard |
@@ -20,15 +20,25 @@ The Python surface is on the trunk — `pyproject.toml`, `uv.lock`, `src/`,
 `tests/` and the `Dockerfile` are all present — so `Detect project layout`
 emits `python=true` and the Python jobs run instead of skipping. They are the
 merge gate, not a preview of one: `CI / Lint & format`, `CI / Type check`,
-`CI / Tests`, `CI / Integration (compose stack)`,
+`CI / Tests`, `CI / Merge result (merge ref)`, `CI / Integration (compose stack)`,
 `CI / Dependency audit (runtime)` and `CI / Secret scan (gitleaks)` are
 among the names §10.1 G3 requires on a PR head, and the table above records
 `ci.yml` as blocking.
 
+`Merge result (merge ref)` checks out `refs/pull/<n>/merge` and re-runs ruff,
+format, ty, and the default test selection on the tree a squash produces. GitHub
+starts no PR run when `main` moves, so the check alone cannot see a merge ref
+built against an older base — §10.1 G1's up-to-date rider (merge `origin/main`
+in, push, re-evaluate) is what forces the fresh run. The repository-level
+equivalent, "Require branches to be up to date before merging" on the `main`
+ruleset, is an owner action, and it binds only merges that do not bypass the
+ruleset: every board merge is `gh pr merge --admin`, so the G1 rider above
+stays the enforcement for board merges.
+
 `Detect project layout` stays. It is the switch the Python jobs hang off —
-its `python` output gates `lint`, `typecheck`, `test`, `integration`, `audit`
-and `audit-dev` in `ci.yml`, `verify` in `cd.yml`, and `analyze` in
-`codeql.yml` — and §10.1 G3's bootstrap carve-out keys off the same output:
+its `python` output gates `lint`, `typecheck`, `test`, `merge-result`,
+`integration`, `audit` and `audit-dev` in `ci.yml`, `verify` in `cd.yml`, and
+`analyze` in `codeql.yml` — and §10.1 G3's bootstrap carve-out keys off the same output:
 while it reports no Python project, those names are *not applicable* under G2
 and G3 rather than passing. Removing it would take the carve-out with it, so
 it is load-bearing, not dead weight.
@@ -144,6 +154,7 @@ CI / Detect project layout
 CI / Lint & format
 CI / Type check
 CI / Tests
+CI / Merge result (merge ref)
 CI / Integration (compose stack)
 CI / Dependency audit (runtime)
 CI / Secret scan (gitleaks)

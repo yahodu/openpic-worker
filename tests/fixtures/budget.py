@@ -1,14 +1,18 @@
-"""The 60-second budget of the default suite, enforced at the end of the run.
+"""The suite's duration ceilings, enforced at the end of the run.
 
 Contract: `docs/CONVENTIONS.md` §3 — the default `pytest` run is
-`-m "not gpu and not e2e"` and must stay under 60 s.
+`-m "not gpu and not e2e"` and must stay under 60 s, and the coverage-instrumented
+run (`pytest --cov`, the command the CI `Tests` step runs) carries its own 90 s
+ceiling, because coverage's tracer inflates every measured phase (`ADR-0027`).
 
 The plugin sums every test's measured `call` phase and fails the session at exit
-when the total passes the ceiling, naming the slowest test. The ceiling governs
-the default selection only: `-m integration` is the 20-minute compose job and
-`-m e2e` is not the default run, so both must complete whatever their duration.
-`OPENPIC_UNIT_BUDGET_SECONDS` raises the ceiling for a slower machine without
-editing the harness.
+when the total passes the ceiling the run carries, naming the slowest test and, for
+an instrumented run, the instrument — a report that does not say which ceiling it
+broke cannot be read. The ceiling governs the default selection only:
+`-m integration` is the 20-minute compose job and `-m e2e` is not the default run,
+so both must complete whatever their duration. `OPENPIC_UNIT_BUDGET_SECONDS`
+overrides whichever ceiling applies, for a slower machine, without editing the
+harness.
 """
 
 from __future__ import annotations
@@ -19,10 +23,25 @@ from typing import TYPE_CHECKING
 import pytest
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
-#: The documented ceiling of the default suite, in seconds.
+#: The documented ceiling of the plain default suite, in seconds.
 DEFAULT_UNIT_BUDGET_SECONDS = 60.0
+
+#: The documented ceiling of the coverage-instrumented run, in seconds. Coverage's
+#: tracer observes every line the suite executes, so the same selection measures
+#: longer under `--cov` by a load-dependent factor: +10.9 % to +126.6 %
+#: (1.11x-2.27x) across every session recorded so far — thirteen back-to-back
+#: pairs — so the inflation is a spread, not a constant, and no narrower band
+#: reproduces across sessions.
+#: Nothing is derived from it: the 90 s is calibrated on CI's absolute instrumented
+#: run — 61.6 s on PR #297 head `3e431e7`, 63.1 s on `main` `2dfd222` and 62.7 s
+#: locally all broke 60 s (conventions §3, ADR-0027).
+COVERAGE_UNIT_BUDGET_SECONDS = 90.0
+
+#: The label an instrumented violation carries, so its ceiling is never mistaken
+#: for a regression against the plain one.
+COVERAGE_INSTRUMENT_LABEL = "coverage-instrumented run"
 
 #: The environment variable that overrides the ceiling.
 UNIT_BUDGET_ENV_VAR = "OPENPIC_UNIT_BUDGET_SECONDS"
@@ -52,17 +71,61 @@ def budget_applies_to(markexpr: str) -> bool:
     return normalised in {"", _DEFAULT_MARKEXPR}
 
 
-def budget_violation(durations: Mapping[str, float], limit_seconds: float) -> str | None:
+def coverage_requested(cov_sources: Sequence[object] | None) -> bool:
+    """Return whether the run asked for coverage instrumentation.
+
+    Args:
+        cov_sources: The `cov_source` value pytest-cov leaves on the parsed config
+            — one entry per `--cov` argument, `[True]` for a bare flag, `[]` when
+            the flag was not passed and `None` when the plugin is not installed.
+
+    Returns:
+        True when coverage was requested, so the run carries its own ceiling.
+
+    """
+    return bool(cov_sources)
+
+
+def unit_budget_seconds(*, coverage_instrumented: bool, environ: Mapping[str, str]) -> float:
+    """Return the ceiling one run carries.
+
+    Args:
+        coverage_instrumented: Whether the run asked for coverage.
+        environ: The process environment, read for the override.
+
+    Returns:
+        The value of `OPENPIC_UNIT_BUDGET_SECONDS` when it is set, otherwise the
+        instrumented ceiling for a coverage run and the plain ceiling for every
+        other run.
+
+    """
+    override = environ.get(UNIT_BUDGET_ENV_VAR)
+
+    if override is not None:
+        return float(override)
+
+    return COVERAGE_UNIT_BUDGET_SECONDS if coverage_instrumented else DEFAULT_UNIT_BUDGET_SECONDS
+
+
+def budget_violation(
+    durations: Mapping[str, float],
+    limit_seconds: float,
+    *,
+    instrument: str = "",
+) -> str | None:
     """Return the over-budget report, or ``None`` when the run fits its ceiling.
 
     Args:
         durations: Measured `call` duration per node id.
         limit_seconds: The ceiling the total must stay under.
+        instrument: The instrument the ceiling was chosen for, named in the report
+            when the run carried one.
 
     Returns:
-        A message naming the total, the ceiling and the slowest test; ``None``
-        when the total is inside the ceiling. A tie on duration breaks on the
-        lexicographically first node id, so the report is stable across runs.
+        A message naming the total, the ceiling, the instrument (when there was one)
+        and the slowest test; ``None`` when the total is inside the ceiling. A tie
+        on duration breaks on the lexicographically first node id, so the report is
+        stable across runs.
 
     """
     total = sum(durations.values())
@@ -71,11 +134,12 @@ def budget_violation(durations: Mapping[str, float], limit_seconds: float) -> st
         return None
 
     slowest = min(durations, key=lambda node: (-durations[node], node))
+    measured = f"budget: the suite took {total:.1f} s, over the {limit_seconds:g} s budget"
 
-    return (
-        f"budget: the suite took {total:.1f} s, over the {limit_seconds:g} s budget; "
-        f"slowest test: {slowest}"
-    )
+    if instrument:
+        measured = f"{measured} ({instrument})"
+
+    return f"{measured}; slowest test: {slowest}"
 
 
 def pytest_sessionstart(session: pytest.Session) -> None:
@@ -102,7 +166,7 @@ def pytest_runtest_logreport(report: pytest.TestReport) -> None:
 
 
 def pytest_sessionfinish(session: pytest.Session) -> None:
-    """Fail the session when an in-scope run broke the budget.
+    """Fail the session when an in-scope run broke the ceiling it carries.
 
     Args:
         session: The session that is finishing.
@@ -111,8 +175,13 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
     if not budget_applies_to(session.config.getoption("markexpr")):
         return
 
-    limit = float(os.environ.get(UNIT_BUDGET_ENV_VAR, DEFAULT_UNIT_BUDGET_SECONDS))
-    message = budget_violation(_durations, limit)
+    instrumented = coverage_requested(session.config.getoption("cov_source", default=None))
+    limit = unit_budget_seconds(coverage_instrumented=instrumented, environ=os.environ)
+    message = budget_violation(
+        _durations,
+        limit,
+        instrument=COVERAGE_INSTRUMENT_LABEL if instrumented else "",
+    )
 
     if message is None:
         return

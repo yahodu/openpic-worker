@@ -109,6 +109,22 @@ cannot arbitrate (ADR-0830 §7, ADR-0834 §3, ADR-0837).
   through `workflow_dispatch` — never on `pull_request`.
 - **Markers are enforced.** `unit`, `integration`, `gpu`, `e2e`, `docs`; the
   default `pytest` run is `-m "not gpu and not e2e"` and must stay under 60 s.
+  The coverage-instrumented run carries its own ceiling: `pytest --cov` — the
+  command the CI `Tests` step runs — must stay under 90 s, because coverage's
+  tracer observes every line the suite executes and inflates the measured `call`
+  total by a load-dependent factor: +10.9 % to +126.6 % (1.11×–2.27×) across
+  every session recorded so far — thirteen back-to-back pairs — so the inflation
+  is a spread, not a constant, and no narrower band reproduces across sessions;
+  the ceiling is calibrated on CI's absolute instrumented run, never on the ratio
+  (`ADR-0027` amendments).
+  Measured with every test passing: 61.6 s on PR #297 head
+  `3e431e7` (3204 tests), 63.1 s on `main` `2dfd222` (3129 tests) and 62.7 s
+  locally with the exact CI command, against a plain run of the same selection
+  that stays inside 60 s. Both ceilings are enforced by
+  `tests/fixtures/budget.py`, chosen from the command line rather than from the
+  machine, and `OPENPIC_UNIT_BUDGET_SECONDS` overrides whichever applies
+  (`ADR-0027`). A violation names the ceiling it broke and, for an instrumented
+  run, the instrument, so a report can never be read against the wrong number.
 - **Determinism.** No `sleep` for synchronisation, no wall-clock assertions, no
   ordering assumptions that the contract does not state. Time comes from an
   injected `Clock`; randomness from an injected `Random`/seeded jitter.
@@ -354,16 +370,17 @@ redaction filter is applied at the port, so no adapter can bypass it; tests in
 
 ### 8.1 Error taxonomy
 
-The worker's errors are the contract's seven reportable codes (`§10.3.3`), plus
-two codes that table does not list — `liveness_failed` and `internal_error` —
-both of which cross the boundary on the `failed` arm (`ADR-0010`):
+The worker's errors are **twelve** closed rows. **Ten** may cross the report
+boundary; the two that may not are `no_faces_detected` (a `done` verdict) and
+`lease_lost` (abandon silently). Both internal codes cross on the `failed` arm
+(`ADR-0010`), and `quality_rejected` is ADR-0026's row:
 
 | Code | Retryable | Meaning |
 |---|---|---|
 | `download_failed` | yes | transient storage failure |
 | `corrupt_image` | no | unreadable bytes |
 | `unsupported_format` | no | upload guard gap — log as a validation gap |
-| `no_faces_detected` | — | **not an error**: `done` with `faceCount: 0` |
+| `no_faces_detected` | — | **not an error**: `done` with `faceCount: 0` — `event_images` only; a selfie with zero faces is a `quality_rejected` refusal |
 | `model_load_failed` | yes | infrastructure |
 | `inference_timeout` | yes | |
 | `oom` | yes | retry elsewhere |
@@ -371,6 +388,7 @@ both of which cross the boundary on the `failed` arm (`ADR-0010`):
 | `lease_lost` | — | abandon silently, write nothing |
 | `liveness_failed` | no | terminal even if the engine says retryable |
 | `internal_error` | yes | unclassified; always logged with `err` |
+| `quality_rejected` | no | the quality gate refused the photograph; retake |
 
 ---
 
@@ -441,6 +459,32 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
 
 - **G1** `mergeable == "MERGEABLE"` and `mergeStateStatus` ∉ {`DIRTY`, `UNKNOWN`};
   re-poll up to 5 × 3 s when `UNKNOWN`.
+  **Up-to-date rider.** `MERGEABLE` alone is not enough: GitHub builds the PR's
+  merge ref only when a run starts, and a push to `main` starts no PR run, so a
+  behind-base head can carry a green rollup from a merge ref built against an
+  older `main` — the tree the squash will produce was never run. Before G1 is
+  accepted, the gate block fetches `origin/main` and then `git merge-base
+  --is-ancestor origin/main "$SHA"` must succeed; the local remote-tracking ref
+  is only as fresh as that fetch, and `HEAD` is the lander's checkout, not
+  necessarily the PR head. When it fails, merge `origin/main` into the branch,
+  push, wait for a fresh run that builds the new merge ref, and re-evaluate
+  G1–G7 on the new head. That push dismisses the standing approval, because the
+  `main` ruleset sets `pull_request.dismiss_stale_reviews_on_push: true`, so a
+  fresh approval — or the owner's `--admin` bypass — is needed before the merge.
+  **The rider is re-run immediately before `gh pr merge`**, not only when G1 is
+  accepted: a `main` push between the two lands a tree no PR run built, as on PR
+  #312, where the merge-ref job `146257623785` passed 21:37:46Z–21:38:56Z
+  against `main = e1548da`, `#310` squash `aa71b10` landed `main` at 21:41:17Z,
+  and `#312` merged at 21:43:13Z — 116 s later, behind base, on the stale PASS —
+  so its squash `b91d860` was built by no PR run; a moved `main` takes the
+  remedy above before the merge.
+  G6 is unchanged; the repository-level equivalent is the owner's "Require
+  branches to be up to date before merging" toggle on the `main` ruleset, which
+  is an owner action, not an agent's, and it binds only merges that do not
+  bypass the ruleset: every board merge is `gh pr merge --admin`, so the toggle
+  cannot enforce freshness for an agent merge and the re-check above stays the
+  enforcement for board merges (measured on PR #316: 0 reviews, `BLOCKED` at
+  22:04:57Z, merged four seconds later).
 - **G2** reads **per check name**, not per rollup entry: collapse the head's
   `statusCheckRollup` to one run per **workflow-qualified** name —
   `workflowName` + `" / "` + `name`, the spelling G3 uses; a `StatusContext`
@@ -483,7 +527,8 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   exempt on any `dependabot/` or `renovate/` head.
 - **G3** the gating name set is present on the head:
   `CI / Detect project layout`, `CI / Lint & format`,
-  `CI / Type check`, `CI / Tests`, `CI / Dependency audit (runtime)`,
+  `CI / Type check`, `CI / Tests`, `CI / Merge result (merge ref)`,
+  `CI / Dependency audit (runtime)`,
   `CI / Integration (compose stack)`,
   `CI / Secret scan (gitleaks)`, `PR Checks / Branch name`,
   `PR Checks / PR title (conventional commits)`,
@@ -492,8 +537,9 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   `CodeQL / Detect project layout`, `Security / Dependency review`.
   **Bootstrap carve-out (G2 and G3).** Each Python name follows its own
   detector. While `CI / Detect project layout` reports no Python project
-  (`pyproject.toml` absent), the five `CI / …` names — `CI / Lint & format`,
-  `CI / Type check`, `CI / Tests`, `CI / Dependency audit (runtime)`,
+  (`pyproject.toml` absent), the six `CI / …` names — `CI / Lint & format`,
+  `CI / Type check`, `CI / Tests`, `CI / Merge result (merge ref)`,
+  `CI / Dependency audit (runtime)`,
   `CI / Integration (compose stack)` — report `SKIPPED` and are neither a G2
   failure nor required by G3: *not applicable*, never passing.
   `CodeQL / Analyze (python)` follows `CodeQL / Detect project
@@ -517,6 +563,10 @@ head SHA** and pastes the output into the PR before `gh pr merge`.
   G6; the lander renumbers its own unmerged record and re-runs.
 
 ```
+# The G1 rider and the G4/G5 range read the local origin/main ref: refresh it
+# first, and paste the fetched sha beside the rest of the gate output.
+git fetch origin main
+git rev-parse origin/main
 N=<pr>; SHA=$(gh pr view "$N" --json headRefOid -q .headRefOid)
 gh pr view "$N" --json mergeable,mergeStateStatus
 gh pr view "$N" --json statusCheckRollup \
@@ -529,6 +579,9 @@ gh pr view "$N" --json statusCheckRollup -q '
    | sort_by([(.startedAt // .createdAt // ""), (.id // 0)]) | last]
   | .[] | "\(if (.workflowName // "") == "" then "" else "\(.workflowName) / " end)\(.name)\t\(.status)\t\(.conclusion)"'
 BASE=$(git merge-base "$SHA" origin/main)
+# G1 up-to-date rider: a behind-base head means the last PR run built its merge
+# ref against an older `main`; merge origin/main, push, and re-evaluate.
+git merge-base --is-ancestor origin/main "$SHA" || echo G1-STALE
 git log --format='%cI %h %s' "$BASE"..origin/main -- \
   uv.lock pyproject.toml Dockerfile .github/workflows/ci.yml
 git diff --quiet "$BASE" origin/main -- \
@@ -594,6 +647,32 @@ card stops and reports. A merge/review card that edits the file **is** a writer 
 does not qualify. Measured on PR #152 (`84dbaa0`): `t_8fe399a8` wrote and
 `t_33102b05` merged in `.worktrees/pr-size-drop` under a `parents` edge.
 
+**One card, one worktree, decided at creation time.** Every card is created with
+`workspace_kind='worktree'` and its own `<repo>/.worktrees/<card-id>` path (for
+this repository's cards, `<repo>` is `/root/openpic/openpic-worker`), and the
+creator reads the
+row back before the card leaves `todo`:
+`kanban_create(workspace_kind="worktree")` defaulted `workspace_path` to
+`/root/openpic/openpic-webapp` — the **webapp's** shared main checkout — for a card
+that edits this repository, and the row had to be repointed (comment on
+`t_9cafb196`, 2026-12-06 20:48). No card is created on another card's path. A card
+that must use an existing `dir` worktree is serialised by the graph, not by a note
+in its body (`ADR-0008`): it is created with `parents=[<the live holder>]` and
+takes the exception above — the holder's branch at the head the holder reported,
+and the entry check — or it stops and reports rather than proceed on an unknown
+tree.
+
+**Measured on the OP-175 lane, 2026-12-06.** `t_60161ec9` (FIX Critical) and
+`t_d882c7a1` (DOCS Medium) were both minted with `dir` and `.worktrees/t_b5290025`
+and both dispatched; the DOCS worker checked out
+`OP-175-task-adr-0026-citation-amendment` in the lane while the FIX worker was
+still finishing (HEAD moved `afd1544` → `33c68d3`, tree clean), and nothing was
+lost only because the implementer happened to check. `t_35ef3767` and `t_430abe6f`
+were `ready` with `dir` and the same path while `t_d882c7a1` was `running` there,
+with `t_ae446595` / `t_d5c89751` carrying the same path behind them; any dispatcher
+tick in that window would have put two workers in one checkout (`git switch` over a
+live branch, `.git/index` contention).
+
 ### 10.3 Protected agent-instruction files
 
 `AGENTS.md`, `CLAUDE.md`, `SOUL.md` and `.cursorrules` are protected. Hermes
@@ -641,7 +720,8 @@ ADR in this repo **and** an amendment request on the webapp lane.
 every outcome?**
 §10.3.2 documents `POST /internal/domain-events` as available to the worker and
 the §10.3 diagram shows the call, but the shipped report route publishes the arm
-itself (`attendee.selfie.rejected` at `report/route.ts:296`; match outcomes per
+itself (the `attendee.selfie.rejected` emit at `report/route.ts:297-318` at
+`4d77827c`, now `:307-328`, `eventKey` `:310`, at `8124b208`; match outcomes per
 ADR-0808 §3) and no worker producer exists.
 
 - **Evidence:** `openpic-webapp` `apps/web/src/app/api/v1/internal/worker/report/route.ts`,
@@ -678,24 +758,26 @@ a larger candidate set.
 - **Route:** ADR-0007 here; the durable fix is the sweep carrying the pre-claim
   watermark in the envelope (a §10.4 change), which needs a webapp lane card.
 
-**Q3 — the contract's §10.3.3 table lists nine codes; the worker reports nine
-reportable ones, two of which that table omits.**
+**Q3 — the contract's §10.3.3 table lists nine codes; the worker reports ten
+reportable ones, three of which that table omits.**
 §10.3.3 names seven reportable codes: its nine rows minus the two that are not
-errors (`no_faces_detected`, `lease_lost`). The worker reports two more —
-`liveness_failed` (retryable no) and `internal_error` (retryable yes) — and both
-cross the boundary on the `failed` arm. Neither appears in §10.3.3, yet the
-shipped reducer treats `liveness_failed` as terminal and the route accepts any
-non-empty `error.code`.
+errors (`no_faces_detected`, `lease_lost`). The worker reports three more —
+`liveness_failed` (retryable no), `internal_error` (retryable yes) and
+`quality_rejected` (retryable no, ADR-0026) — and all three cross the boundary on
+the `failed` arm. None appears in §10.3.3, yet the shipped reducer treats
+`liveness_failed` as terminal and the route accepts any non-empty `error.code`.
 
 - **Evidence:** `docs/API Contract.md` §10.3.3 (`:3515-3527` at `70bf7e1e`);
   `openpic-webapp` `apps/web/src/server/internal/worker-report.ts:72` with
-  `reduceReportItem` at `:80-104`, and
-  `apps/web/src/app/api/v1/internal/worker/report/route.ts:53-57`;
-  `tests/unit/test_contracts_errors.py:32-51` here.
-- **Until resolved:** report both on the `outcome: "failed"` arm. Without them
-  the item never goes terminal — §1.2 makes the route the owner of
+  `reduceReportItem` at `:80-104`, both at `4d77827c` and now `:99` and `:107-131`
+  at `8124b208`; and
+  `apps/web/src/app/api/v1/internal/worker/report/route.ts:53-57`, unchanged at
+  `8124b208`; `tests/unit/test_contracts_errors.py:25-38` here.
+- **Until resolved:** report all three on the `outcome: "failed"` arm. Without
+  them the item never goes terminal — §1.2 makes the route the owner of
   `processing.status`, so an expired lease requeues it forever.
-- **Route:** ADR-0010 here; ask the webapp lane to amend §10.3.3.
+- **Route:** ADR-0010 and ADR-0026 here; ask the webapp lane to amend §10.3.3
+  (card `t_338c89e5`).
 
 **Q4 — §10.3.2's report sample omits the top-level `workerId` the shipped route
 requires.**
@@ -725,10 +807,10 @@ stale rule.
 
 | Question | The divergence | Evidence | Behaviour until resolved | Route |
 |---|---|---|---|---|
-| **Q1** | Does the worker emit domain events, or does the report route publish every outcome? §10.3.2 documents `POST /internal/domain-events` as available to the worker and the §10.3 diagram shows the call; the shipped report route publishes the arm itself (`attendee.selfie.rejected` at `report/route.ts:296`, match outcomes per ADR-0808 §3) and no worker producer exists. | `openpic-webapp` `apps/web/src/app/api/v1/internal/worker/report/route.ts`, ADR-0808 §3, ADR-0830 §1 | **Report-only.** The worker opens no outbox client and emits nothing; a duplicate publisher would double-send match notifications. | ADR-0004 here; ask the webapp lane to amend §10.3.2 (remove the worker's outbox option or scope it to future events). |
+| **Q1** | Does the worker emit domain events, or does the report route publish every outcome? §10.3.2 documents `POST /internal/domain-events` as available to the worker and the §10.3 diagram shows the call; the shipped report route publishes the arm itself (the `attendee.selfie.rejected` emit at `report/route.ts:297-318` at `4d77827c`, now `:307-328`, `eventKey` `:310`, at `8124b208`; match outcomes per ADR-0808 §3) and no worker producer exists. | `openpic-webapp` `apps/web/src/app/api/v1/internal/worker/report/route.ts`, ADR-0808 §3, ADR-0830 §1 | **Report-only.** The worker opens no outbox client and emits nothing; a duplicate publisher would double-send match notifications. | ADR-0004 here; ask the webapp lane to amend §10.3.2 (remove the worker's outbox option or scope it to future events). |
 | **Q2a** | `match_incremental` has no report kind, so how is the profile projection (`status`, `matchCount`, `lastMatchRunAt`) written? The report body's discriminated union is `event_image \| selfie` only, and its lease predicate cannot match a profile row that was never leased. | `report/route.ts:70-90` (union), `report/route.ts:255-285` (pointer-guarded profile write on the selfie arm only) | The worker writes the projection directly for this kind, pointer-guarded on `activeSelfieId`, and reports nothing. | ADR-0007 here; ask for a `match_incremental` report kind or an explicit "the worker owns this projection" clause. |
 | **Q2b** | The sweep sets `lastMatchRunAt = now` **before** enqueueing, as its claim (`pipeline-sweep.ts:300-305`). The worker's incremental query uses that field as its lower bound, so the faces that triggered the run — created between the last run and the sweep's `now` — fall below it and are never scored. §10.3.1's watermark rule assumes the worker owns the write. | `apps/web/src/server/jobs/pipeline-sweep.ts` step 4; §10.3.1 "watermark rule"; schema §18.1 | Query from `lastMatchRunAt - INCREMENTAL_LOOKBACK_SECONDS` (default 300 s), relying on idempotent upserts to make re-scoring free. | ADR-0007 here; the durable fix is the sweep carrying the pre-claim watermark in the envelope (a §10.4 change), which needs a webapp lane card. |
-| **Q3** | The contract's §10.3.3 table names nine codes, two of which are not errors (`no_faces_detected`, `lease_lost`), so it names seven reportable ones. The worker reports nine: it adds `liveness_failed` (retryable no) and `internal_error` (retryable yes), both on the `failed` arm, and neither appears in §10.3.3. | `docs/API Contract.md` §10.3.3 (`:3515-3527` at `70bf7e1e`); `openpic-webapp` `worker-report.ts:72`, `report/route.ts:53-57`; `tests/unit/test_contracts_errors.py:32-51` here | Report both on the `outcome: "failed"` arm; without them the item never goes terminal (§1.2 makes the route the owner of `processing.status`) and an expired lease requeues it forever. | ADR-0010 here; ask the webapp lane to amend §10.3.3. |
+| **Q3** | The contract's §10.3.3 table names nine codes, two of which are not errors (`no_faces_detected`, `lease_lost`), so it names seven reportable ones. The worker reports ten: it adds `liveness_failed` (retryable no), `internal_error` (retryable yes) and `quality_rejected` (retryable no, ADR-0026), all on the `failed` arm, and none of them appears in §10.3.3. | `docs/API Contract.md` §10.3.3 (`:3515-3527` at `70bf7e1e`); `openpic-webapp` `worker-report.ts:72`, `report/route.ts:53-57` (both at `4d77827c`; now `worker-report.ts:99`, `reduceReportItem` `:107-131`, and `report/route.ts:53-57` unchanged, at `8124b208`); `tests/unit/test_contracts_errors.py:25-38` here | Report all three on the `outcome: "failed"` arm; without them the item never goes terminal (§1.2 makes the route the owner of `processing.status`) and an expired lease requeues it forever. | ADR-0010 and ADR-0026 here; ask the webapp lane to amend §10.3.3. |
 | **Q4** | §10.3.2's report sample shows `{ "items": [...] }` only, but the shipped body schema is `{ workerId: z.string().min(1), items }` and every item is matched against its row's `processing.workerId`: a mismatch counts in `leaseLost` and writes nothing, and a missing `workerId` fails validation before any item is read. | `report/route.ts:86-90`, `:119-159`; `apps/web/src/test/integration/internal-worker-endpoints.test.ts:17-22`; `tests/unit/test_contracts_report.py:75-97` here | Send `workerId` on every report; it is the same value the heartbeat carries (§6.3). | ADR-0010 here; ask the webapp lane to amend §10.3.2. |
 
 Two further ownership facts are **not** open — they were verified in code and are

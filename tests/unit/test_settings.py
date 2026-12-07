@@ -128,6 +128,12 @@ FIELD_CASES: tuple[tuple[str, str, object], ...] = (
     ("WATERMARK_SCALE", "25", 25),
     ("WATERMARK_VERSION", "4", 4),
     ("WATERMARK_ASSET_PATH", "/srv/openpic/watermark.png", Path("/srv/openpic/watermark.png")),
+    # the selfie quality gate (OP-175): the four bounds the gate reads, so a
+    # refusal is a configured verdict and never a literal in the arm
+    ("SELFIE_MIN_FACE_PIXELS", "160", 160),
+    ("SELFIE_MIN_BLUR_SCORE", "0.45", 0.45),
+    ("SELFIE_BRIGHTNESS_MIN", "0.25", 0.25),
+    ("SELFIE_BRIGHTNESS_MAX", "0.85", 0.85),
 )
 
 #: The defaults the documentation states, so a deployment that omits a knob is
@@ -205,6 +211,11 @@ DEFAULT_CASES: tuple[tuple[str, object], ...] = (
     ("watermark_scale", 20),
     ("watermark_version", 1),
     ("watermark_asset_path", None),
+    # the selfie quality gate (OP-175)
+    ("selfie_min_face_pixels", 100),
+    ("selfie_min_blur_score", 0.3),
+    ("selfie_brightness_min", 0.2),
+    ("selfie_brightness_max", 0.9),
 )
 
 #: U3 — the card's four bounded knobs, with the inclusive range the error must
@@ -275,6 +286,7 @@ NUMERIC_ENVIRONMENT_NAMES = (
     "WATERMARK_OPACITY",
     "WATERMARK_SCALE",
     "WATERMARK_VERSION",
+    "SELFIE_MIN_FACE_PIXELS",
 )
 
 #: U5 — the six closed selectors and their complete legal set. An unknown value
@@ -1058,6 +1070,40 @@ RETRY_JITTER_DEFAULT = 50
 #: never a value from the environment (``_reason``'s docstring).
 RETRY_JITTER_PAIR_REASON = "must not exceed the base delay"
 
+#: F3 — the three float quality knobs are scores, so each domain is the unit
+#: interval, and the brightness band's two ends are a pair rule of their own
+#: (conventions §7: "every knob is a ``Settings`` field with a range validator").
+SELFIE_MIN_BLUR_ENVIRONMENT = "SELFIE_MIN_BLUR_SCORE"
+SELFIE_BRIGHTNESS_MIN_ENVIRONMENT = "SELFIE_BRIGHTNESS_MIN"
+SELFIE_BRIGHTNESS_MAX_ENVIRONMENT = "SELFIE_BRIGHTNESS_MAX"
+SELFIE_SCORE_BOUNDS = (0.0, 1.0)
+
+#: The reason the brightness pair rule states. It is fixed text: a boot error
+#: names the two keys and never a value from the environment.
+SELFIE_BRIGHTNESS_PAIR_REASON = "must be below the maximum brightness"
+
+#: One out-of-domain value per score knob. A blur floor of 5.0 boots today and
+#: then refuses every selfie, which is the failure this table pins.
+SELFIE_SCORE_REFUSED_CASES: tuple[tuple[str, str], ...] = (
+    (SELFIE_MIN_BLUR_ENVIRONMENT, "5.0"),
+    (SELFIE_MIN_BLUR_ENVIRONMENT, "-0.1"),
+    (SELFIE_MIN_BLUR_ENVIRONMENT, "1.1"),
+    (SELFIE_BRIGHTNESS_MIN_ENVIRONMENT, "-0.1"),
+    (SELFIE_BRIGHTNESS_MIN_ENVIRONMENT, "1.1"),
+    (SELFIE_BRIGHTNESS_MAX_ENVIRONMENT, "-0.1"),
+    (SELFIE_BRIGHTNESS_MAX_ENVIRONMENT, "1.1"),
+)
+
+#: The inclusive domain ends each score knob must accept. The band's pair rule
+#: keeps ``SELFIE_BRIGHTNESS_MIN=1.0`` unusable (no maximum can exceed it), so
+#: only the ends that still leave a legal band are here.
+SELFIE_SCORE_ACCEPTED_CASES: tuple[tuple[str, str, str, float], ...] = (
+    (SELFIE_MIN_BLUR_ENVIRONMENT, "0.0", "selfie_min_blur_score", 0.0),
+    (SELFIE_MIN_BLUR_ENVIRONMENT, "1.0", "selfie_min_blur_score", 1.0),
+    (SELFIE_BRIGHTNESS_MIN_ENVIRONMENT, "0.0", "selfie_brightness_min", 0.0),
+    (SELFIE_BRIGHTNESS_MAX_ENVIRONMENT, "1.0", "selfie_brightness_max", 1.0),
+)
+
 #: A sentinel, so an absent field fails as an assertion that names it instead of
 #: surfacing as an ``AttributeError`` from the spec's own helper.
 _ABSENT = object()
@@ -1083,6 +1129,28 @@ def _declared(settings: Settings, field_name: str, environment_name: str) -> obj
             "not matching decisions"
         )
     return observed
+
+
+def _quality_knob(settings: Settings, field_name: str, environment_name: str) -> float:
+    """Return one loaded selfie quality score, naming the key it must answer to.
+
+    Args:
+        settings: The one validated environment.
+        field_name: The model field the card names.
+        environment_name: The environment key the field reads.
+
+    Returns:
+        The loaded score.
+
+    """
+    observed: object = getattr(settings, field_name, _ABSENT)
+    if observed is _ABSENT:
+        pytest.fail(
+            f"Settings must carry {field_name} (env {environment_name}): the selfie quality "
+            "gate's three scores are bounded knobs, and a score that is not a loaded field "
+            "is a literal in the arm (conventions §7)"
+        )
+    return cast("float", observed)
 
 
 class TestRetryTimingKnobs:
@@ -1315,4 +1383,110 @@ class TestRetryTimingEnvironmentTemplate:
         )
         assert f"{bounds[0]}-{bounds[1]}" in comment, (
             f"the {env_name} entry must state its range {bounds[0]}-{bounds[1]}, got {comment!r}"
+        )
+
+
+class TestTheSelfieQualityKnobsAreBounded:
+    """F3 — every quality score is bounded, and the brightness band is a pair rule."""
+
+    @pytest.mark.parametrize(
+        ("env_name", "raw_value"),
+        SELFIE_SCORE_REFUSED_CASES,
+        ids=[f"{name.lower()}-{value}" for name, value in SELFIE_SCORE_REFUSED_CASES],
+    )
+    def test_an_out_of_domain_score_is_a_boot_error_naming_key_and_domain(
+        self, worker_environment: dict[str, str], env_name: str, raw_value: str
+    ) -> None:
+        """A score is a fraction of one, so 5.0 and -0.1 must never boot."""
+        worker_environment[env_name] = raw_value
+
+        with pytest.raises(ConfigError) as error:
+            load_settings(worker_environment)
+
+        message = str(error.value)
+        lower, upper = SELFIE_SCORE_BOUNDS
+
+        assert env_name in error.value.keys, (
+            f"an out-of-domain {env_name} must be a boot error naming the key, got "
+            f"{error.value.keys}: {message}"
+        )
+        assert re.search(rf"\b{lower}\b.*\b{upper}\b", message), (
+            f"the {env_name} error must state its domain {lower}-{upper}, got {message!r}"
+        )
+
+    @pytest.mark.parametrize(
+        ("env_name", "raw_value", "field_name", "expected"),
+        SELFIE_SCORE_ACCEPTED_CASES,
+        ids=[f"{name.lower()}-{value}" for name, value, _, _ in SELFIE_SCORE_ACCEPTED_CASES],
+    )
+    def test_the_inclusive_domain_ends_are_accepted(
+        self,
+        worker_environment: dict[str, str],
+        env_name: str,
+        raw_value: str,
+        field_name: str,
+        expected: float,
+    ) -> None:
+        """Both ends of the unit interval are legal scores, so neither is truncated."""
+        worker_environment[env_name] = raw_value
+
+        settings = load_settings(worker_environment)
+
+        assert _quality_knob(settings, field_name, env_name) == expected
+
+    @pytest.mark.parametrize(
+        ("minimum", "maximum"),
+        [("0.9", "0.1"), ("0.5", "0.5")],
+        ids=["inverted", "equal"],
+    )
+    def test_a_band_whose_minimum_is_not_below_its_maximum_is_refused(
+        self, worker_environment: dict[str, str], minimum: str, maximum: str
+    ) -> None:
+        """The band rule is ``MIN < MAX``, so an inverted or empty band never boots."""
+        worker_environment[SELFIE_BRIGHTNESS_MIN_ENVIRONMENT] = minimum
+        worker_environment[SELFIE_BRIGHTNESS_MAX_ENVIRONMENT] = maximum
+
+        with pytest.raises(ConfigError) as error:
+            load_settings(worker_environment)
+
+        assert set(error.value.keys) == {
+            SELFIE_BRIGHTNESS_MIN_ENVIRONMENT,
+            SELFIE_BRIGHTNESS_MAX_ENVIRONMENT,
+        }, (
+            "a pair refusal names both ends of the band, got "
+            f"{sorted(error.value.keys)}: {error.value}"
+        )
+        assert SELFIE_BRIGHTNESS_PAIR_REASON in str(error.value), (
+            f"the pair refusal must state the rule in fixed words, got {str(error.value)!r}"
+        )
+
+    def test_the_pair_error_carries_no_value_from_the_environment(
+        self, worker_environment: dict[str, str]
+    ) -> None:
+        """A boot error names keys and never echoes the configured fractions."""
+        worker_environment[SELFIE_BRIGHTNESS_MIN_ENVIRONMENT] = "0.9"
+        worker_environment[SELFIE_BRIGHTNESS_MAX_ENVIRONMENT] = "0.1"
+
+        with pytest.raises(ConfigError) as error:
+            load_settings(worker_environment)
+
+        message = str(error.value)
+        echoed = [value for value in ("0.9", "0.1") if value in message]
+
+        assert echoed == [], f"the boot error echoes environment values: {echoed}"
+
+    def test_the_widest_legal_band_is_accepted(self, worker_environment: dict[str, str]) -> None:
+        """0.0 to 1.0 is the widest band, so neither end is tightened to keep the pair."""
+        worker_environment[SELFIE_BRIGHTNESS_MIN_ENVIRONMENT] = "0.0"
+        worker_environment[SELFIE_BRIGHTNESS_MAX_ENVIRONMENT] = "1.0"
+
+        settings = load_settings(worker_environment)
+
+        assert (
+            _quality_knob(settings, "selfie_brightness_min", SELFIE_BRIGHTNESS_MIN_ENVIRONMENT)
+            == 0.0
+        )
+        assert (
+            _quality_knob(settings, "selfie_brightness_max", SELFIE_BRIGHTNESS_MAX_ENVIRONMENT)
+            == 1.0
         )

@@ -35,8 +35,10 @@ here, landing in the same pull request as the record.
 | `ADR-0023` | A degenerate aspect ratio is a terminal media refusal, and the load line names the pack it serves | Accepted | 2026-12-04 |
 | `ADR-0024` | An engine answer that breaks the port's contract is a terminal internal error | Accepted | 2026-12-04 |
 | `ADR-0025` | A failed session release is named on one warn line through an optional logger seam | Accepted | 2026-12-04 |
+| `ADR-0026` | A quality refusal gets its own code, and the server derives the attendee reason | Accepted | 2026-12-06 |
+| `ADR-0027` | The coverage-instrumented suite carries its own 90 s duration ceiling | Accepted | 2026-12-06 |
 
-**Next free: 0026** — informational only. Never derive a number from this cell;
+**Next free: 0028** — informational only. Never derive a number from this cell;
 see *Allocation* below.
 
 ## Reserved numbers
