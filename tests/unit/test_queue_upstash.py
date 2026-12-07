@@ -44,10 +44,11 @@ implementation is written against. The contract it pins, in one place:
   claim, in their original order.
 - ``claim`` returns ``ClaimedMessage`` values carrying the envelope, the queue
   key and an opaque broker handle (``message_id``), oldest first.
-- ``ack`` retires the local claim and sends nothing; ``nack`` pushes the exact
-  payload back at the head, so it is claimed behind everything already enqueued.
-  An unknown handle is a no-op for both, because a redelivered batch may be
-  retired twice.
+- ``ack`` retires the local claim and sends nothing; ``nack`` pushes the payload
+  back at the head with ``attempt`` one higher — one delivery spent and the other
+  nine pointer fields unchanged (ADR-0028) — so it is claimed behind everything
+  already enqueued. An unknown handle is a no-op for both, because a redelivered
+  batch may be retired twice.
 - A response that breaks the pinned shape — a non-JSON body, or a ``result`` of
   the wrong type — raises ``UpstreamContractError`` and logs exactly one ``error
   queue.upstream_contract_violation`` carrying ``provider``, ``operation`` and
@@ -82,7 +83,7 @@ from fixtures.queue_builders import (
     queue_logger,
     upstash_queue,
 )
-from fixtures.queue_contract import HIGH_KEY, NORMAL_KEY, envelope
+from fixtures.queue_contract import HIGH_KEY, NORMAL_KEY, envelope, respent
 from openpic_worker.adapters.queue.upstash import UpstashQueue
 from openpic_worker.contracts.envelope import Priority, QueueEnvelope, queue_key_for
 from openpic_worker.ports.queue import QueueError, QueueTransportError, UpstreamContractError
@@ -534,7 +535,7 @@ class TestTransportClassification:
 
 
 class TestLocalClaim:
-    """U7 — ack sends nothing, nack puts the exact payload back, unknown is a no-op."""
+    """U7 — ack sends nothing, nack puts the payload back one attempt higher, unknown is a no-op."""
 
     async def test_ack_retires_the_claim_and_sends_nothing(self) -> None:
         """The broker already dropped the payload on the pop, so nothing is sent."""
@@ -551,8 +552,8 @@ class TestLocalClaim:
         assert sent_by_ack == sent_before
         assert again == ()
 
-    async def test_nack_re_pushes_the_exact_payload_at_the_head(self) -> None:
-        """The retry is the identical payload, not a re-generated one."""
+    async def test_nack_re_pushes_the_payload_with_one_more_delivery_spent(self) -> None:
+        """The retry is the same pointer with `attempt` one higher, not a re-generated one."""
         broker = FakeBroker()
         queue = upstash_queue(httpx.MockTransport(broker))
         first, second = envelope(0), envelope(1)
@@ -563,8 +564,11 @@ class TestLocalClaim:
         await queue.nack(message.message_id)
         await queue.aclose()
 
-        assert broker.commands[-1] == ["LPUSH", HIGH_KEY, first.model_dump_json()]
-        assert broker.contents(HIGH_KEY) == [first.model_dump_json(), second.model_dump_json()]
+        assert broker.commands[-1] == ["LPUSH", HIGH_KEY, respent(first).model_dump_json()]
+        assert broker.contents(HIGH_KEY) == [
+            respent(first).model_dump_json(),
+            second.model_dump_json(),
+        ]
 
     async def test_a_nacked_payload_is_claimed_behind_what_was_already_enqueued(self) -> None:
         """A retry never jumps the backlog that is already waiting."""
@@ -580,7 +584,7 @@ class TestLocalClaim:
         rest = await queue.claim(HIGH_KEY, 3)
         await queue.aclose()
 
-        assert [claimed.envelope for claimed in rest] == [second, third, first]
+        assert [claimed.envelope for claimed in rest] == [second, third, respent(first)]
 
     @pytest.mark.parametrize("operation", ["ack", "nack"], ids=["ack", "nack"])
     async def test_an_unknown_handle_is_a_no_op(self, operation: str) -> None:
@@ -739,7 +743,7 @@ class TestInstanceIsolation:
 
         assert sent_by_second == []
         assert depth_on_second == 0
-        assert first_broker.commands[-1] == ["LPUSH", HIGH_KEY, item.model_dump_json()]
+        assert first_broker.commands[-1] == ["LPUSH", HIGH_KEY, respent(item).model_dump_json()]
 
     async def test_ack_retires_the_claim_so_a_later_nack_sends_nothing(self) -> None:
         """A retired handle is unknown, so the retry cannot re-push an acked payload."""
@@ -792,8 +796,16 @@ class TestInstanceIsolation:
         await second.aclose()
 
         assert sent_by_foreign_nacks == sent_before
-        assert first_broker.commands[-1] == ["LPUSH", HIGH_KEY, first_item.model_dump_json()]
-        assert second_broker.commands[-1] == ["LPUSH", HIGH_KEY, second_item.model_dump_json()]
+        assert first_broker.commands[-1] == [
+            "LPUSH",
+            HIGH_KEY,
+            respent(first_item).model_dump_json(),
+        ]
+        assert second_broker.commands[-1] == [
+            "LPUSH",
+            HIGH_KEY,
+            respent(second_item).model_dump_json(),
+        ]
 
 
 def test_the_two_failures_share_one_base_error() -> None:
