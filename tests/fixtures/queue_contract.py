@@ -28,10 +28,14 @@ The observable contract every adapter satisfies:
 - ``claim`` returns the payloads oldest first, at most the requested count, and
   an empty tuple — never an error — when there is nothing to claim;
 - ``claim`` never returns the same payload twice, never reads a key it was not
-  asked for, and never returns a payload whose envelope is not the one enqueued;
+  asked for, and never returns a payload whose envelope is not the one enqueued
+  — the one exception being the ``attempt`` a nack spends;
 - ``ack`` retires the claim, so the payload never comes back;
 - ``nack`` makes the payload claimable again *behind* everything already
-  enqueued, which is the retry that does not starve a waiting consumer;
+  enqueued, which is the retry that does not starve a waiting consumer — and it
+  spends exactly one delivery, so the payload comes back with ``attempt`` one
+  higher and its other nine fields untouched (ADR-0028: the envelope is the one
+  carrier of an item's delivery budget);
 - ``ack`` and ``nack`` of a handle the adapter does not hold are no-ops, because
   a redelivered batch may be retired twice;
 - two adapters in one process mint distinct handles for their own claims, and a
@@ -63,6 +67,7 @@ __all__ = [
     "QueueHarness",
     "QueuePortConformance",
     "envelope",
+    "respent",
 ]
 
 #: The queue a high-priority message drains from (contract §10.4).
@@ -75,7 +80,7 @@ NORMAL_KEY = "q:image"
 PROVIDERS = frozenset({"upstash", "memory"})
 
 
-def envelope(index: int = 0) -> QueueEnvelope:
+def envelope(index: int = 0, *, attempt: int = 0) -> QueueEnvelope:
     """Return a deterministic, distinguishable envelope.
 
     The seed makes the value replayable and the overrides make two envelopes
@@ -83,6 +88,8 @@ def envelope(index: int = 0) -> QueueEnvelope:
 
     Args:
         index: The envelope's position in the batch; it selects the id.
+        attempt: The deliveries already spent when this payload arrives, as a
+            sweep re-enqueue carries them (ADR-0028).
 
     Returns:
         A validated ``QueueEnvelope`` carrying a unique ``id`` and ``traceId``.
@@ -92,7 +99,21 @@ def envelope(index: int = 0) -> QueueEnvelope:
         seed=index,
         id=f"{index + 1:024x}",
         trace_id=f"trace-{index:08x}",
+        attempt=attempt,
     )
+
+
+def respent(item: QueueEnvelope) -> QueueEnvelope:
+    """Return the envelope a nack must put back: one delivery spent, nothing else moved.
+
+    Args:
+        item: The envelope that was enqueued and then nacked.
+
+    Returns:
+        The same ten-field pointer with ``attempt`` one higher.
+
+    """
+    return item.model_copy(update={"attempt": item.attempt + 1})
 
 
 @dataclass(frozen=True)
@@ -198,7 +219,44 @@ class QueuePortConformance:
             await harness.queue.nack(claimed[0].message_id)
             rest = await harness.queue.claim(HIGH_KEY, 3)
 
-        assert [message.envelope for message in rest] == [second, third, first]
+        assert [message.envelope for message in rest] == [second, third, respent(first)]
+
+    async def test_a_nack_spends_exactly_one_delivery(
+        self, build: Callable[[], QueueHarness]
+    ) -> None:
+        """The re-push costs one delivery: ``attempt`` moves, the pointer is otherwise identical."""
+        spent = 2
+        item = envelope(0, attempt=spent)
+        backlog = envelope(1)
+
+        async with build() as harness:
+            await harness.queue.enqueue(item, HIGH_KEY)
+            await harness.queue.enqueue(backlog, HIGH_KEY)
+            claimed = await harness.queue.claim(HIGH_KEY, 1)
+            await harness.queue.nack(claimed[0].message_id)
+            after = await harness.queue.claim(HIGH_KEY, 2)
+
+        order = [message.envelope.id for message in after]
+        assert order == [backlog.id, item.id], (
+            "a nack keeps the payload behind the backlog, so the retry is claimed after "
+            f"everything already enqueued; got {order}"
+        )
+        replayed = after[1].envelope
+        assert replayed.attempt == spent + 1, (
+            "a nack spends exactly one delivery, so the payload comes back with `attempt` one "
+            f"higher than the {spent} it was enqueued with; got attempt={replayed.attempt}"
+        )
+        enqueued_fields = item.model_dump(exclude={"attempt"})
+        replayed_fields = replayed.model_dump(exclude={"attempt"})
+        changed = {
+            name: (enqueued_fields[name], replayed_fields[name])
+            for name in enqueued_fields
+            if enqueued_fields[name] != replayed_fields[name]
+        }
+        assert replayed_fields == enqueued_fields, (
+            "a nack moves `attempt` and nothing else: the other nine pointer fields are the "
+            f"ones enqueued; changed {changed}"
+        )
 
     async def test_ack_of_an_unknown_handle_is_a_no_op(
         self, build: Callable[[], QueueHarness]
@@ -341,5 +399,5 @@ class QueuePortConformance:
 
         assert after_the_foreign_nacks_on_one == ()
         assert after_the_foreign_nacks_on_two == ()
-        assert [message.envelope for message in requeued_on_one] == [first_item]
-        assert [message.envelope for message in requeued_on_two] == [second_item]
+        assert [message.envelope for message in requeued_on_one] == [respent(first_item)]
+        assert [message.envelope for message in requeued_on_two] == [respent(second_item)]

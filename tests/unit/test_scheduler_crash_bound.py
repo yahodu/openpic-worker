@@ -29,11 +29,12 @@ What a retry boundary needs, and what this module fixes:
 
 Two harness decisions make the measurement honest. The broker is
 ``fakes.redelivering_queue.RedeliveringQueue``: a nack re-pushes the payload it
-held, which is what both shipped adapters do, so the envelope comes back
-byte-identical (``attempt`` included) and the ceiling cannot be faked by a broker
-that helpfully increments a counter the worker never reads. The handler is the
-scenario's scripted failure, so the loop is the object under test and the arm is
-not in the way.
+held with ``attempt`` one higher, which is what both shipped adapters do
+(ADR-0028), so the envelope comes back with one delivery spent. The loop's own
+count and the envelope therefore advance together today, which is why these
+verdicts do not move when the budget becomes the envelope's alone. The handler is
+the scenario's scripted failure, so the loop is the object under test and the arm
+is not in the way.
 
 The pin drives the in-process scheduler harness the scheduler specs already use
 (``fixtures.scheduler_scenario``) rather than the compose stack: the defect is in
