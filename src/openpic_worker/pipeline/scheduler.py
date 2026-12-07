@@ -20,13 +20,15 @@ capped by ``IDLE_MAX_BACKOFF_MS`` on the idle path.
 The arms own the one ``info`` line per item; the scheduler logs the claim at
 ``info`` and its own decisions at ``debug``, so no fact is reported twice.
 
-A crashed item spends the live configuration's ``maxAttempts`` budget: the loop
-hands it back for that many deliveries, then retires it as abandoned with one
-``warn`` (``pipeline.item.abandoned``) and claims the next item. The ceiling is
-``LiveConfig.max_attempts`` and nothing else: the loop keeps its own delivery
-count keyed by ``envelope.id``, because both shipped adapters nack by re-pushing
-the payload they held, so ``Envelope.attempt`` cannot grow across a worker-driven
-retry. The nack delay is the item's own delivery number, so it grows.
+A crashed item spends the live configuration's ``maxAttempts`` budget — counted
+from the ``attempt`` the envelope already carries, so a sweep-re-enqueued item
+does not get a fresh one. The loop hands the item back until that budget is spent,
+then retires it as abandoned with one ``warn`` (``pipeline.item.abandoned``) and
+claims the next item. ``LiveConfig.max_attempts`` is the ceiling: the loop also
+keeps its own delivery count keyed by ``envelope.id``, because both shipped
+adapters nack by re-pushing the payload they held, so ``Envelope.attempt`` cannot
+grow across a worker-driven retry. The nack delay is the item's attempt number, so
+it grows.
 """
 
 from __future__ import annotations
@@ -296,10 +298,12 @@ class Scheduler:
         """Settle one crashed item: hand it back, or abandon it once its budget is spent.
 
         The ceiling is ``live.max_attempts``, read from the config channel itself.
-        The delivery count is the loop's own, keyed by ``envelope.id``: both
-        shipped adapters nack by re-pushing the payload they held, so
-        ``Envelope.attempt`` stays what the producer wrote and can never count a
-        worker-driven retry. The nack delay follows that delivery count, so the
+        The item's prior attempts are the larger of the count the loop keeps and
+        the ``attempt`` the envelope carries, so an item the sweep re-enqueued does
+        not get a fresh budget. The loop keeps its own count keyed by
+        ``envelope.id`` because both shipped adapters nack by re-pushing the
+        payload they held, so ``Envelope.attempt`` cannot grow across a
+        worker-driven retry. The nack delay follows the attempt number, so the
         back-off grows instead of repeating the first delay.
 
         Args:
@@ -309,10 +313,9 @@ class Scheduler:
 
         """
         envelope = message.envelope
-        attempt = self._attempts.get(envelope.id, 0) + 1
-        self._attempts[envelope.id] = attempt
-        if attempt > live.max_attempts:
-            del self._attempts[envelope.id]
+        spent = max(self._attempts.get(envelope.id, 0), envelope.attempt)
+        if spent >= live.max_attempts:
+            self._attempts.pop(envelope.id, None)
             self._logger.log(
                 "warn",
                 _ABANDONED_EVENT,
@@ -325,8 +328,9 @@ class Scheduler:
             )
             await retire_claim(self._queue, message)
         else:
+            self._attempts[envelope.id] = spent + 1
             delay = backoff_delay_seconds(
-                build_retry_policy(live=live, settings=self._settings), attempt, rng=self._rng
+                build_retry_policy(live=live, settings=self._settings), spent + 1, rng=self._rng
             )
             self._logger.error(
                 _CRASHED_EVENT,
