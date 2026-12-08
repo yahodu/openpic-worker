@@ -954,6 +954,5 @@ uv run python -m openpic_worker.admin.index_check
 ```
 
 Document map: `AGENTS.md` (agent entry point) · `docs/CONVENTIONS.md` (this file)
-· `docs/adr/` (decisions) · `docs/user-stories/` (the delivery plan)
-· `docs/runbook/` (operator runbooks: `operations.md`, `provider-swap.md`,
-`model-swap.md`) · `.github/pull_request_template.md` (PR + DoD).
+· `docs/adr/` (decisions) · `docs/runbook/` (operator runbooks: `operations.md`,
+`provider-swap.md`, `model-swap.md`) · `.github/pull_request_template.md` (PR + DoD).
