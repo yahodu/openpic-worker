@@ -101,6 +101,62 @@ _TEMPLATE_SECTION = re.compile(r"^#\s*-{2,}\s*(?P<label>.+?)\s*-{2,}\s*$")
 #: documents link syntax would carry it inside a fence.
 FENCED_ANCHOR = "lets-bootstrap-this"
 
+#: A document whose tables sit on both sides of two `<details>` blocks: an
+#: ungrouped table before the first block, one between the two blocks and one
+#: after the last, plus one table inside each block. It is small enough to read
+#: in a failure message and it puts the block order and the document order at
+#: odds, which is the only way to tell the two readers apart.
+GROUPED_DOCUMENT = """\
+| Variable | Required | Default |
+| --- | --- | --- |
+| `OUTSIDE_EARLY` | no | *(unset)* |
+
+<details>
+<summary><strong>Worker lifecycle</strong></summary>
+
+| Variable | Required | Default |
+| --- | --- | --- |
+| `INNER_LIFECYCLE` | yes | `8` |
+
+</details>
+
+| Variable | Required | Default |
+| --- | --- | --- |
+| `OUTSIDE_BETWEEN` | no | `true` |
+
+<details>
+<summary><strong>docker compose only</strong></summary>
+
+| Variable | Required | Default |
+| --- | --- | --- |
+| `UPSTASH_REDIS_REST_URL` | yes | *(unset)* |
+
+</details>
+
+| Variable | Required | Default |
+| --- | --- | --- |
+| `OUTSIDE_LATE` | no | `/var/lib/openpic/spool` |
+"""
+
+#: One variable documented outside a `<details>` block first and inside one
+#: later. "Keeps the later row" and "keeps the row the reader met last" are the
+#: same rule on a document in order and opposite rules on a reordered sequence.
+OUTSIDE_THEN_INSIDE_DOCUMENT = """\
+| Variable | Required | Default |
+| --- | --- | --- |
+| `DUPLICATED_VARIABLE` | no | *(unset)* |
+
+<details>
+<summary><strong>Worker lifecycle</strong></summary>
+
+| Variable | Required | Default |
+| --- | --- | --- |
+| `DUPLICATED_VARIABLE` | yes | `7` |
+
+</details>
+"""
+
+
 
 class VariableRow(NamedTuple):
     """One table row that documents an environment variable."""
@@ -300,29 +356,38 @@ def _summary_label(body: str) -> str:
 
 
 def _tables_by_group(text: str) -> tuple[tuple[str, Table], ...]:
-    """Pair every table with the `<details>` group it sits in.
+    """Pair every table with the `<details>` group it sits in, in document order.
 
     The group is the block's summary, so a table is read as "the rows under
     `docker compose only`" rather than as "a table whose header happens to look
     like that one".
 
+    The walk advances one segment at a time — the text before a block, the
+    block's body, the text after it — and pairs each segment's tables with the
+    label that applies where they sit. Collecting the blocks first and the
+    outside text afterwards would return every grouped table ahead of every
+    ungrouped one, and `_rows_by_variable` keeps the later row: a variable
+    documented outside and again inside would then resolve to the outside row
+    whatever the order the document wrote them in.
+
     Args:
         text: A markdown document.
 
     Returns:
-        One `(label, table)` pair per table: the tables inside `<details>` blocks
-        first, in block order, then the tables outside them under the empty
-        label.
+        One `(label, table)` pair per table, in document order, with the empty
+        label for a table outside every `<details>` block.
 
     """
     grouped: list[tuple[str, Table]] = []
+    cursor = 0
 
     for block in _DETAILS_BLOCK.finditer(text):
-        body = block.group("body")
-        label = _summary_label(body)
-        grouped.extend((label, table) for table in tables(body))
+        grouped.extend(("", table) for table in tables(text[cursor : block.start()]))
+        label = _summary_label(block.group("body"))
+        grouped.extend((label, table) for table in tables(block.group("body")))
+        cursor = block.end()
 
-    grouped.extend(("", table) for table in tables(_DETAILS_BLOCK.sub("\n\n", text)))
+    grouped.extend(("", table) for table in tables(text[cursor:]))
 
     return tuple(grouped)
 
@@ -698,6 +763,55 @@ class TestNoDuplicateRows:
             "README.md must document each variable in exactly one table row: a reader keyed "
             "by name keeps only the later row, so a duplicate above the real row is never "
             f"read and its stale Default goes uncontradicted; documented twice: {duplicated}"
+        )
+
+
+class TestTableOrder:
+    """E1 — the table readers keep the document's order, so "later" means later."""
+
+    def test_tables_by_group_lists_every_table_where_the_document_puts_it(self) -> None:
+        """A grouped table is returned where it sits, not ahead of every ungrouped one."""
+        seen = [(label, table.rows[0][0]) for label, table in _tables_by_group(GROUPED_DOCUMENT)]
+
+        assert seen == [
+            ("", "`OUTSIDE_EARLY`"),
+            ("Worker lifecycle", "`INNER_LIFECYCLE`"),
+            ("", "`OUTSIDE_BETWEEN`"),
+            ("docker compose only", "`UPSTASH_REDIS_REST_URL`"),
+            ("", "`OUTSIDE_LATE`"),
+        ], (
+            "_tables_by_group must return every table in document order, each carrying the "
+            "summary of the <details> block it sits in; collecting the blocks first puts every "
+            "grouped table ahead of every ungrouped one, and _rows_by_variable keeps the later "
+            "row, so the sequence decides which duplicate survives"
+        )
+
+    def test_the_readme_table_sequence_is_the_document_order(self, readme: str) -> None:
+        """The readers' sequence names the README's tables in the order it holds them."""
+        seen = tuple(table for _, table in _tables_by_group(readme))
+
+        assert seen == tables(readme), (
+            "README.md's tables must come back from _tables_by_group in the order the document "
+            "holds them, so a duplicate row is attributed to the row written later; the "
+            "document's first table sits above every <details> block, so a grouped-first "
+            "sequence reorders the whole list"
+        )
+
+    def test_a_variable_documented_earlier_outside_resolves_to_the_later_inside_row(self) -> None:
+        """A duplicate outside (earlier) and inside (later) must resolve to the inside row."""
+        found = _rows_by_variable(OUTSIDE_THEN_INSIDE_DOCUMENT).get("DUPLICATED_VARIABLE")
+
+        assert found is not None, (
+            "the fixture document documents DUPLICATED_VARIABLE twice, so the resolving reader "
+            "must return a row"
+        )
+        table, row = found
+
+        assert table.cell(row, "default") == "`7`", (
+            "_rows_by_variable keeps the later row, and the later row is the one inside the "
+            "<details> block; a grouped-first sequence hands back the outside row the document "
+            "wrote earlier, which is the stale answer TestNoDuplicateRows exists to catch: the "
+            f"kept Default cell reads {table.cell(row, 'default')!r}"
         )
 
 
