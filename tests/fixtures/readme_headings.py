@@ -66,6 +66,43 @@ def unfenced_lines(text: str) -> tuple[tuple[int, str], ...]:
     return tuple(lines)
 
 
+def fenced_spans(text: str) -> tuple[tuple[int, int], ...]:
+    """Return the offset range of every fenced code block, fences included.
+
+    `unfenced_lines` answers "is this line prose?"; a reader that pairs
+    delimiters across the document needs the same answer as offsets, because it
+    keeps or drops a match by where the match starts. Both readings come from
+    this one fence rule, so a fence shape the line walk treats as content is
+    content for the span reader as well.
+
+    Args:
+        text: A markdown document.
+
+    Returns:
+        One `(start, end)` pair per fenced block, in document order, with the
+        opening and closing fence lines inside the range. An opening fence with
+        no closing one runs to the end of the document.
+
+    """
+    spans: list[tuple[int, int]] = []
+    opening: int | None = None
+    offset = 0
+
+    for line in text.splitlines(keepends=True):
+        if _FENCE.match(line):
+            if opening is None:
+                opening = offset
+            else:
+                spans.append((opening, offset + len(line)))
+                opening = None
+        offset += len(line)
+
+    if opening is not None:
+        spans.append((opening, offset))
+
+    return tuple(spans)
+
+
 def heading_titles(text: str) -> tuple[str, ...]:
     """Return the text of every heading outside a fenced code block.
 

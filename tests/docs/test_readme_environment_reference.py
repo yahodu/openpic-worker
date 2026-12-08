@@ -40,12 +40,19 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
-from fixtures.readme_headings import heading_titles, slug, unfenced_lines
+from fixtures.readme_headings import (
+    fenced_spans,
+    heading_titles,
+    slug,
+    unfenced_lines,
+)
 from fixtures.runbook_docs import ENVIRONMENT_TEMPLATE, Table, environment_variables, tables
 from openpic_worker.config.settings import Settings
 from pydantic import SecretStr
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from pydantic.fields import FieldInfo
 
 pytestmark = pytest.mark.docs
@@ -377,41 +384,6 @@ def _summary_label(body: str) -> str:
     return " ".join(_TAG.sub("", summary.group("label")).split())
 
 
-def _fenced_spans(text: str) -> tuple[tuple[int, int], ...]:
-    """Return the offset range of every fenced code block, fences included.
-
-    The block walk needs offsets, not lines: a `<details>` match is kept or
-    dropped by where it starts, so each tag is tested against these ranges
-    rather than against the segment it happened to be parsed in. An opening
-    fence with no closing one runs to the end of the document.
-
-    Args:
-        text: A markdown document.
-
-    Returns:
-        One `(start, end)` pair per fenced block, in document order, with the
-        opening and closing fence lines inside the range.
-
-    """
-    spans: list[tuple[int, int]] = []
-    opening: int | None = None
-    offset = 0
-
-    for line in text.splitlines(keepends=True):
-        if _FENCE.match(line):
-            if opening is None:
-                opening = offset
-            else:
-                spans.append((opening, offset + len(line)))
-                opening = None
-        offset += len(line)
-
-    if opening is not None:
-        spans.append((opening, offset))
-
-    return tuple(spans)
-
-
 def _details_blocks(text: str) -> Iterator[re.Match[str]]:
     """Yield the `<details>` blocks that start outside a fenced code block.
 
@@ -429,7 +401,7 @@ def _details_blocks(text: str) -> Iterator[re.Match[str]]:
         fence, in document order.
 
     """
-    fenced = _fenced_spans(text)
+    fenced = fenced_spans(text)
 
     for block in _DETAILS_BLOCK.finditer(text):
         if not any(start <= block.start() < end for start, end in fenced):
