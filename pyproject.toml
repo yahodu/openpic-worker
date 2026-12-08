@@ -82,8 +82,9 @@ line-length = 100
 # itself in the first-party group.
 src = ["."]
 # Docs hold illustrative snippets, not shipped modules; the format gate polices
-# source. Their Python is reviewed as prose.
-extend-exclude = ["docs"]
+# source. Their Python is reviewed as prose. The path-shaped pattern anchors to
+# this root only: a bare "docs" would also match the specs under `tests/docs/`.
+extend-exclude = ["docs/**"]
 
 [tool.ruff.lint]
 # docs/CONVENTIONS.md section 8, verbatim and in the documented order.
