@@ -22,7 +22,9 @@ the worker never reads, and the two anchor readers share one fence rule so a
 README snippet that documents link syntax is not read as a dead link. The
 `<details>` walk carries that same fence rule: a block shape taught inside a
 fenced snippet is sample text, and the real table below the closing fence is
-still read.
+still read. The rule is where the opener sits, not what the body holds: a real
+block that shows a fenced sample inside its body is still a group, and its
+summary still labels the real table below that sample.
 
 Contract: `docs/CONVENTIONS.md` §3 (the `docs` marker and the layer that runs on
 every pull request), §7 (configuration arrives from the environment, and every
@@ -182,6 +184,34 @@ To document a new variable, copy this shape:
 | Variable | Required | Default |
 | --- | --- | --- |
 | `REAL_AFTER_FENCE` | yes | `9` |
+"""
+
+#: A real `<details>` block — its opening tag sits outside every fence — that
+#: shows a fenced `markdown` sample inside its body, the shape a section that
+#: teaches its own table writes, and documents a real table below the sample.
+#: One more table follows the block. The opener decides: the block is a group,
+#: so its summary labels the real table inside it, while the sample table in the
+#: fence documents nothing. A walk that drops a block because its body carries a
+#: fence line loses the label and reports the inside table as ungrouped.
+REAL_BLOCK_WITH_FENCED_SAMPLE_DOCUMENT = """\
+<details>
+<summary><strong>real</strong></summary>
+
+```markdown
+| Variable | Required | Default |
+| --- | --- | --- |
+| `SAMPLE_ONLY` | no | *(unset)* |
+```
+
+| Variable | Required | Default |
+| --- | --- | --- |
+| `REAL_IN_REAL` | yes | `9` |
+
+</details>
+
+| Variable | Required | Default |
+| --- | --- | --- |
+| `AFTER` | no | `true` |
 """
 
 
@@ -933,6 +963,41 @@ class TestFencedDetailsExample:
             "so it must come back in document order with the empty label, and the fenced "
             "example above it must not; a walk that starts a fresh fence state per segment "
             f"reads the closing fence as the opening of the rest: it returned {seen}"
+        )
+
+
+class TestRealDetailsBlockWithFencedSample:
+    """E1 — a real block that shows a fenced sample inside it stays a group."""
+
+    def test_the_block_keeps_its_label_and_its_sample_is_not_a_table(self) -> None:
+        """The opener is outside the fence, so the block labels the real table below the sample."""
+        seen = [
+            (label, table.rows[0][0])
+            for label, table in _tables_by_group(REAL_BLOCK_WITH_FENCED_SAMPLE_DOCUMENT)
+        ]
+
+        assert seen == [("real", "`REAL_IN_REAL`"), ("", "`AFTER`")], (
+            "a <details> block whose opening tag sits outside every fence is a real group, "
+            "whatever fenced sample its body shows: its summary `real` must label the real "
+            "table inside it, the fenced `SAMPLE_ONLY` table must not be returned at all, and "
+            "the table below </details> must still come back with the empty label; a walk that "
+            "drops a block because its body carries a fence line returns the rows ungrouped: "
+            f"it returned {seen}"
+        )
+
+    def test_only_the_real_variable_is_documented_under_its_group(self) -> None:
+        """The sample inside a real block documents nothing, and the real row keeps its group."""
+        documented = [
+            (row.name, row.group)
+            for row in _variable_rows(REAL_BLOCK_WITH_FENCED_SAMPLE_DOCUMENT)
+        ]
+
+        assert documented == [("REAL_IN_REAL", "real")], (
+            "the real block's table is documented under the block's summary and the fenced "
+            "`SAMPLE_ONLY` sample is not documented at all; `AFTER` is a table row but not a "
+            "variable row, because `_VARIABLE_ROW` requires an underscore, which other specs "
+            "pin; a walk that drops the block because its body carries a fence line strips the "
+            f"group from the row it holds: it read {documented}"
         )
 
 
