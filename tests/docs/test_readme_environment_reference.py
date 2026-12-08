@@ -913,8 +913,7 @@ class TestRealDetailsBlockWithFencedSample:
     def test_only_the_real_variable_is_documented_under_its_group(self) -> None:
         """The sample inside a real block documents nothing, and the real row keeps its group."""
         documented = [
-            (row.name, row.group)
-            for row in _variable_rows(REAL_BLOCK_WITH_FENCED_SAMPLE_DOCUMENT)
+            (row.name, row.group) for row in _variable_rows(REAL_BLOCK_WITH_FENCED_SAMPLE_DOCUMENT)
         ]
 
         assert documented == [("REAL_IN_REAL", "real")], (

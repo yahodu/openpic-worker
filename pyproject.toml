@@ -153,6 +153,12 @@ runtime-evaluated-base-classes = [
     "PLR2004",  # specs compare literal ids
     "S603",  # specs run a fixed argument vector through subprocess
 ]
+# The README pins parse the diagrams the repository itself commits with the
+# stdlib parser: the asset is ours, the pin's contract requires the parse, and
+# `defusedxml` is not a dependency, so S314's "untrusted data" premise is absent.
+"tests/docs/**" = [
+    "S314",  # the parsed SVG is a committed asset, not external input
+]
 # `seeded_random` is the determinism seam itself: a reproducible stream is the
 # requirement, so the pseudo-random generator is the implementation and not a
 # crypto defect. Nothing a spec generates from it is a credential.
