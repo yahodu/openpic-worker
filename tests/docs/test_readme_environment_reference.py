@@ -10,10 +10,12 @@ model could linger in a table a reader trusts.
 
 These specs are the missing half of that guard. They are characterization pins:
 `main` after the README landed (PR #375) satisfies every one of them, so the
-evidence is a planted defect per property rather than a red suite. The two
-readers that turn a model into words (`_rendered_default`) and a heading into an
-anchor (`_slug`) are pinned as well, because a wrong reader agrees with a wrong
-table and leaves a green suite behind the drift it exists to catch.
+evidence is a planted defect per property rather than a red suite. The reader
+that turns a model into words (`_rendered_default`) is pinned as well, because a
+wrong reader agrees with a wrong table and leaves a green suite behind the drift
+it exists to catch. The heading rule is not written here: `fixtures.readme_headings`
+owns the slug both README specs judge an anchor with, so one heading defect
+reddens both specs and one slug fix reaches both.
 
 Three blind spots of a name-keyed index are closed here, each with its own spec:
 a second row for one variable is invisible to an index that keeps the later row
@@ -35,13 +37,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
+from fixtures.readme_headings import heading_titles, slug, unfenced_lines
 from fixtures.runbook_docs import ENVIRONMENT_TEMPLATE, Table, environment_variables, tables
 from openpic_worker.config.settings import Settings
 from pydantic import SecretStr
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
-
     from pydantic.fields import FieldInfo
 
 pytestmark = pytest.mark.docs
@@ -84,12 +85,6 @@ _SUMMARY = re.compile(r"<summary>(?P<label>.*?)</summary>", re.DOTALL)
 
 #: An HTML tag, so the `<strong>` a summary wraps its label in is not part of it.
 _TAG = re.compile(r"<[^>]+>")
-
-#: A markdown heading, at the start of its own line.
-_HEADING = re.compile(r"^#{1,6}\s+(?P<title>\S.*?)\s*$")
-
-#: A fenced code block's opening or closing fence.
-_FENCE = re.compile(r"^\s*(?:```|~~~)")
 
 #: An in-document link to a heading, written `](#anchor)`.
 _ANCHOR_LINK = re.compile(r"\]\(#(?P<fragment>[^)\s]*)\)")
@@ -481,67 +476,25 @@ def _missing_row_hint(sections: dict[str, str], name: str) -> str:
     return f'.env.example groups it under "{label}"'
 
 
-def _slug(title: str) -> str:
-    """Return the anchor GitHub generates for a heading.
-
-    The rule lower-cases the heading, drops every character that is not a word
-    character, a hyphen or a space — which strips an emoji and leaves the space
-    after it — and turns each remaining space into a hyphen, so
-    `## 🧱 Architecture` anchors to `#-architecture`.
-
-    Args:
-        title: A heading's text, without its `#` markers.
-
-    Returns:
-        The anchor fragment GitHub would serve for that heading.
-
-    """
-    return re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-")
-
-
-def _lines_outside_fences(text: str) -> Iterator[str]:
-    """Yield the lines of a document that are not inside a fenced code block.
-
-    The heading reader and the link reader share this one walk, so a `#` line
-    and a `](#…)` link inside a fence are read the same way: as the sample a
-    snippet teaches, not as a heading and not as a link the page serves.
-
-    Args:
-        text: A markdown document.
-
-    Yields:
-        Every line outside a fence, in document order.
-
-    """
-    inside_fence = False
-
-    for line in text.splitlines():
-        if _FENCE.match(line):
-            inside_fence = not inside_fence
-            continue
-        if not inside_fence:
-            yield line
-
-
 def _heading_slugs(text: str) -> set[str]:
     """Return the anchor of every heading outside a fenced code block.
 
+    The heading rule is not written here: `fixtures.readme_headings` walks the
+    document outside its fences and slugs each heading, and the same module
+    answers the cross-file arm in `tests/docs/test_readme_links.py`, so one
+    heading defect is reported by both specs and a corrected slug lands once.
+
     Args:
         text: A markdown document.
 
     Returns:
-        One anchor per heading. A `#` line inside a fence is a shell comment or
-        a snippet, not a heading, so it generates no anchor.
+        One anchor per heading, without the duplicate-heading counter: this spec
+        asks whether a fragment names a heading at all. A `#` line inside a
+        fence is a shell comment or a snippet, not a heading, so it generates no
+        anchor.
 
     """
-    slugs: set[str] = set()
-
-    for line in _lines_outside_fences(text):
-        found = _HEADING.match(line)
-        if found is not None:
-            slugs.add(_slug(found.group("title")))
-
-    return slugs
+    return {slug(title) for title in heading_titles(text)}
 
 
 def _anchor_fragments(text: str) -> tuple[str, ...]:
@@ -560,7 +513,7 @@ def _anchor_fragments(text: str) -> tuple[str, ...]:
     """
     fragments: list[str] = []
 
-    for line in _lines_outside_fences(text):
+    for _, line in unfenced_lines(text):
         fragments.extend(str(found.group("fragment")) for found in _ANCHOR_LINK.finditer(line))
 
     return tuple(fragments)
@@ -881,4 +834,4 @@ class TestHeadingSlug:
     @pytest.mark.parametrize(("title", "expected"), SLUG_CASES)
     def test_a_heading_anchors_to_its_github_slug(self, title: str, expected: str) -> None:
         """An emoji strips to nothing but keeps its space, so the slug keeps the hyphen."""
-        assert _slug(title) == expected
+        assert slug(title) == expected

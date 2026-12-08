@@ -24,6 +24,11 @@ be indented by up to three spaces and may carry a closing `##`. Each of those
 shapes is a row, because a reader narrower than GitHub either misses a block
 that lost its note or reports a correct link as broken.
 
+The heading rule — the fence-aware walk, the GitHub slug and the duplicate-heading
+counter — is not written here: `fixtures.readme_headings` owns it, and
+`tests/docs/test_readme_environment_reference.py` reads the same module, so one
+heading defect reddens both specs and one slug fix reaches both.
+
 Contract: `docs/CONVENTIONS.md` §3 (the `docs` marker, the layer that runs on
 every pull request) and §10.1 (the merge gate does not read prose).
 
@@ -42,6 +47,7 @@ from typing import cast
 from urllib.parse import unquote
 
 import pytest
+from fixtures.readme_headings import heading_slugs, slug, unfenced_lines
 
 pytestmark = pytest.mark.docs
 
@@ -65,22 +71,10 @@ _IMAGE = re.compile(r"!\[[^\]]*\]\((?P<target>[^)\s]*)\)")
 #: partially masked image from being read as a link as well.
 _LINK = re.compile(r"(?<!!)\[[^\]]*\]\((?P<target>[^)\s]*)\)")
 
-#: A markdown heading, at the start of its own line. An ATX heading may be
-#: indented by up to three spaces — a fourth starts an indented code block — and
-#: GitHub renders and slugs it, so the reader has to see it too.
-_HEADING = re.compile(r"^ {0,3}#{1,6}[ \t]+(?P<title>\S.*?)[ \t]*$")
-
-#: A fenced code block's opening or closing fence.
-_FENCE = re.compile(r"^\s*(?:```|~~~)")
-
 #: The fence that opens a `mermaid` block: three or more backticks or tildes,
 #: `mermaid`, and an optional info string (`title="pipeline"`). The marker is
 #: captured, because only the same character closes the block.
 _MERMAID_FENCE = re.compile(r"^\s*(?P<fence>`{3,}|~{3,})[ \t]*mermaid(?:[ \t]+\S.*?)?[ \t]*$")
-
-#: A heading's closing sequence: `## Foo ##` renders as `Foo`, so the trailing
-#: run of `#` is markup and not part of the title.
-_CLOSING_SEQUENCE = re.compile(r"\s+#+$")
 
 #: The render note above a `mermaid` block: `<!-- Rendered to <path>; … -->`.
 _RENDER_NOTE = re.compile(r"^<!--\s*Rendered to (?P<path>[^;]+);")
@@ -115,34 +109,6 @@ def readme(repo_root: Path) -> str:
     )
 
     return path.read_text(encoding="utf-8")
-
-
-def _unfenced_lines(text: str) -> tuple[tuple[int, str], ...]:
-    """Return the lines of a document that are outside a fenced code block.
-
-    A fence is the opening or closing line itself, so it is neither yielded nor
-    counted as document prose: a `#` line or a link shape inside a block is a
-    snippet, not a heading and not a link.
-
-    Args:
-        text: A markdown document.
-
-    Returns:
-        One `(line number, line)` pair per line outside a fence, in document
-        order, with the line numbers starting at 1.
-
-    """
-    lines: list[tuple[int, str]] = []
-    inside_fence = False
-
-    for number, line in enumerate(text.splitlines(), start=1):
-        if _FENCE.match(line) is not None:
-            inside_fence = not inside_fence
-            continue
-        if not inside_fence:
-            lines.append((number, line))
-
-    return tuple(lines)
 
 
 def _blank(spans: str) -> str:
@@ -202,7 +168,7 @@ def _image_targets(text: str) -> tuple[Reference, ...]:
     """
     return tuple(
         Reference(line=number, target=cast("str", match.group("target")))
-        for number, line in _unfenced_lines(text)
+        for number, line in unfenced_lines(text)
         for match in _IMAGE.finditer(_blank_code(line))
     )
 
@@ -220,7 +186,7 @@ def _link_targets(text: str) -> tuple[Reference, ...]:
     """
     return tuple(
         Reference(line=number, target=cast("str", match.group("target")))
-        for number, line in _unfenced_lines(text)
+        for number, line in unfenced_lines(text)
         for match in _LINK.finditer(_blank_images(_blank_code(line)))
     )
 
@@ -298,60 +264,6 @@ def _broken_links(root: Path, text: str) -> tuple[Reference, ...]:
     return tuple(broken)
 
 
-def _slugify(title: str) -> str:
-    """Return the anchor GitHub generates for a heading.
-
-    The rule drops the heading's closing sequence, lower-cases the text, drops
-    every character that is not a word character, a hyphen or a space — which
-    strips the emoji and leaves the space after it — and turns each remaining
-    space into a hyphen, so `## 🧱 Architecture` anchors to `#-architecture` and
-    `## Foo ##` to `#foo`.
-
-    Args:
-        title: A heading's text, without its opening `#` markers.
-
-    Returns:
-        The anchor fragment the heading generates.
-
-    """
-    text = _CLOSING_SEQUENCE.sub("", title.strip())
-
-    return re.sub(r"[^\w\- ]", "", text.lower()).replace(" ", "-")
-
-
-def _heading_slugs(text: str) -> tuple[str, ...]:
-    """Return the anchor of every heading outside a fenced code block.
-
-    GitHub disambiguates repeated headings by appending a counter, so the
-    second `## Notes` anchors to `#notes-1`; without that rule a link to the
-    duplicate reads as broken while GitHub serves it.
-
-    Args:
-        text: A markdown document.
-
-    Returns:
-        One anchor per heading, in document order.
-
-    """
-    slugs: list[str] = []
-    occurrences: dict[str, int] = {}
-
-    for _, line in _unfenced_lines(text):
-        found = _HEADING.match(line)
-        if found is None:
-            continue
-        base = _slugify(cast("str", found.group("title")))
-        count = occurrences.get(base)
-        if count is None:
-            occurrences[base] = 0
-            slugs.append(base)
-            continue
-        occurrences[base] = count + 1
-        slugs.append(f"{base}-{count + 1}")
-
-    return tuple(slugs)
-
-
 def _anchored_links(text: str) -> tuple[Reference, ...]:
     """Return the links that carry an anchor.
 
@@ -395,7 +307,7 @@ def _broken_anchors(root: Path, document: Path, text: str) -> tuple[tuple[Refere
         source = root / path if path else root / document
         if not source.is_file():
             continue
-        slugs = _heading_slugs(source.read_text(encoding="utf-8"))
+        slugs = heading_slugs(source.read_text(encoding="utf-8"))
         if anchor not in slugs:
             where = path or document.name
             broken.append((reference, f"`{anchor}` is not a heading of {where}"))
@@ -1014,4 +926,4 @@ class TestTheSlugger:
     @pytest.mark.parametrize(("title", "expected"), SLUG_CASES)
     def test_a_heading_anchors_to_its_github_slug(self, title: str, expected: str) -> None:
         """An emoji strips to nothing but keeps its space, so the slug keeps the hyphen."""
-        assert _slugify(title) == expected
+        assert slug(title) == expected
