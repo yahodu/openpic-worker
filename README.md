@@ -94,6 +94,9 @@ The message is a **pointer**: no payload, no URL, no embedding and no broker id
 travel in a domain field, so a message that sits in the queue for an hour is
 never stale. All state is re-read from MongoDB at claim time.
 
+![The worker's architecture: claim, lease, process, report](docs/assets/worker-architecture.svg)
+
+<!-- Rendered to docs/assets/worker-architecture.svg; re-render when this block changes. -->
 ```mermaid
 flowchart LR
     CP["Control plane<br/>Next.js API"] -->|"1 · insert work item<br/>processing.status = queued"| DB[("MongoDB<br/>replica set")]
@@ -126,6 +129,9 @@ diagrammed in [`docs/Diagrams.md`](docs/Diagrams.md); the normative contract is
 
 ### 🔄 The pipeline
 
+![The worker's pipeline: claim, download, guard, analyse, match, report](docs/assets/worker-pipeline.svg)
+
+<!-- Rendered to docs/assets/worker-pipeline.svg; re-render when this block changes. -->
 ```mermaid
 flowchart TD
     A["claim item<br/>(lease in MongoDB)"] --> B["download to the bounded spool"]
@@ -566,6 +572,7 @@ and an agent:
 │   ├── API Contract.md      # the normative control-plane contract
 │   ├── Diagrams.md          # component, tenancy and flow diagrams
 │   ├── adr/                 # one record per expensive-to-reverse decision
+│   ├── assets/              # the README's two diagrams, rendered to SVG
 │   └── runbook/             # operator runbooks
 ├── .github/                 # seven workflows, CI-CD.md, PR template, dependabot
 ├── Dockerfile               # digest-pinned, non-root, read-only root filesystem
