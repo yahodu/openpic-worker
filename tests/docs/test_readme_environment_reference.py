@@ -15,6 +15,12 @@ readers that turn a model into words (`_rendered_default`) and a heading into an
 anchor (`_slug`) are pinned as well, because a wrong reader agrees with a wrong
 table and leaves a green suite behind the drift it exists to catch.
 
+Three blind spots of a name-keyed index are closed here, each with its own spec:
+a second row for one variable is invisible to an index that keeps the later row
+whatever its order, a compose-only key filed as a worker setting claims a knob
+the worker never reads, and the two anchor readers share one fence rule so a
+README snippet that documents link syntax is not read as a dead link.
+
 Contract: `docs/CONVENTIONS.md` §3 (the `docs` marker and the layer that runs on
 every pull request), §7 (configuration arrives from the environment, and every
 knob is a `Settings` field) and §9 (a secret is a `SecretStr`, so it has no
@@ -24,8 +30,9 @@ documented default).
 from __future__ import annotations
 
 import re
+from collections import Counter
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
 from fixtures.runbook_docs import ENVIRONMENT_TEMPLATE, Table, environment_variables, tables
@@ -33,6 +40,8 @@ from openpic_worker.config.settings import Settings
 from pydantic import SecretStr
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from pydantic.fields import FieldInfo
 
 pytestmark = pytest.mark.docs
@@ -70,6 +79,12 @@ _VARIABLE_ROW = re.compile(r"^`(?P<name>[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)`$")
 #: A `<details>` block, whose summary names the group of rows below it.
 _DETAILS_BLOCK = re.compile(r"<details>(?P<body>.*?)</details>", re.DOTALL)
 
+#: The summary line inside a `<details>` block.
+_SUMMARY = re.compile(r"<summary>(?P<label>.*?)</summary>", re.DOTALL)
+
+#: An HTML tag, so the `<strong>` a summary wraps its label in is not part of it.
+_TAG = re.compile(r"<[^>]+>")
+
 #: A markdown heading, at the start of its own line.
 _HEADING = re.compile(r"^#{1,6}\s+(?P<title>\S.*?)\s*$")
 
@@ -81,6 +96,22 @@ _ANCHOR_LINK = re.compile(r"\]\(#(?P<fragment>[^)\s]*)\)")
 
 #: The template's section divider, `# --- Worker lifecycle ---`.
 _TEMPLATE_SECTION = re.compile(r"^#\s*-{2,}\s*(?P<label>.+?)\s*-{2,}\s*$")
+
+#: A `](#…)` link to an anchor no heading generates, as a README snippet that
+#: documents link syntax would carry it inside a fence.
+FENCED_ANCHOR = "lets-bootstrap-this"
+
+
+class VariableRow(NamedTuple):
+    """One table row that documents an environment variable."""
+
+    name: str
+    #: The `<details>` summary the row's table sits under, or ``""`` when the
+    #: table is outside a `<details>` block.
+    group: str
+    table: Table
+    row: tuple[str, ...]
+
 
 #: The `Settings` fields, keyed by the name the environment uses.
 _FIELDS: dict[str, FieldInfo] = {name.upper(): info for name, info in Settings.model_fields.items()}
@@ -208,28 +239,92 @@ def _documents_value(cell: str, value: str) -> bool:
     return re.search(rf"(?<!\w){re.escape(value)}(?!\w)", cell) is not None
 
 
+def _variable_rows(text: str) -> tuple[VariableRow, ...]:
+    """Index every table row that documents an environment variable.
+
+    Args:
+        text: A markdown document, normally the README.
+
+    Returns:
+        One record per row whose first cell is exactly one backticked variable
+        name, in document order. Every row is kept, so a variable documented
+        twice appears twice: a dict would keep only the later row and hide the
+        duplicate that `TestNoDuplicateRows` exists to catch.
+
+    """
+    rows: list[VariableRow] = []
+
+    for label, table in _tables_by_group(text):
+        for row in table.rows:
+            if not row:
+                continue
+            found = _VARIABLE_ROW.match(row[0])
+            if found is not None:
+                rows.append(VariableRow(found.group("name"), label, table, row))
+
+    return tuple(rows)
+
+
 def _rows_by_variable(text: str) -> dict[str, tuple[Table, tuple[str, ...]]]:
-    """Index the table rows that document an environment variable.
+    """Index the table rows that document an environment variable by name.
 
     Args:
         text: A markdown document, normally the README.
 
     Returns:
         One `(table, row)` pair per variable named in a row's first cell, keyed
-        by the variable's name.
+        by the variable's name. A variable documented twice keeps the later row,
+        so no spec may rest on that: the README is pinned to hold one row per
+        variable.
 
     """
-    rows: dict[str, tuple[Table, tuple[str, ...]]] = {}
+    return {
+        documented.name: (documented.table, documented.row) for documented in _variable_rows(text)
+    }
 
-    for table in tables(text):
-        for row in table.rows:
-            if not row:
-                continue
-            found = _VARIABLE_ROW.match(row[0])
-            if found is not None:
-                rows[found.group("name")] = (table, row)
 
-    return rows
+def _summary_label(body: str) -> str:
+    """Return the words of a `<details>` body's summary, without its markup.
+
+    Args:
+        body: The text between `<details>` and `</details>`.
+
+    Returns:
+        The summary's text, or the empty string when the block carries none.
+
+    """
+    summary = _SUMMARY.search(body)
+    if summary is None:
+        return ""
+    return " ".join(_TAG.sub("", summary.group("label")).split())
+
+
+def _tables_by_group(text: str) -> tuple[tuple[str, Table], ...]:
+    """Pair every table with the `<details>` group it sits in.
+
+    The group is the block's summary, so a table is read as "the rows under
+    `docker compose only`" rather than as "a table whose header happens to look
+    like that one".
+
+    Args:
+        text: A markdown document.
+
+    Returns:
+        One `(label, table)` pair per table: the tables inside `<details>` blocks
+        first, in block order, then the tables outside them under the empty
+        label.
+
+    """
+    grouped: list[tuple[str, Table]] = []
+
+    for block in _DETAILS_BLOCK.finditer(text):
+        body = block.group("body")
+        label = _summary_label(body)
+        grouped.extend((label, table) for table in tables(body))
+
+    grouped.extend(("", table) for table in tables(_DETAILS_BLOCK.sub("\n\n", text)))
+
+    return tuple(grouped)
 
 
 def _compose_table(text: str) -> Table | None:
@@ -243,11 +338,9 @@ def _compose_table(text: str) -> Table | None:
         compose-only group, or ``None`` when that block is gone.
 
     """
-    for block in _DETAILS_BLOCK.finditer(text):
-        body = block.group("body")
-        if COMPOSE_SECTION not in body:
-            continue
-        return next(iter(tables(body)), None)
+    for label, table in _tables_by_group(text):
+        if COMPOSE_SECTION in label:
+            return table
     return None
 
 
@@ -341,6 +434,30 @@ def _slug(title: str) -> str:
     return re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-")
 
 
+def _lines_outside_fences(text: str) -> Iterator[str]:
+    """Yield the lines of a document that are not inside a fenced code block.
+
+    The heading reader and the link reader share this one walk, so a `#` line
+    and a `](#…)` link inside a fence are read the same way: as the sample a
+    snippet teaches, not as a heading and not as a link the page serves.
+
+    Args:
+        text: A markdown document.
+
+    Yields:
+        Every line outside a fence, in document order.
+
+    """
+    inside_fence = False
+
+    for line in text.splitlines():
+        if _FENCE.match(line):
+            inside_fence = not inside_fence
+            continue
+        if not inside_fence:
+            yield line
+
+
 def _heading_slugs(text: str) -> set[str]:
     """Return the anchor of every heading outside a fenced code block.
 
@@ -353,14 +470,8 @@ def _heading_slugs(text: str) -> set[str]:
 
     """
     slugs: set[str] = set()
-    inside_fence = False
 
-    for line in text.splitlines():
-        if _FENCE.match(line):
-            inside_fence = not inside_fence
-            continue
-        if inside_fence:
-            continue
+    for line in _lines_outside_fences(text):
         found = _HEADING.match(line)
         if found is not None:
             slugs.add(_slug(found.group("title")))
@@ -375,10 +486,19 @@ def _anchor_fragments(text: str) -> tuple[str, ...]:
         text: A markdown document.
 
     Returns:
-        The fragment of each `](#…)` link, in document order.
+        The fragment of each `](#…)` link outside a fenced block, in document
+        order. A `](#…)` inside a fence is the example a snippet teaches, not a
+        link the page serves, so it is skipped by the same rule the heading
+        reader applies to a `#` line: otherwise a README that documents link
+        syntax reports a dead anchor nobody wrote.
 
     """
-    return tuple(str(found.group("fragment")) for found in _ANCHOR_LINK.finditer(text))
+    fragments: list[str] = []
+
+    for line in _lines_outside_fences(text):
+        fragments.extend(str(found.group("fragment")) for found in _ANCHOR_LINK.finditer(line))
+
+    return tuple(fragments)
 
 
 class TestDocumentedSurface:
@@ -454,6 +574,26 @@ class TestComposeOnlyKeys:
         assert extra == [], (
             f'the "{COMPOSE_SECTION}" table says the worker never reads these variables, so '
             f"it must hold only the four compose keys; it also lists: {extra}"
+        )
+
+    def test_a_compose_only_key_is_not_a_row_in_a_worker_table(self, readme: str) -> None:
+        """A compose key filed as a worker setting claims a knob that does not exist."""
+        leaked: list[str] = []
+
+        for label, table in _tables_by_group(readme):
+            if COMPOSE_SECTION in label:
+                continue
+            leaked.extend(
+                f"{name} (under the {label!r} group)"
+                for name in _variable_names(table)
+                if name in COMPOSE_ONLY_VARIABLES
+            )
+
+        assert sorted(leaked) == [], (
+            "README.md must file the compose-only keys under the "
+            f'"{COMPOSE_SECTION}" summary and nowhere else: the worker never reads them, '
+            "so a row in a worker table claims a setting an operator would set in vain; "
+            f"move these rows back under that summary: {sorted(leaked)}"
         )
 
 
@@ -532,6 +672,35 @@ class TestNoPhantomVariables:
         )
 
 
+class TestNoDuplicateRows:
+    """E1 — one row per variable, because a second row silently replaces the first."""
+
+    def test_a_variable_is_documented_in_at_most_one_row(self, readme: str) -> None:
+        """An index keeps the later row, so a stale row above the real one is unread."""
+        rows = _variable_rows(readme)
+        worker_rows = [documented for documented in rows if COMPOSE_SECTION not in documented.group]
+        per_group = Counter((documented.group, documented.name) for documented in rows)
+        per_name = Counter(documented.name for documented in worker_rows)
+        duplicated = sorted(
+            {
+                f"{name} (twice under the {group!r} group)"
+                for (group, name), count in per_group.items()
+                if count > 1
+            }
+            | {
+                f"{name} (twice outside the {COMPOSE_SECTION!r} group)"
+                for name, count in per_name.items()
+                if count > 1
+            }
+        )
+
+        assert duplicated == [], (
+            "README.md must document each variable in exactly one table row: a reader keyed "
+            "by name keeps only the later row, so a duplicate above the real row is never "
+            f"read and its stale Default goes uncontradicted; documented twice: {duplicated}"
+        )
+
+
 class TestInternalAnchors:
     """E1 — the table of contents still reaches the sections it names."""
 
@@ -550,6 +719,34 @@ class TestInternalAnchors:
             "README.md links to anchors no heading generates: "
             f"{broken}; the anchor is the GitHub slug of the heading, so "
             "`## 🧱 Architecture` is `#-architecture`"
+        )
+
+
+class TestFencedAnchors:
+    """E1 — one fence rule for both anchor readers, so a snippet is only a snippet."""
+
+    def test_a_link_inside_a_fence_is_not_a_live_link(self, readme: str) -> None:
+        """A README snippet that documents link syntax must not report a dead anchor."""
+        live = _anchor_fragments(readme)
+        snippet = (
+            "```markdown\n"
+            f"# see [the quickstart](#{FENCED_ANCHOR})\n"
+            "```\n"
+            "\n"
+            "~~~markdown\n"
+            f"[the quickstart](#{FENCED_ANCHOR})\n"
+            "~~~\n"
+        )
+
+        assert live != (), (
+            "README.md must keep its in-document links — the table of contents is how a "
+            "reader reaches a section — so this spec is not vacuous"
+        )
+        assert _anchor_fragments(f"{snippet}\n{readme}") == live, (
+            "a `](#…)` link inside a fenced block is sample text, not a link the page "
+            f"serves: the fragment `#{FENCED_ANCHOR}` that no heading generates must not be "
+            "collected, or a README that documents link syntax fails the anchor check; "
+            "skip fenced lines the way the heading reader does"
         )
 
 
