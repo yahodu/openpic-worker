@@ -278,7 +278,7 @@ class TestBootPreconditions:
         )
         assert token in start, (
             f"{OPERATIONS_RUNBOOK} §1 ({START_SECTION!r}) must name `{token}`: a fresh "
-            "database exits 2 with `worker.boot.failed` keys [\"platformSettings\"], a "
+            'database exits 2 with `worker.boot.failed` keys ["platformSettings"], a '
             "missing registry row or a cold model cache exits 2 with "
             "`inference.model_load_failed`, and `WATERMARK_ASSET_PATH` is required while "
             "WATERMARK_MODE is event. The start procedure must state them before it says "

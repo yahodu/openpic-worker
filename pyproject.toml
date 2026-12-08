@@ -82,8 +82,9 @@ line-length = 100
 # itself in the first-party group.
 src = ["."]
 # Docs hold illustrative snippets, not shipped modules; the format gate polices
-# source. Their Python is reviewed as prose.
-extend-exclude = ["docs"]
+# source. Their Python is reviewed as prose. The path-shaped pattern anchors to
+# this root only: a bare "docs" would also match the specs under `tests/docs/`.
+extend-exclude = ["docs/**"]
 
 [tool.ruff.lint]
 # docs/CONVENTIONS.md section 8, verbatim and in the documented order.
@@ -151,6 +152,12 @@ runtime-evaluated-base-classes = [
     "S101",  # specs assert with a bare assert
     "PLR2004",  # specs compare literal ids
     "S603",  # specs run a fixed argument vector through subprocess
+]
+# The README pins parse the diagrams the repository itself commits with the
+# stdlib parser: the asset is ours, the pin's contract requires the parse, and
+# `defusedxml` is not a dependency, so S314's "untrusted data" premise is absent.
+"tests/docs/**" = [
+    "S314",  # the parsed SVG is a committed asset, not external input
 ]
 # `seeded_random` is the determinism seam itself: a reproducible stream is the
 # requirement, so the pseudo-random generator is the implementation and not a
