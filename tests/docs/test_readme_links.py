@@ -17,6 +17,13 @@ agree with a wrong README and leave a green suite behind the drift it exists to
 catch, so every rule that is not exercised by the real document is pinned as a
 row over a synthetic one.
 
+The two readers are general over the markdown GitHub accepts, not only over the
+spelling the README happens to use: a `mermaid` block may open with ``` or ~~~,
+may carry an info string, and closes only on its own marker; an ATX heading may
+be indented by up to three spaces and may carry a closing `##`. Each of those
+shapes is a row, because a reader narrower than GitHub either misses a block
+that lost its note or reports a correct link as broken.
+
 Contract: `docs/CONVENTIONS.md` §3 (the `docs` marker, the layer that runs on
 every pull request) and §10.1 (the merge gate does not read prose).
 
@@ -58,14 +65,22 @@ _IMAGE = re.compile(r"!\[[^\]]*\]\((?P<target>[^)\s]*)\)")
 #: partially masked image from being read as a link as well.
 _LINK = re.compile(r"(?<!!)\[[^\]]*\]\((?P<target>[^)\s]*)\)")
 
-#: A markdown heading, at the start of its own line.
-_HEADING = re.compile(r"^#{1,6}\s+(?P<title>\S.*?)\s*$")
+#: A markdown heading, at the start of its own line. An ATX heading may be
+#: indented by up to three spaces — a fourth starts an indented code block — and
+#: GitHub renders and slugs it, so the reader has to see it too.
+_HEADING = re.compile(r"^ {0,3}#{1,6}[ \t]+(?P<title>\S.*?)[ \t]*$")
 
 #: A fenced code block's opening or closing fence.
 _FENCE = re.compile(r"^\s*(?:```|~~~)")
 
-#: The fence that opens a `mermaid` block.
-_MERMAID_FENCE = re.compile(r"^\s*```mermaid\s*$")
+#: The fence that opens a `mermaid` block: three or more backticks or tildes,
+#: `mermaid`, and an optional info string (`title="pipeline"`). The marker is
+#: captured, because only the same character closes the block.
+_MERMAID_FENCE = re.compile(r"^\s*(?P<fence>`{3,}|~{3,})[ \t]*mermaid(?:[ \t]+\S.*?)?[ \t]*$")
+
+#: A heading's closing sequence: `## Foo ##` renders as `Foo`, so the trailing
+#: run of `#` is markup and not part of the title.
+_CLOSING_SEQUENCE = re.compile(r"\s+#+$")
 
 #: The render note above a `mermaid` block: `<!-- Rendered to <path>; … -->`.
 _RENDER_NOTE = re.compile(r"^<!--\s*Rendered to (?P<path>[^;]+);")
@@ -286,19 +301,22 @@ def _broken_links(root: Path, text: str) -> tuple[Reference, ...]:
 def _slugify(title: str) -> str:
     """Return the anchor GitHub generates for a heading.
 
-    The rule lower-cases the heading, drops every character that is not a word
-    character, a hyphen or a space — which strips the emoji and leaves the space
-    after it — and turns each remaining space into a hyphen, so
-    `## 🧱 Architecture` anchors to `#-architecture`.
+    The rule drops the heading's closing sequence, lower-cases the text, drops
+    every character that is not a word character, a hyphen or a space — which
+    strips the emoji and leaves the space after it — and turns each remaining
+    space into a hyphen, so `## 🧱 Architecture` anchors to `#-architecture` and
+    `## Foo ##` to `#foo`.
 
     Args:
-        title: A heading's text, without its `#` markers.
+        title: A heading's text, without its opening `#` markers.
 
     Returns:
         The anchor fragment the heading generates.
 
     """
-    return re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-")
+    text = _CLOSING_SEQUENCE.sub("", title.strip())
+
+    return re.sub(r"[^\w\- ]", "", text.lower()).replace(" ", "-")
 
 
 def _heading_slugs(text: str) -> tuple[str, ...]:
@@ -436,6 +454,61 @@ def _committed(root: Path, references: tuple[Reference, ...]) -> tuple[Reference
     )
 
 
+def _fence_close(lines: list[str], opening: int, fence: str) -> int:
+    """Return the index of the line that closes the block opened at `opening`.
+
+    A fence closes only on the same character and at least as long as the one
+    that opened it, so the other marker inside a block is content and not a
+    second block.
+
+    Args:
+        lines: The document's lines.
+        opening: The zero-based index of the block's opening fence.
+        fence: The opening marker, as captured from `_MERMAID_FENCE`.
+
+    Returns:
+        The zero-based index of the closing fence, or ``len(lines)`` when the
+        document never closes the block.
+
+    """
+    closer = re.compile(rf"^\s*{re.escape(fence[0])}{{{len(fence)},}}\s*$")
+
+    for cursor in range(opening + 1, len(lines)):
+        if closer.match(lines[cursor]) is not None:
+            return cursor
+
+    return len(lines)
+
+
+def _mermaid_openings(text: str) -> tuple[int, ...]:
+    """Return the zero-based index of every line that opens a `mermaid` block.
+
+    The scan skips each block's body to its closing fence, so a `mermaid` fence
+    shape quoted inside a block is not counted as a block of its own and does
+    not demand a render note.
+
+    Args:
+        text: A markdown document.
+
+    Returns:
+        One zero-based line index per block, in document order.
+
+    """
+    lines = text.splitlines()
+    openings: list[int] = []
+    cursor = 0
+
+    while cursor < len(lines):
+        found = _MERMAID_FENCE.match(lines[cursor])
+        if found is None:
+            cursor += 1
+            continue
+        openings.append(cursor)
+        cursor = _fence_close(lines, cursor, cast("str", found.group("fence"))) + 1
+
+    return tuple(openings)
+
+
 def _mermaid_fences(text: str) -> tuple[int, ...]:
     """Return the line number of every fenced `mermaid` block.
 
@@ -446,11 +519,7 @@ def _mermaid_fences(text: str) -> tuple[int, ...]:
         The line the opening fence sits on, in document order.
 
     """
-    return tuple(
-        number
-        for number, line in enumerate(text.splitlines(), start=1)
-        if _MERMAID_FENCE.match(line) is not None
-    )
+    return tuple(index + 1 for index in _mermaid_openings(text))
 
 
 def _render_note_above(lines: list[str], index: int) -> str | None:
@@ -492,9 +561,7 @@ def _render_notes(text: str) -> tuple[tuple[int, str], ...]:
     lines = text.splitlines()
     notes: list[tuple[int, str]] = []
 
-    for index, line in enumerate(lines):
-        if _MERMAID_FENCE.match(line) is None:
-            continue
+    for index in _mermaid_openings(text):
         rendered = _render_note_above(lines, index)
         if rendered is not None:
             notes.append((index + 1, rendered))
@@ -516,9 +583,7 @@ def _blocks_without_render_note(text: str) -> tuple[int, ...]:
     lines = text.splitlines()
 
     return tuple(
-        index + 1
-        for index, line in enumerate(lines)
-        if _MERMAID_FENCE.match(line) is not None and _render_note_above(lines, index) is None
+        index + 1 for index in _mermaid_openings(text) if _render_note_above(lines, index) is None
     )
 
 
