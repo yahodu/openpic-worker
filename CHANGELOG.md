@@ -23,6 +23,9 @@ written for whoever operates the pipeline, not for whoever wrote the diff.
 
 ### Added
 
+- `docs/assets/`: the README's architecture and pipeline diagrams, rendered to
+  checked-in SVG so they display where Mermaid does not (raw Markdown readers,
+  e-mail digests, diff viewers). The Mermaid blocks stay as the editable source.
 - Repository documentation set: the root `README.md` (entry point: quickstart,
   the environment-variable reference mirrored from `.env.example`, architecture,
   operating commands, CI/CD and the documentation map), `LICENSE`,
