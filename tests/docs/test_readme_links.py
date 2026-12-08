@@ -645,6 +645,19 @@ ANCHOR_CASES = (
     ),
     pytest.param({}, "[a](missing.md#anchor)\n", (), id="unreadable-target-owned-elsewhere"),
     pytest.param({}, "[a](https://example.test/page#anchor)\n", (), id="external-anchor"),
+    pytest.param(
+        {},
+        "   ## Indented heading\n\n[a](#indented-heading)\n",
+        (),
+        id="heading-indented-by-three-spaces",
+    ),
+    pytest.param(
+        {},
+        "    ## Indented heading\n\n[a](#indented-heading)\n",
+        ("#indented-heading",),
+        id="heading-indented-by-four-spaces-is-code",
+    ),
+    pytest.param({}, "## Foo ##\n\n[a](#foo)\n", (), id="heading-with-a-closing-sequence"),
 )
 
 #: One row per heading the slug rule has to survive.
@@ -655,6 +668,7 @@ SLUG_CASES = (
     pytest.param("🔁 CI/CD", "-cicd", id="slash"),
     pytest.param("5. Boot", "5-boot", id="numbered-step"),
     pytest.param("README_skeleton", "readme_skeleton", id="underscore"),
+    pytest.param("Foo ##", "foo", id="closing-sequence"),
 )
 
 #: One row per `mermaid` block shape the render-note rule has to judge. The
@@ -692,6 +706,24 @@ MERMAID_CASES = (
         (),
         id="note-naming-an-absent-asset-owned-by-the-file-spec",
     ),
+    pytest.param("~~~mermaid\ngraph TD\n~~~\n", (1,), id="tilde-fence-without-a-note"),
+    pytest.param(
+        "<!-- Rendered to docs/assets/a.svg; re-render when this block changes. -->\n"
+        "~~~mermaid\ngraph TD\n~~~\n",
+        (),
+        id="tilde-fence-with-a-note",
+    ),
+    pytest.param(
+        '```mermaid title="pipeline"\ngraph TD\n```\n',
+        (1,),
+        id="info-string-without-a-note",
+    ),
+    pytest.param(
+        "<!-- Rendered to docs/assets/a.svg; re-render when this block changes. -->\n"
+        "~~~mermaid\ngraph TD\n```mermaid\ngraph TD\n~~~\n",
+        (),
+        id="fence-shape-inside-a-block-is-content",
+    ),
 )
 
 #: One row per render note the path reader has to read out of a comment.
@@ -713,6 +745,11 @@ MERMAID_NOTE_CASES = (
         "\n<!-- Rendered to docs/assets/b.svg; x -->\n```mermaid\ngraph TD\n```\n",
         ((2, "docs/assets/a.svg"), (7, "docs/assets/b.svg")),
         id="two-blocks",
+    ),
+    pytest.param(
+        "<!-- Rendered to docs/assets/a.svg; x -->\n~~~mermaid\ngraph TD\n~~~\n",
+        ((2, "docs/assets/a.svg"),),
+        id="tilde-fence",
     ),
 )
 
