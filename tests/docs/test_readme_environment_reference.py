@@ -21,7 +21,10 @@ Three blind spots of a name-keyed index are closed here, each with its own spec:
 a second row for one variable is invisible to an index that keeps the later row
 whatever its order, a compose-only key filed as a worker setting claims a knob
 the worker never reads, and the two anchor readers share one fence rule so a
-README snippet that documents link syntax is not read as a dead link.
+README snippet that documents link syntax is not read as a dead link. The
+`<details>` walk carries that same fence rule: a block shape taught inside a
+fenced snippet is sample text, and the real table below the closing fence is
+still read.
 
 Contract: `docs/CONVENTIONS.md` §3 (the `docs` marker and the layer that runs on
 every pull request), §7 (configuration arrives from the environment, and every
@@ -151,6 +154,30 @@ OUTSIDE_THEN_INSIDE_DOCUMENT = """\
 </details>
 """
 
+#: A README that teaches the `<details>` shape inside a fenced `markdown`
+#: snippet — the realistic "copy this to add a variable" example — and then
+#: documents a real table below the closing fence. The snippet's table is
+#: sample text, and the real table is the only table the page serves: a reader
+#: that restarts its fence state per segment reports the sample and drops the
+#: real one, which is the opposite of both.
+FENCED_EXAMPLE_DOCUMENT = """\
+To document a new variable, copy this shape:
+
+```markdown
+<details>
+<summary><strong>example</strong></summary>
+
+| Variable | Required | Default |
+| --- | --- | --- |
+| `EXAMPLE_ONE` | no | *(unset)* |
+
+</details>
+```
+
+| Variable | Required | Default |
+| --- | --- | --- |
+| `REAL_AFTER_FENCE` | yes | `9` |
+"""
 
 
 class VariableRow(NamedTuple):
@@ -350,6 +377,65 @@ def _summary_label(body: str) -> str:
     return " ".join(_TAG.sub("", summary.group("label")).split())
 
 
+def _fenced_spans(text: str) -> tuple[tuple[int, int], ...]:
+    """Return the offset range of every fenced code block, fences included.
+
+    The block walk needs offsets, not lines: a `<details>` match is kept or
+    dropped by where it starts, so each tag is tested against these ranges
+    rather than against the segment it happened to be parsed in. An opening
+    fence with no closing one runs to the end of the document.
+
+    Args:
+        text: A markdown document.
+
+    Returns:
+        One `(start, end)` pair per fenced block, in document order, with the
+        opening and closing fence lines inside the range.
+
+    """
+    spans: list[tuple[int, int]] = []
+    opening: int | None = None
+    offset = 0
+
+    for line in text.splitlines(keepends=True):
+        if _FENCE.match(line):
+            if opening is None:
+                opening = offset
+            else:
+                spans.append((opening, offset + len(line)))
+                opening = None
+        offset += len(line)
+
+    if opening is not None:
+        spans.append((opening, offset))
+
+    return tuple(spans)
+
+
+def _details_blocks(text: str) -> Iterator[re.Match[str]]:
+    """Yield the `<details>` blocks that start outside a fenced code block.
+
+    A README that teaches the block shape inside a fence — the realistic "copy
+    this to add a variable" example — writes the tags as sample text. Reading
+    them as real groups makes the rest of the document look like block bodies
+    or fenced text, and either error drops the tables that follow. Skipping a
+    match whose start sits inside a fence keeps the document's own pairing.
+
+    Args:
+        text: A markdown document.
+
+    Yields:
+        Every `<details> … </details>` match whose opening tag is not inside a
+        fence, in document order.
+
+    """
+    fenced = _fenced_spans(text)
+
+    for block in _DETAILS_BLOCK.finditer(text):
+        if not any(start <= block.start() < end for start, end in fenced):
+            yield block
+
+
 def _tables_by_group(text: str) -> tuple[tuple[str, Table], ...]:
     """Pair every table with the `<details>` group it sits in, in document order.
 
@@ -365,6 +451,13 @@ def _tables_by_group(text: str) -> tuple[tuple[str, Table], ...]:
     documented outside and again inside would then resolve to the outside row
     whatever the order the document wrote them in.
 
+    Only blocks that start outside a fence take part, so a `<details>` example
+    a snippet teaches is sample text and not a group; dropping the match keeps
+    the trailing segment outside a fence too, so the table below the closing
+    fence is still read. A segment therefore begins outside a fence whenever
+    the document's fences are balanced, which is the fence state `tables()`
+    needs for each call.
+
     Args:
         text: A markdown document.
 
@@ -376,7 +469,7 @@ def _tables_by_group(text: str) -> tuple[tuple[str, Table], ...]:
     grouped: list[tuple[str, Table]] = []
     cursor = 0
 
-    for block in _DETAILS_BLOCK.finditer(text):
+    for block in _details_blocks(text):
         grouped.extend(("", table) for table in tables(text[cursor : block.start()]))
         label = _summary_label(block.group("body"))
         grouped.extend((label, table) for table in tables(block.group("body")))
@@ -765,6 +858,34 @@ class TestTableOrder:
             "<details> block; a grouped-first sequence hands back the outside row the document "
             "wrote earlier, which is the stale answer TestNoDuplicateRows exists to catch: the "
             f"kept Default cell reads {table.cell(row, 'default')!r}"
+        )
+
+
+class TestFencedDetailsExample:
+    """E1 — a `<details>` taught inside a fence is sample text, not a group."""
+
+    def test_a_details_block_inside_a_fence_documents_no_variable(self) -> None:
+        """The example's table is inside a fence, so it documents nothing."""
+        documented = tuple(row.name for row in _variable_rows(FENCED_EXAMPLE_DOCUMENT))
+
+        assert "EXAMPLE_ONE" not in documented, (
+            "a table inside a fenced code block is sample text a snippet teaches, not a row "
+            "the page serves, so it must not be read as a documented variable; the block walk "
+            "must carry the document's fence state across the segments it parses, or the "
+            f"example's row is indexed as real: it was read as {documented}"
+        )
+
+    def test_a_table_after_the_closing_fence_is_returned_with_the_empty_label(self) -> None:
+        """The fence's close must not swallow every table that follows it."""
+        seen = [
+            (label, table.rows[0][0]) for label, table in _tables_by_group(FENCED_EXAMPLE_DOCUMENT)
+        ]
+
+        assert seen == [("", "`REAL_AFTER_FENCE`")], (
+            "the table below the closing fence is a real table outside every <details> block, "
+            "so it must come back in document order with the empty label, and the fenced "
+            "example above it must not; a walk that starts a fresh fence state per segment "
+            f"reads the closing fence as the opening of the rest: it returned {seen}"
         )
 
 
